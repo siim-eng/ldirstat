@@ -29,6 +29,10 @@ int main(int argc, const char *argv[]) {
 
     auto t0 = std::chrono::steady_clock::now();
     ldirstat::EntryRef rootRef = scanner.scan(rootPath, workerCount);
+    if (!rootRef.valid()) {
+        std::fprintf(stderr, "scan failed: %s\n", rootPath.c_str());
+        return 1;
+    }
     auto t1 = std::chrono::steady_clock::now();
     scanner.propagate(rootRef);
     auto t2 = std::chrono::steady_clock::now();
@@ -46,15 +50,17 @@ int main(int argc, const char *argv[]) {
     double sortMs = std::chrono::duration_cast<std::chrono::microseconds>(t4 - t3).count() / 1000.0;
 
     // Memory usage.
-    uint16_t entryPages = entryStore.pageCount();
-    uint16_t namePages = nameStore.pageCount();
+    uint32_t entryPages = entryStore.pageCount();
+    uint32_t namePages = nameStore.pageCount();
     size_t entryBytes = static_cast<size_t>(entryPages) * ldirstat::DirEntryStore::kEntriesPerPage * sizeof(ldirstat::DirEntry);
     size_t nameBytes = static_cast<size_t>(namePages) * 65536;
     size_t totalBytes = entryBytes + nameBytes;
 
+    if (scanner.truncated()) std::printf("WARNING: scan incomplete, entry limit reached\n");
     std::printf("dirs:      %u\n", root.dirCount);
     std::printf("files:     %u\n", root.fileCount);
-    std::printf("disk_used: %lu bytes\n", root.size);
+    std::printf("disk_used: %lu bytes\n", root.allocatedSize);
+    std::printf("apparent:  %lu bytes\n", root.apparentSize);
     std::printf("scan:      %.3f ms\n", scanMs);
     std::printf("propagate: %.3f ms\n", propagateMs);
     std::printf("categorize: %.3f ms\n", categorizeMs);

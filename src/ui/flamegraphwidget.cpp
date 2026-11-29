@@ -140,7 +140,10 @@ void FlameGraphWidget::paintEvent(QPaintEvent * /*event*/) {
     if (graphArea.width() <= 0 || graphArea.height() <= 0) return;
 
     ensureLayout();
-    if (flameGraph_.rowCount() == 0) return;
+    if (flameGraph_.rowCount() == 0) {
+        paintNoAllocatedData(painter, graphArea, (*store_)[currentDir_]);
+        return;
+    }
 
     painter.save();
     painter.setClipRect(graphArea);

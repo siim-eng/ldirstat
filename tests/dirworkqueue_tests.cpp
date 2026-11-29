@@ -15,7 +15,7 @@ using ldirstat::DirWorkQueue;
 using ldirstat::EntryRef;
 
 EntryRef ref(uint16_t index) {
-    return EntryRef{0, index};
+    return EntryRef::make(0, index);
 }
 
 } // namespace
@@ -98,8 +98,8 @@ TEST_CASE("concurrent workers visit every directory exactly once and then stop")
             workers.emplace_back([&queue, &visits] {
                 std::vector<EntryRef> subdirs;
                 while (const auto dir = queue.take()) {
-                    visits[dir->index].fetch_add(1, std::memory_order_relaxed);
-                    for (uint32_t child = 2u * dir->index + 1; child <= 2u * dir->index + 2 && child < kDirCount; ++child)
+                    visits[dir->index()].fetch_add(1, std::memory_order_relaxed);
+                    for (uint32_t child = 2u * dir->index() + 1; child <= 2u * dir->index() + 2 && child < kDirCount; ++child)
                         subdirs.push_back(ref(static_cast<uint16_t>(child)));
                     queue.finish(subdirs);
                     subdirs.clear();

@@ -36,7 +36,7 @@ struct HistogramFixture {
         entry.parent = parent;
         entry.fileType = fileType;
         entry.hardLinks = 1;
-        entry.size = size;
+        entry.allocatedSize = size;
         entry.setModifiedMinutes(modifiedMinutes);
 
         appendChild(parent, ref);

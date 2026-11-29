@@ -718,6 +718,7 @@ void MainWindow::onScanFinished(EntryRef root) {
 
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
+        if (continueSucceeded && scanner_.truncated()) showTruncatedScanWarning();
         return;
     }
 
@@ -768,6 +769,14 @@ void MainWindow::onScanFinished(EntryRef root) {
     syncGraphSelection();
     activeScanMode_ = ScanMode::FullRootScan;
     pendingContinueMount_ = kNoEntry;
+    if (scanner_.truncated()) showTruncatedScanWarning();
+}
+
+void MainWindow::showTruncatedScanWarning() {
+    QMessageBox::warning(this,
+                         tr("Scan Incomplete"),
+                         tr("Scan incomplete: entry limit reached.\n\nThe scan stopped because no more entries could be "
+                            "allocated. Sizes and counts cover only the part that was scanned."));
 }
 
 void MainWindow::onDirSelected(EntryRef ref) {

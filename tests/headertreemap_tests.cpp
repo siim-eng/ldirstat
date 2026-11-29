@@ -27,8 +27,8 @@ EntryRef addTestEntry(DirEntryStore &entries, DirEntryStore::AppendCursor &curso
     const EntryRef ref = entries.add(cursor);
     auto &entry = entries[ref];
     entry.type = type;
-    entry.size = size;
-    entry.hardLinks = 1;
+    entry.allocatedSize = size;
+    if (entry.isFile()) entry.hardLinks = 1; // shares storage with dirCount
     return ref;
 }
 
@@ -76,14 +76,14 @@ public:
                 const uint64_t size = (next() % 5 == 0) ? 0 : 1 + next() % 100000;
                 child = addTestEntry(entries, cursor, EntryType::File, size);
             }
-            total += entries[child].size;
+            total += entries[child].allocatedSize;
             children.push_back(child);
         }
         std::stable_sort(children.begin(), children.end(), [&entries](EntryRef a, EntryRef b) {
-            return entries[a].size > entries[b].size;
+            return entries[a].allocatedSize > entries[b].allocatedSize;
         });
         linkChildren(entries, dir, children);
-        entries[dir].size = total;
+        entries[dir].allocatedSize = total;
         return dir;
     }
 
@@ -172,8 +172,8 @@ TEST_CASE("header treemap: child areas are proportional to layout sizes within t
     const EntryRef a = addTestEntry(store, cursor, EntryType::File, 500);
     const EntryRef b = addTestEntry(store, cursor, EntryType::File, 250);
     const EntryRef c = addTestEntry(store, cursor, EntryType::File, 150);
-    const EntryRef d = addTestEntry(store, cursor, EntryType::File, 300);
-    store[d].hardLinks = 3; // counts as 100 for layout
+    const EntryRef d = addTestEntry(store, cursor, EntryType::File, 300 / 3);
+    store[d].hardLinks = 3; // share of a 300-byte file across 3 links
     linkChildren(store, root, {a, b, c, d});
 
     HeaderTreeMap map;
@@ -257,16 +257,16 @@ TEST_CASE("header treemap: entries below minNodeArea are culled") {
     CHECK(map.nodes()[0].childrenCulled);
 }
 
-TEST_CASE("header treemap: a hard-linked file below minNodeArea does not hide later siblings") {
+TEST_CASE("header treemap: a hard-linked file sorts and lays out by its share") {
     DirEntryStore store;
     auto cursor = store.allocateAppendCursor();
-    const EntryRef root = addTestEntry(store, cursor, EntryType::Directory, 19100);
-    // Scanner order is by raw size; layout sizes are 10000, 1 and 100.
+    const EntryRef root = addTestEntry(store, cursor, EntryType::Directory, 10101);
+    // 9000 bytes across 9000 links store a 1-byte share, so the scanner sorts it last.
     const EntryRef big = addTestEntry(store, cursor, EntryType::File, 10000);
-    const EntryRef linked = addTestEntry(store, cursor, EntryType::File, 9000);
-    store[linked].hardLinks = 9000;
     const EntryRef later = addTestEntry(store, cursor, EntryType::File, 100);
-    linkChildren(store, root, {big, linked, later});
+    const EntryRef linked = addTestEntry(store, cursor, EntryType::File, 9000 / 9000);
+    store[linked].hardLinks = 9000;
+    linkChildren(store, root, {big, later, linked});
 
     HeaderTreeMap map;
     map.build(store, root, makeOptions(100.0f + 2.0f * kPadding, 100.0f + kHeader + 2.0f * kPadding));

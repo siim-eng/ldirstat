@@ -1,8 +1,16 @@
 #pragma once
 
 #include <QDateTime>
+#include <QHash>
 #include <QString>
 #include <QTimeZone>
+
+#include <grp.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <vector>
 
 #include "direntry.h"
 #include "direntrystore.h"
@@ -41,18 +49,74 @@ inline QString formatModifiedMinutes(uint32_t packedMinutes) {
     return QDateTime::fromSecsSinceEpoch(seconds, QTimeZone::systemTimeZone()).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
 }
 
+// ls-style permission bits, e.g. "rwxr-x---", with setuid/setgid/sticky as s/S and t/T.
+inline QString formatPermissions(uint16_t mode) {
+    QString out(9, '-');
+    const auto bit = [mode](unsigned mask) {
+        return (mode & mask) != 0;
+    };
+    const auto triple = [&](int at, unsigned r, unsigned w, unsigned x, unsigned special, QChar on, QChar off) {
+        if (bit(r)) out[at] = 'r';
+        if (bit(w)) out[at + 1] = 'w';
+        if (bit(special))
+            out[at + 2] = bit(x) ? on : off;
+        else if (bit(x))
+            out[at + 2] = 'x';
+    };
+    triple(0, S_IRUSR, S_IWUSR, S_IXUSR, S_ISUID, 's', 'S');
+    triple(3, S_IRGRP, S_IWGRP, S_IXGRP, S_ISGID, 's', 'S');
+    triple(6, S_IROTH, S_IWOTH, S_IXOTH, S_ISVTX, 't', 'T');
+    return out;
+}
+
+// User and group names for tooltips, cached per id (UI thread only). Unknown ids show as numbers.
+inline QString ownerName(uint32_t uid) {
+    static QHash<uint32_t, QString> cache;
+    if (auto it = cache.constFind(uid); it != cache.constEnd()) return *it;
+
+    long bufSize = sysconf(_SC_GETPW_R_SIZE_MAX);
+    std::vector<char> buf(bufSize > 0 ? static_cast<size_t>(bufSize) : 16384);
+    struct passwd pw{};
+    struct passwd *result = nullptr;
+    QString name = getpwuid_r(uid, &pw, buf.data(), buf.size(), &result) == 0 && result ? QString::fromLocal8Bit(pw.pw_name)
+                                                                                        : QString::number(uid);
+    cache.insert(uid, name);
+    return name;
+}
+
+inline QString groupName(uint32_t gid) {
+    static QHash<uint32_t, QString> cache;
+    if (auto it = cache.constFind(gid); it != cache.constEnd()) return *it;
+
+    long bufSize = sysconf(_SC_GETGR_R_SIZE_MAX);
+    std::vector<char> buf(bufSize > 0 ? static_cast<size_t>(bufSize) : 16384);
+    struct group gr{};
+    struct group *result = nullptr;
+    QString name = getgrgid_r(gid, &gr, buf.data(), buf.size(), &result) == 0 && result ? QString::fromLocal8Bit(gr.gr_name)
+                                                                                        : QString::number(gid);
+    cache.insert(gid, name);
+    return name;
+}
+
 inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
     const DirEntry &entry = store[ref];
     QString tip = entryFullPath(store, names, ref);
-    tip += '\n' + formatSizePrecise(entry.size);
+    tip += '\n' + QStringLiteral("Size on disk: ") + formatSizePrecise(entry.allocatedSize);
+    if (entry.isFile() && entry.hardLinks > 1) {
+        // The share is rounded down, so the full allocation is approximate.
+        tip += QStringLiteral(" (share of \u2248") + formatSizePrecise(entry.allocatedSize * entry.hardLinks)
+               + QStringLiteral(" across ") + QString::number(entry.hardLinks) + QStringLiteral(" hard links)");
+    }
+    tip += '\n' + QStringLiteral("Apparent size: ") + formatSizePrecise(entry.apparentSize);
+    if (entry.mode != 0) {
+        tip += '\n' + QStringLiteral("Permissions: ") + formatPermissions(entry.mode);
+        tip += '\n' + QStringLiteral("Owner: ") + ownerName(entry.uid) + ':' + groupName(entry.gid);
+    }
     if (entry.isFile()) {
         tip += '\n' + QStringLiteral("Category: ")
                + QString::fromUtf8(FileCategorizer::displayCategoryName(FileCategorizer::categoryForType(entry.fileType)));
         if (entry.modifiedMinutes() != 0) {
             tip += '\n' + QStringLiteral("Modified: ") + formatModifiedMinutes(entry.modifiedMinutes());
-        }
-        if (entry.hardLinks > 1) {
-            tip += '\n' + QString::number(entry.hardLinks) + ' ' + QStringLiteral("hard links");
         }
     }
     if (entry.isDir()) {

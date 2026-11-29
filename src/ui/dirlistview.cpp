@@ -151,7 +151,7 @@ bool DirListView::handleArrowKey(int key, Qt::KeyboardModifiers modifiers) {
 void DirListView::setRoot(const DirEntryStore &store, const NameStore &names, EntryRef root) {
     store_ = &store;
     names_ = &names;
-    rootSize_ = store[root].size;
+    rootSize_ = store[root].allocatedSize;
 
     suppressColumnFocusChanges_ = true;
     truncateColumnsAfter(-1);
@@ -177,7 +177,7 @@ void DirListView::selectEntry(EntryRef ref) {
 
     if (path.empty()) return;
 
-    rootSize_ = (*store_)[path.front()].size;
+    rootSize_ = (*store_)[path.front()].allocatedSize;
 
     suppressColumnFocusChanges_ = true;
     truncateColumnsAfter(-1);

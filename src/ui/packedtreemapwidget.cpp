@@ -111,7 +111,10 @@ void PackedTreeMapWidget::paintEvent(QPaintEvent * /*event*/) {
     if (!store_ || !names_ || !currentDir_.valid() || area.width() <= 0 || area.height() <= 0) return;
 
     ensureLayout();
-    if (treeMap_.nodes().empty()) return;
+    if (treeMap_.nodes().empty()) {
+        paintNoAllocatedData(painter, area, (*store_)[currentDir_]);
+        return;
+    }
 
     painter.save();
     painter.translate(area.topLeft());

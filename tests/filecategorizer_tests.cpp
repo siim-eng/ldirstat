@@ -341,7 +341,7 @@ TEST_CASE("counts file categories across a direntry tree") {
     doc.type = ldirstat::EntryType::File;
     doc.fileType = FileType::ExtPdf;
     doc.hardLinks = 1;
-    doc.size = 100;
+    doc.allocatedSize = 100;
     doc.nextSibling = musicRef;
 
     auto &music = entryStore[musicRef];
@@ -349,7 +349,7 @@ TEST_CASE("counts file categories across a direntry tree") {
     music.type = ldirstat::EntryType::File;
     music.fileType = FileType::ExtMp3;
     music.hardLinks = 2;
-    music.size = 200;
+    music.allocatedSize = 100; // share of 200 across 2 hard links
     music.nextSibling = subdirRef;
 
     auto &subdir = entryStore[subdirRef];
@@ -363,7 +363,7 @@ TEST_CASE("counts file categories across a direntry tree") {
     source.type = ldirstat::EntryType::File;
     source.fileType = FileType::ExtCpp;
     source.hardLinks = 1;
-    source.size = 50;
+    source.allocatedSize = 50;
     source.nextSibling = unknownRef;
 
     auto &unknown = entryStore[unknownRef];
@@ -371,7 +371,7 @@ TEST_CASE("counts file categories across a direntry tree") {
     unknown.type = ldirstat::EntryType::File;
     unknown.fileType = FileType::Unknown;
     unknown.hardLinks = 1;
-    unknown.size = 30;
+    unknown.allocatedSize = 30;
 
     ldirstat::FileCategoryCounter counter(entryStore);
     counter.countTree(rootRef);

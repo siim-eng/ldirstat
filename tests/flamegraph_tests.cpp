@@ -15,8 +15,8 @@ ldirstat::EntryRef addTestEntry(ldirstat::DirEntryStore &entries,
     const ldirstat::EntryRef ref = entries.add(entryCursor);
     auto &entry = entries[ref];
     entry.type = type;
-    entry.size = size;
-    entry.hardLinks = 1;
+    entry.allocatedSize = size;
+    if (entry.isFile()) entry.hardLinks = 1; // shares storage with dirCount
     return ref;
 }
 
@@ -88,16 +88,17 @@ TEST_CASE("flamegraph stops scanning siblings once width cutoff is reached") {
     CHECK(flameGraph.row(1)[1].ref == secondRef);
 }
 
-TEST_CASE("flamegraph skips zero-sized siblings before applying width cutoff") {
+// Sort key == layout size, so zero-sized siblings (inline data, empty files) always trail.
+TEST_CASE("flamegraph applies the width cutoff and never emits zero-sized siblings") {
     ldirstat::DirEntryStore entryStore;
     auto entryCursor = entryStore.allocateAppendCursor();
 
     const ldirstat::EntryRef rootRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::Directory, 100);
     const ldirstat::EntryRef firstRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 60);
-    const ldirstat::EntryRef zeroRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 0);
     const ldirstat::EntryRef secondRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 30);
     const ldirstat::EntryRef culledRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 3);
-    linkChildren(entryStore, rootRef, {firstRef, zeroRef, secondRef, culledRef});
+    const ldirstat::EntryRef zeroRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 0);
+    linkChildren(entryStore, rootRef, {firstRef, secondRef, culledRef, zeroRef});
 
     ldirstat::FlameGraph flameGraph;
     ldirstat::FlameGraphOptions options;

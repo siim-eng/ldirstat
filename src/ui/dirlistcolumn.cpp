@@ -178,12 +178,12 @@ void DirListColumn::buildChildList() {
 
         ChildEntry ce;
         ce.ref = childRef;
-        ce.sizeStr = child.isMountPoint() ? tr("mnt") : formatSize(child.size);
-        ce.pctStr = formatPercent(child.size, rootSize_);
+        ce.sizeStr = child.isMountPoint() ? tr("mnt") : formatSize(child.allocatedSize);
+        ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
         ce.name = QString::fromUtf8(sv.data(), static_cast<int>(sv.size()));
         ce.isDir = child.isDir();
         ce.isMountPoint = child.isMountPoint();
-        ce.sizeTier = sizeTierFor(child.size);
+        ce.sizeTier = sizeTierFor(child.allocatedSize);
 
         children_.push_back(std::move(ce));
         childRef = child.nextSibling;
@@ -212,7 +212,7 @@ void DirListColumn::rebuildVisibleRows() {
         const DirEntry &dir = store_[dirRef_];
         footerDirs_ = dir.dirCount;
         footerFiles_ = dir.fileCount;
-        footerBytes_ = dir.size;
+        footerBytes_ = dir.allocatedSize;
     }
 
     for (int childIndex = 0; childIndex < static_cast<int>(children_.size()); ++childIndex) {
@@ -231,7 +231,7 @@ void DirListColumn::rebuildVisibleRows() {
         } else {
             ++footerFiles_;
         }
-        footerBytes_ += child.size;
+        footerBytes_ += child.allocatedSize;
     }
 }
 

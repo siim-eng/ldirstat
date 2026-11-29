@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "namestore.h"
 
@@ -21,58 +22,64 @@ enum class EntryType : uint8_t {
     Other,
 };
 
-// Reference to a DirEntry in the page-based store.
+// Reference to a DirEntry in the DirEntryStore, packed as pageId << kIndexBits | index.
+// UINT32_MAX is the invalid ref, so page id kMaxPageId + 1 is never handed out.
 struct EntryRef {
-    uint32_t pageId = UINT32_MAX;
-    uint16_t index = UINT16_MAX;
+    static constexpr uint32_t kIndexBits = 15; // DirEntryStore::kEntriesPerPage == 1 << kIndexBits
+    static constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1;
+    static constexpr uint32_t kMaxPageId = (UINT32_MAX >> kIndexBits) - 1;
 
-    bool valid() const { return pageId != UINT32_MAX; }
+    uint32_t value = UINT32_MAX;
+
+    static constexpr EntryRef make(uint32_t pageId, uint32_t index) { return EntryRef{pageId << kIndexBits | index}; }
+
+    constexpr uint32_t pageId() const { return value >> kIndexBits; }
+    constexpr uint32_t index() const { return value & kIndexMask; }
+    constexpr bool valid() const { return value != UINT32_MAX; }
 
     bool operator==(const EntryRef &other) const = default;
 };
 
 inline constexpr EntryRef kNoEntry{};
 
-// A single node in the directory tree.
-// Tree links use EntryRef (page_id + index) into the DirEntryStore.
-// Name data is stored externally in a NameStore; NameRef locates it.
+// One 64-byte tree node. Graphs, sorting and the size column use allocatedSize.
+// Files store their allocated share of stx_blocks * 512 and their full apparent size (stx_size).
+// A directory adds each child's allocatedSize to its own allocation and
+// apparentContribution(child) to its own apparent size.
+// An unscanned mount point contributes zero to both totals.
 struct DirEntry {
     static constexpr uint8_t kCacheSubtreeFlag = 0x1;
+
+    uint64_t allocatedSize = 0; // layout + sort key
+    EntryRef firstChild;        // always invalid for non-directories
+    uint32_t childCount = 0;    // number of direct children; always 0 for non-directories
+    EntryRef nextSibling;
+    EntryType type = EntryType::File;
+    uint8_t flags = 0;
+    uint16_t mode = 0; // full stx_mode (type bits + permission bits)
+    uint64_t apparentSize = 0;
+    EntryRef parent;
+
+    // Directories count regular files in their subtree. Files store Unix epoch minutes.
+    union {
+        uint32_t fileCount = 0;
+        uint32_t packedModifiedMinutes;
+    };
+
+    // Directories count descendant directories, including mount points. Files store stx_nlink.
+    union {
+        uint32_t dirCount = 0;
+        uint32_t hardLinks;
+    };
+
+    FileType fileType{}; // FileType::Unknown for everything but regular files
+    uint16_t reserved = 0;
 
     // Name (page_id + offset + length into NameStore).
     NameRef name;
 
-    EntryType type = EntryType::File;
-    uint8_t flags = 0;
-
-    // Files store apparent bytes. Directories include their own and descendants' allocated bytes,
-    // splitting regular-file allocation across hard links. Unscanned mount points store zero.
-    uint64_t size = 0;
-
-    // Directory/file specific payload at the same offset:
-    //  - directories and mount points use fileCount
-    //  - regular files use fileType + hardLinks
-    union {
-        uint32_t fileCount = 0;
-        struct {
-            FileType fileType;
-            uint16_t hardLinks;
-        };
-    };
-
-    // Directory/file specific payload at the same offset:
-    //  - directories and mount points use dirCount
-    //  - regular files use packedModifiedMinutes (Unix epoch minutes)
-    union {
-        uint32_t dirCount = 0;
-        uint32_t packedModifiedMinutes;
-    };
-
-    // Tree links (EntryRef into DirEntryStore).
-    EntryRef parent;
-    EntryRef firstChild;
-    uint32_t childCount = 0; // number of direct children
-    EntryRef nextSibling;
+    uint32_t uid = 0; // stx_uid
+    uint32_t gid = 0; // stx_gid
 
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }
@@ -89,16 +96,36 @@ struct DirEntry {
     void setModifiedMinutes(uint32_t minutes) { packedModifiedMinutes = minutes; }
 };
 
+// Layout size == sort key: siblings are sorted by it, so graph builders can stop at the first
+// child that is too small.
 inline uint64_t layoutSizeOf(const DirEntry &entry) {
-    if (!entry.isFile() || entry.hardLinks <= 1) return entry.size;
-
-    return entry.size / static_cast<uint64_t>(entry.hardLinks);
+    return entry.allocatedSize;
 }
 
-static_assert(sizeof(EntryRef) == 8);
-static_assert(offsetof(DirEntry, fileCount) == offsetof(DirEntry, fileType));
-static_assert(offsetof(DirEntry, hardLinks) == offsetof(DirEntry, fileType) + sizeof(FileType));
-static_assert(offsetof(DirEntry, dirCount) == offsetof(DirEntry, packedModifiedMinutes));
-static_assert(sizeof(DirEntry) == 64);
+// Use the same hard-link share when adding to or subtracting from a directory's apparent total.
+inline uint64_t apparentContribution(const DirEntry &entry) {
+    if (entry.isFile() && entry.hardLinks > 1) return entry.apparentSize / entry.hardLinks;
+    return entry.apparentSize;
+}
+
+static_assert(sizeof(EntryRef) == 4 && alignof(EntryRef) == 4);
+static_assert(sizeof(DirEntry) == 64 && alignof(DirEntry) == 8);
+static_assert(std::is_standard_layout_v<DirEntry> && std::is_trivially_copyable_v<DirEntry>);
+static_assert(offsetof(DirEntry, allocatedSize) == 0);
+static_assert(offsetof(DirEntry, firstChild) == 8);
+static_assert(offsetof(DirEntry, childCount) == 12);
+static_assert(offsetof(DirEntry, nextSibling) == 16);
+static_assert(offsetof(DirEntry, type) == 20);
+static_assert(offsetof(DirEntry, flags) == 21);
+static_assert(offsetof(DirEntry, mode) == 22);
+static_assert(offsetof(DirEntry, apparentSize) == 24);
+static_assert(offsetof(DirEntry, parent) == 32);
+static_assert(offsetof(DirEntry, fileCount) == 36 && offsetof(DirEntry, packedModifiedMinutes) == 36);
+static_assert(offsetof(DirEntry, dirCount) == 40 && offsetof(DirEntry, hardLinks) == 40);
+static_assert(offsetof(DirEntry, fileType) == 44);
+static_assert(offsetof(DirEntry, reserved) == 46);
+static_assert(offsetof(DirEntry, name) == 48);
+static_assert(offsetof(DirEntry, uid) == 56);
+static_assert(offsetof(DirEntry, gid) == 60);
 
 } // namespace ldirstat

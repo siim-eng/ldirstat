@@ -36,12 +36,6 @@ bool isDotOrDotdot(const char *name) {
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
-uint16_t clampHardLinks(nlink_t links) {
-    constexpr nlink_t kMaxHardLinks = static_cast<nlink_t>(std::numeric_limits<uint16_t>::max());
-    if (links > kMaxHardLinks) return std::numeric_limits<uint16_t>::max();
-    return static_cast<uint16_t>(links);
-}
-
 bool isExecutableByMode(mode_t mode) {
     return S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
 }
@@ -53,6 +47,8 @@ struct EntryStat {
     dev_t dev;
     mode_t mode;
     nlink_t nlink;
+    uid_t uid;
+    gid_t gid;
     int64_t mtimeSeconds;
     int64_t btimeSeconds; // 0 when the filesystem doesn't report birth time
 };
@@ -65,6 +61,8 @@ bool statEntryFallback(int dirFd, const char *name, EntryStat &out) {
     out.dev = st.st_dev;
     out.mode = st.st_mode;
     out.nlink = st.st_nlink;
+    out.uid = st.st_uid;
+    out.gid = st.st_gid;
     out.mtimeSeconds = static_cast<int64_t>(st.st_mtim.tv_sec);
     out.btimeSeconds = 0;
     return true;
@@ -80,6 +78,8 @@ bool statEntry(int dirFd, const char *name, EntryStat &out) {
         out.dev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
         out.mode = stx.stx_mode;
         out.nlink = stx.stx_nlink;
+        out.uid = stx.stx_uid;
+        out.gid = stx.stx_gid;
         out.mtimeSeconds = stx.stx_mtime.tv_sec;
         out.btimeSeconds = (stx.stx_mask & STATX_BTIME) != 0 ? stx.stx_btime.tv_sec : 0;
         return true;
@@ -88,6 +88,33 @@ bool statEntry(int dirFd, const char *name, EntryStat &out) {
     if (errno != ENOSYS && errno != EPERM) return false;
 #endif
     return statEntryFallback(dirFd, name, out);
+}
+
+// Own attributes of a scan root (the scan root or a continued mount point).
+void fillRootEntry(DirEntry &entry, const struct stat &st) {
+    entry.type = EntryType::Directory;
+    entry.allocatedSize = static_cast<uint64_t>(st.st_blocks) * 512;
+    entry.apparentSize = static_cast<uint64_t>(st.st_size);
+    entry.mode = static_cast<uint16_t>(st.st_mode);
+    entry.uid = st.st_uid;
+    entry.gid = st.st_gid;
+}
+
+// Stable descending sort by size. Ties keep chain order (getdents order before the first sort).
+// Insertion sort for small directories avoids std::stable_sort's temporary buffer per call.
+template<typename T> void stableSortBySizeDescending(std::vector<T> &items) {
+    constexpr size_t kInsertionSortLimit = 24;
+    if (items.size() <= kInsertionSortLimit) {
+        for (size_t i = 1; i < items.size(); ++i) {
+            const T item = items[i];
+            size_t j = i;
+            for (; j > 0 && items[j - 1].size < item.size; --j)
+                items[j] = items[j - 1];
+            items[j] = item;
+        }
+        return;
+    }
+    std::stable_sort(items.begin(), items.end(), [](const T &a, const T &b) { return a.size > b.size; });
 }
 
 bool isCachePathComponent(const char *component, size_t len) {
@@ -177,9 +204,12 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     DirEntryStore::AppendCursor entryCursor = entryStore_.allocateAppendCursor();
     NameStore::AppendCursor nameCursor = nameStore_.allocateAppendCursor();
     EntryRef rootRef = entryStore_.add(entryCursor);
+    if (!rootRef.valid()) {
+        truncated_.store(true, std::memory_order_relaxed);
+        return kNoEntry;
+    }
     DirEntry &root = entryStore_[rootRef];
-    root.type = EntryType::Directory;
-    root.size = static_cast<uint64_t>(rootSt.st_blocks) * 512;
+    fillRootEntry(root, rootSt);
     root.name = nameStore_.add(nameCursor, rootPath);
     root.setCacheSubtree(pathContainsCacheComponent(rootPath.c_str()));
     scanRoot_ = rootRef;
@@ -212,8 +242,7 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
     rootDev_ = rootSt.st_dev;
 
     DirEntry &rootEntry = entryStore_[root];
-    rootEntry.type = EntryType::Directory;
-    rootEntry.size = static_cast<uint64_t>(rootSt.st_blocks) * 512;
+    fillRootEntry(rootEntry, rootSt);
     rootEntry.fileCount = 0;
     rootEntry.dirCount = 0;
     rootEntry.firstChild = kNoEntry;
@@ -243,7 +272,8 @@ void Scanner::commitContinueScan(EntryRef root) {
     EntryRef ancestor = rootEntry.parent;
     while (ancestor.valid()) {
         DirEntry &entry = entryStore_[ancestor];
-        entry.size += rootEntry.size;
+        entry.allocatedSize += rootEntry.allocatedSize;
+        entry.apparentSize += rootEntry.apparentSize;
         entry.fileCount += rootEntry.fileCount;
         entry.dirCount += rootEntry.dirCount;
         ancestor = entry.parent;
@@ -259,7 +289,8 @@ void Scanner::revertContinueScan(EntryRef root) {
 
     DirEntry &rootEntry = entryStore_[root];
     rootEntry.type = EntryType::MountPoint;
-    rootEntry.size = 0;
+    rootEntry.allocatedSize = 0;
+    rootEntry.apparentSize = 0;
     rootEntry.fileCount = 0;
     rootEntry.dirCount = 0;
     rootEntry.firstChild = kNoEntry;
@@ -269,6 +300,13 @@ void Scanner::revertContinueScan(EntryRef root) {
 void Scanner::stop() {
     // Workers poll stop_ between directories (DirWorkQueue::take()), between
     // getdents batches (scanDir()) and between directories in sortBySize().
+    stopRequested_.store(true);
+    stop_.store(true);
+    queue_.wakeAll();
+}
+
+void Scanner::stopTruncated() {
+    truncated_.store(true, std::memory_order_relaxed);
     stop_.store(true, std::memory_order_relaxed);
     queue_.wakeAll();
 }
@@ -298,7 +336,8 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
             // file/size totals.
             parent.fileCount += entry.fileCount;
             parent.dirCount += entry.dirCount;
-            parent.size += entry.size;
+            parent.allocatedSize += entry.allocatedSize;
+            parent.apparentSize += entry.apparentSize;
         }
         dirPopped = false;
         child = entry.nextSibling;
@@ -317,7 +356,8 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
         DirEntry &entry = entryStore_[ancestor];
         entry.fileCount += rootEntry.fileCount;
         entry.dirCount += rootEntry.dirCount;
-        entry.size += rootEntry.size;
+        entry.allocatedSize += rootEntry.allocatedSize;
+        entry.apparentSize += rootEntry.apparentSize;
         ancestor = entry.parent;
     }
 }
@@ -357,6 +397,8 @@ void Scanner::buildPath(EntryRef ref, std::vector<char> &pathBuf) {
 
 void Scanner::resetRuntimeState() {
     stop_.store(false, std::memory_order_relaxed);
+    stopRequested_.store(false, std::memory_order_relaxed);
+    truncated_.store(false, std::memory_order_relaxed);
     filesScanned_.store(0, std::memory_order_relaxed);
     dirsScanned_.store(0, std::memory_order_relaxed);
     scanRoot_ = kNoEntry;
@@ -377,15 +419,24 @@ void Scanner::runScanWorkers(EntryRef root,
 
     queue_.reset(root);
 
-    std::vector<std::jthread> workers;
-    workers.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        workers.emplace_back([this, entryCursor = entryCursors[i], nameCursor = nameCursors[i]] {
-            WorkerCtx ctx(entryCursor, nameCursor);
-            workerLoop(ctx);
-        });
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            workers.emplace_back([this, entryCursor = entryCursors[i], nameCursor = nameCursors[i]] {
+                WorkerCtx ctx(entryCursor, nameCursor);
+                workerLoop(ctx);
+            });
+        }
+        // Each std::jthread joins when `workers` goes out of scope.
     }
-    // Each std::jthread joins when `workers` goes out of scope.
+
+    // Clear the worker stop flag so the partial tree can be sorted.
+    // Check for user cancellation after clearing it so a racing stop() still takes effect.
+    if (truncated_.load()) {
+        stop_.store(false);
+        if (stopRequested_.load()) stop_.store(true);
+    }
 }
 
 void Scanner::workerLoop(WorkerCtx &ctx) {
@@ -407,8 +458,10 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     uint32_t files = 0;
     uint32_t dirs = 0;
     uint64_t totalAllocatedBytes = 0;
+    uint64_t totalApparentBytes = 0;
+    bool outOfEntries = false;
 
-    for (;;) {
+    while (!outOfEntries) {
         if (stop_.load(std::memory_order_relaxed)) break;
 
         // using syscall instead of readdir allows us to reuse buffer, readdir does malloc internally
@@ -421,8 +474,14 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
 
             if (isDotOrDotdot(d->d_name)) continue;
 
-            // Create entry.
+            // Create entry. Without free entry pages the scan stops; the entries added so far keep
+            // consistent totals because this directory is still finished below.
             EntryRef ref = entryStore_.add(ctx.entryCursor);
+            if (!ref.valid()) {
+                outOfEntries = true;
+                stopTruncated();
+                break;
+            }
             DirEntry &entry = entryStore_.at(ref);
             const std::string_view nameView{d->d_name};
             entry.name = nameStore_.add(ctx.nameCursor, nameView);
@@ -434,7 +493,10 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
 
             uint64_t allocatedBytes = 0;
             if (haveStat) {
-                entry.size = st.size;
+                entry.apparentSize = st.size;
+                entry.mode = static_cast<uint16_t>(st.mode);
+                entry.uid = st.uid;
+                entry.gid = st.gid;
 
                 allocatedBytes = st.blocks * 512;
                 if (S_ISREG(st.mode)) {
@@ -465,7 +527,7 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
 
             if (entry.type == EntryType::Directory && haveStat && st.dev != rootDev_) {
                 entry.type = EntryType::MountPoint;
-                entry.size = 0;
+                entry.apparentSize = 0;
                 allocatedBytes = 0;
             }
 
@@ -476,7 +538,7 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
                 if (fileType == FileType::Unknown && haveStat && isExecutableByMode(st.mode)) fileType = FileType::Executable;
                 if (fileType == FileType::Unknown && cacheSubtree) fileType = FileType::Cache;
                 entry.fileType = fileType;
-                entry.hardLinks = haveStat ? clampHardLinks(st.nlink) : 0;
+                entry.hardLinks = haveStat ? static_cast<uint32_t>(st.nlink) : 0;
                 entry.setModifiedMinutes(haveStat ? packModifiedMinutes(st) : 0);
             }
 
@@ -486,11 +548,11 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
             } else if (entry.isDir()) {
                 ++dirs;
             }
-            if (entry.type == EntryType::Directory) {
-                // propagate() adds these blocks to the parent with the subtree total.
-                entry.size = allocatedBytes;
-            } else {
+            entry.allocatedSize = allocatedBytes;
+            // propagate() adds a directory's own bytes to the parent with its subtree total.
+            if (entry.type != EntryType::Directory) {
                 totalAllocatedBytes += allocatedBytes;
+                totalApparentBytes += apparentContribution(entry);
             }
 
             // Chain child into parent's child list.
@@ -510,7 +572,8 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
 
     parent.fileCount = files;
     parent.dirCount = dirs;
-    parent.size += totalAllocatedBytes;
+    parent.allocatedSize += totalAllocatedBytes;
+    parent.apparentSize += totalApparentBytes;
 
     filesScanned_.fetch_add(files, std::memory_order_relaxed);
     dirsScanned_.fetch_add(1, std::memory_order_relaxed);
@@ -525,11 +588,11 @@ void Scanner::sortDirectoryChildren(EntryRef dirRef, std::vector<SortEntry> &scr
     scratch.clear();
     EntryRef child = dir.firstChild;
     while (child.valid()) {
-        scratch.push_back({entryStore_[child].size, child});
+        scratch.push_back({entryStore_[child].allocatedSize, child});
         child = entryStore_[child].nextSibling;
     }
 
-    std::sort(scratch.begin(), scratch.end(), [](const SortEntry &a, const SortEntry &b) { return a.size > b.size; });
+    stableSortBySizeDescending(scratch);
 
     dir.firstChild = scratch[0].ref;
     for (size_t i = 0; i + 1 < scratch.size(); ++i)

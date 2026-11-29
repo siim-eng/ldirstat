@@ -122,16 +122,10 @@ void HeaderTreeMap::layoutChildren(const DirEntryStore &store, const HeaderTreeM
 
         const double scale = static_cast<double>(freeRect.area()) / static_cast<double>(sizeLeft);
         const DirEntry &candidate = store[next];
-        // Siblings are sorted by raw size, an upper bound for layoutSizeOf().
-        if (static_cast<double>(candidate.size) * scale < options.minNodeArea) {
-            nodes_[nodeIndex].childrenCulled = true;
-            break;
-        }
-        // Hard-linked files can fall below the minimum out of order.
+        // Siblings are sorted by layoutSizeOf(), so every later sibling is too small as well.
         if (static_cast<double>(layoutSizeOf(candidate)) * scale < options.minNodeArea) {
             nodes_[nodeIndex].childrenCulled = true;
-            next = skipEmptySiblings(store, candidate.nextSibling);
-            continue;
+            break;
         }
 
         const Row row = gatherRow(store, options, next, std::min(freeRect.width, freeRect.height), scale);

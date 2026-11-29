@@ -25,6 +25,13 @@ configure_file(packaging/linux/ldirstat.metainfo.xml.in
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
+# Sanitizer builds, e.g. cmake -B build-tsan -DLDIRSTAT_SANITIZE=thread (also: address,undefined).
+set(LDIRSTAT_SANITIZE "" CACHE STRING "Comma-separated -fsanitize= list for all targets")
+if(LDIRSTAT_SANITIZE)
+    add_compile_options(-fsanitize=${LDIRSTAT_SANITIZE} -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=${LDIRSTAT_SANITIZE})
+endif()
+
 # Core library (no Qt).
 add_library(ldirstat_core STATIC
     src/core/scanner.cpp
@@ -100,6 +107,11 @@ target_link_libraries(scanmounts PRIVATE ldirstat_core)
 add_executable(gentree bench/gentree.cpp)
 target_link_libraries(gentree PRIVATE ldirstat_core)
 
+add_executable(direntry_layout_bench bench/direntry_layout_bench.cpp)
+
+add_executable(graphbench bench/graphbench.cpp)
+target_link_libraries(graphbench PRIVATE ldirstat_core)
+
 # Static analysis: cmake -B build -DENABLE_CPPCHECK=ON
 option(ENABLE_CPPCHECK "Run cppcheck during build" OFF)
 if(ENABLE_CPPCHECK)
@@ -150,6 +162,18 @@ if(BUILD_TESTING)
     target_include_directories(scanner_tests PRIVATE third_party)
     target_link_libraries(scanner_tests PRIVATE ldirstat_core)
     add_test(NAME scanner_tests COMMAND scanner_tests)
+
+    add_executable(direntrystore_tests tests/direntrystore_tests.cpp)
+    target_include_directories(direntrystore_tests PRIVATE third_party)
+    target_link_libraries(direntrystore_tests PRIVATE ldirstat_core)
+    add_test(NAME direntrystore_tests COMMAND direntrystore_tests)
+    # ~390 MiB of address space: entry page allocation must fail with an invalid cursor, not throw.
+    if(NOT LDIRSTAT_SANITIZE)
+        add_test(NAME direntrystore_tests_allocation_failure
+                 COMMAND sh -c "ulimit -v 400000 && exec \"$<TARGET_FILE:direntrystore_tests>\" -tc=page?allocation?failure*"
+        )
+        set_tests_properties(direntrystore_tests_allocation_failure PROPERTIES ENVIRONMENT LDIRSTAT_EXPECT_ALLOCATION_FAILURE=1)
+    endif()
 
     add_executable(dirworkqueue_tests tests/dirworkqueue_tests.cpp)
     target_include_directories(dirworkqueue_tests PRIVATE third_party)

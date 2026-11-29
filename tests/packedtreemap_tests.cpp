@@ -24,8 +24,8 @@ EntryRef addTestEntry(DirEntryStore &entries, DirEntryStore::AppendCursor &curso
     const EntryRef ref = entries.add(cursor);
     auto &entry = entries[ref];
     entry.type = type;
-    entry.size = size;
-    entry.hardLinks = 1;
+    entry.allocatedSize = size;
+    if (entry.isFile()) entry.hardLinks = 1; // shares storage with dirCount
     return ref;
 }
 
@@ -73,14 +73,14 @@ public:
                 const uint64_t size = (next() % 5 == 0) ? 0 : 1 + next() % 100000;
                 child = addTestEntry(entries, cursor, EntryType::File, size);
             }
-            total += entries[child].size;
+            total += entries[child].allocatedSize;
             children.push_back(child);
         }
         std::stable_sort(children.begin(), children.end(), [&entries](EntryRef a, EntryRef b) {
-            return entries[a].size > entries[b].size;
+            return entries[a].allocatedSize > entries[b].allocatedSize;
         });
         linkChildren(entries, dir, children);
-        entries[dir].size = total;
+        entries[dir].allocatedSize = total;
         return dir;
     }
 
@@ -134,8 +134,8 @@ TEST_CASE("packed treemap: child areas are proportional to layout sizes and fill
     const EntryRef a = addTestEntry(store, cursor, EntryType::File, 500);
     const EntryRef b = addTestEntry(store, cursor, EntryType::File, 250);
     const EntryRef c = addTestEntry(store, cursor, EntryType::File, 150);
-    // Two hard links: counts half its size for layout purposes.
-    const EntryRef d = addTestEntry(store, cursor, EntryType::File, 200);
+    // Two hard links of a 200-byte file: the entry stores its share.
+    const EntryRef d = addTestEntry(store, cursor, EntryType::File, 200 / 2);
     store[d].hardLinks = 2;
     linkChildren(store, root, {a, b, c, d});
 
@@ -236,16 +236,16 @@ TEST_CASE("packed treemap: masses of tiny files are culled instead of drawn as s
     CHECK(childIndices(map, 0).size() > 1);
 }
 
-TEST_CASE("packed treemap: a hard-linked file below minNodeArea does not hide later siblings") {
+TEST_CASE("packed treemap: a hard-linked file sorts and lays out by its share") {
     DirEntryStore store;
     auto cursor = store.allocateAppendCursor();
-    const EntryRef root = addTestEntry(store, cursor, EntryType::Directory, 13900);
-    // Scanner order is by raw size; layout sizes are 5000, 1 and 4000.
+    const EntryRef root = addTestEntry(store, cursor, EntryType::Directory, 9001);
+    // 4900 bytes across 4900 links store a 1-byte share, so the scanner sorts it last.
     const EntryRef big = addTestEntry(store, cursor, EntryType::File, 5000);
-    const EntryRef linked = addTestEntry(store, cursor, EntryType::File, 4900);
-    store[linked].hardLinks = 4900;
     const EntryRef later = addTestEntry(store, cursor, EntryType::File, 4000);
-    linkChildren(store, root, {big, linked, later});
+    const EntryRef linked = addTestEntry(store, cursor, EntryType::File, 4900 / 4900);
+    store[linked].hardLinks = 4900;
+    linkChildren(store, root, {big, later, linked});
 
     PackedTreeMap map;
     map.build(store, root, squareOptions(100.0f));

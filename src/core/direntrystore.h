@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <vector>
 
@@ -12,14 +13,12 @@
 
 namespace ldirstat {
 
-// Page-based arena for DirEntry nodes. Each page holds 32768 entries.
-// Grows by adding pages — never reallocates existing pages.
-// Workers get their own page to write to; page allocation is thread-safe,
-// writing within a page is not. Read-side page lookup is protected by a
-// shared mutex so the store can keep growing without a fixed page cap.
+// Each worker appends to its own page of 32,768 entries. Entry addresses stay stable as pages are added.
+// Use at() while workers can allocate pages. Use operator[] after they finish.
 class DirEntryStore {
 public:
-    static constexpr uint32_t kEntriesPerPage = 32768;
+    static constexpr uint32_t kEntriesPerPage = 1u << EntryRef::kIndexBits;
+    static constexpr uint32_t kMaxPages = EntryRef::kMaxPageId + 1;
 
 private:
     static constexpr size_t kPageAlignment = 64;
@@ -32,9 +31,15 @@ private:
 public:
     using PageHandle = Page;
 
+    // maxPages caps the store below kMaxPages (tests use it to exercise the out-of-pages path).
+    explicit DirEntryStore(uint32_t maxPages = kMaxPages)
+        : maxPages_(maxPages < kMaxPages ? maxPages : kMaxPages) {}
+
     struct AppendCursor {
-        uint32_t pageId = 0;
+        uint32_t pageId = UINT32_MAX;
         PageHandle *page = nullptr;
+
+        bool valid() const { return page != nullptr; }
     };
 
     void clear() {
@@ -43,20 +48,28 @@ public:
     }
 
     // Thread-safe. Allocates a new empty page and returns an append cursor
-    // that can be used without page lookup on the hot path.
+    // that can be used without page lookup on the hot path. Returns an
+    // invalid cursor at the page cap or when the allocation fails (ENOMEM).
     AppendCursor allocateAppendCursor() {
-        auto page = std::make_unique<Page>();
-        std::unique_lock lock(mutex_);
-        assert(pages_.size() < UINT32_MAX);
-        auto id = static_cast<uint32_t>(pages_.size());
-        pages_.push_back(std::move(page));
-        return {id, pages_.back().get()};
+        {
+            std::shared_lock lock(mutex_);
+            if (pages_.size() >= maxPages_) return {};
+        }
+        try {
+            auto page = std::make_unique<Page>();
+            std::unique_lock lock(mutex_);
+            // Re-check: other workers may have taken the last pages while this one allocated.
+            // cppcheck-suppress knownConditionTrueFalse
+            if (pages_.size() >= maxPages_) return {};
+            auto id = static_cast<uint32_t>(pages_.size());
+            pages_.push_back(std::move(page));
+            return {id, pages_.back().get()};
+        } catch (const std::bad_alloc &) {
+            return {};
+        }
     }
 
-    // Returns up to maxCount non-full pages as append cursors. Call this
-    // before launching workers, while page allocation is still single-threaded.
-    // Pages with 5% or less free space are skipped so startup seeding only
-    // reuses pages that still have meaningful headroom.
+    // Before starting workers, take up to maxCount pages with more than 5% free space.
     std::vector<AppendCursor> reusableAppendCursors(size_t maxCount) {
         std::vector<AppendCursor> cursors;
         cursors.reserve(maxCount);
@@ -73,66 +86,51 @@ public:
 
     // NOT thread-safe per page. Caller must have exclusive access to cursor.page.
     // Returns an EntryRef to the claimed entry. If the page is full, allocates
-    // a new page and updates the cursor.
+    // a new page and updates the cursor. Returns kNoEntry when no page can be allocated.
     EntryRef add(AppendCursor &cursor) {
-        Page *page = cursor.page;
-        assert(page != nullptr);
-
-        if (page->used >= kEntriesPerPage) {
+        if (!cursor.valid() || cursor.page->used >= kEntriesPerPage) {
             cursor = allocateAppendCursor();
-            page = cursor.page;
+            if (!cursor.valid()) return kNoEntry;
         }
 
-        EntryRef ref{cursor.pageId, static_cast<uint16_t>(page->used)};
-        ++page->used;
+        const EntryRef ref = EntryRef::make(cursor.pageId, cursor.page->used);
+        ++cursor.page->used;
         return ref;
     }
 
     // Unlocked lookup — use only when the store is not growing (post-scan).
-    DirEntry &operator[](EntryRef ref) { return pageFor(ref.pageId)->entries[ref.index]; }
-    const DirEntry &operator[](EntryRef ref) const { return pageFor(ref.pageId)->entries[ref.index]; }
+    DirEntry &operator[](EntryRef ref) { return pageFor(ref.pageId())->entries[ref.index()]; }
+    const DirEntry &operator[](EntryRef ref) const { return pageFor(ref.pageId())->entries[ref.index()]; }
 
     // Thread-safe lookup — safe to call while other threads may allocate pages.
-    DirEntry &at(EntryRef ref) { return safePageFor(ref.pageId)->entries[ref.index]; }
-    const DirEntry &at(EntryRef ref) const { return safePageFor(ref.pageId)->entries[ref.index]; }
+    DirEntry &at(EntryRef ref) { return safePageFor(ref.pageId())->entries[ref.index()]; }
+    const DirEntry &at(EntryRef ref) const { return safePageFor(ref.pageId())->entries[ref.index()]; }
 
-    // Unhook an entry from the tree and propagate size/count changes up.
-    // The entry's storage is not freed (arena allocator), but it becomes
-    // unreachable from the tree.
+    // Detach the subtree, subtract its totals from each ancestor and restore sibling order.
+    // The arena retains the detached entries until clear().
     void remove(EntryRef ref) {
         DirEntry &entry = (*this)[ref];
         EntryRef parentRef = entry.parent;
         if (!parentRef.valid()) return;
 
-        // Unlink from parent's child list.
-        DirEntry &parent = (*this)[parentRef];
-        if (parent.firstChild == ref) {
-            parent.firstChild = entry.nextSibling;
-        } else {
-            EntryRef prev = parent.firstChild;
-            while (prev.valid()) {
-                DirEntry &prevEntry = (*this)[prev];
-                if (prevEntry.nextSibling == ref) {
-                    prevEntry.nextSibling = entry.nextSibling;
-                    break;
-                }
-                prev = prevEntry.nextSibling;
-            }
-        }
-        parent.childCount--;
+        unlinkChild((*this)[parentRef], ref);
 
         // Propagate size and count changes up to root.
-        uint64_t removedSize = entry.size;
-        uint32_t removedFiles = entry.isDir() ? entry.fileCount : 1;
-        uint32_t removedDirs = entry.isDir() ? (entry.dirCount + 1) : 0;
+        const uint64_t removedAllocated = entry.allocatedSize;
+        const uint64_t removedApparent = apparentContribution(entry);
+        const uint32_t removedFiles = entry.isDir() ? entry.fileCount : (entry.isFile() ? 1 : 0);
+        const uint32_t removedDirs = entry.isDir() ? (entry.dirCount + 1) : 0;
 
-        EntryRef ancestor = parentRef;
-        while (ancestor.valid()) {
+        for (EntryRef ancestor = parentRef; ancestor.valid(); ancestor = (*this)[ancestor].parent) {
             DirEntry &a = (*this)[ancestor];
-            a.size -= removedSize;
+            a.allocatedSize -= removedAllocated;
+            a.apparentSize -= removedApparent;
             a.fileCount -= removedFiles;
             a.dirCount -= removedDirs;
-            ancestor = a.parent;
+        }
+        if (removedAllocated != 0) {
+            for (EntryRef ancestor = parentRef; ancestor.valid(); ancestor = (*this)[ancestor].parent)
+                repositionShrunk(ancestor);
         }
 
         // Clear the removed entry's links.
@@ -146,6 +144,42 @@ public:
     }
 
 private:
+    void unlinkChild(DirEntry &parent, EntryRef ref) {
+        const EntryRef next = (*this)[ref].nextSibling;
+        if (parent.firstChild == ref) {
+            parent.firstChild = next;
+        } else {
+            for (EntryRef prev = parent.firstChild; prev.valid(); prev = (*this)[prev].nextSibling) {
+                DirEntry &prevEntry = (*this)[prev];
+                if (prevEntry.nextSibling == ref) {
+                    prevEntry.nextSibling = next;
+                    break;
+                }
+            }
+        }
+        parent.childCount--;
+    }
+
+    // Move the smaller entry past larger siblings, stopping before the first tie.
+    void repositionShrunk(EntryRef ref) {
+        DirEntry &entry = (*this)[ref];
+        if (!entry.parent.valid()) return;
+        const EntryRef next = entry.nextSibling;
+        if (!next.valid() || (*this)[next].allocatedSize <= entry.allocatedSize) return;
+
+        DirEntry &parent = (*this)[entry.parent];
+        unlinkChild(parent, ref);
+        parent.childCount++;
+
+        EntryRef after = next;
+        for (EntryRef candidate = (*this)[after].nextSibling;
+             candidate.valid() && (*this)[candidate].allocatedSize > entry.allocatedSize;
+             candidate = (*this)[candidate].nextSibling)
+            after = candidate;
+        entry.nextSibling = (*this)[after].nextSibling;
+        (*this)[after].nextSibling = ref;
+    }
+
     Page *pageFor(uint32_t pageId) { return pages_[pageId].get(); }
     const Page *pageFor(uint32_t pageId) const { return pages_[pageId].get(); }
 
@@ -160,6 +194,7 @@ private:
 
     std::vector<std::unique_ptr<Page>> pages_;
     mutable std::shared_mutex mutex_;
+    uint32_t maxPages_;
 };
 
 } // namespace ldirstat
