@@ -40,6 +40,9 @@ add_library(ldirstat_core STATIC
     src/core/packedtreemap.cpp
     src/core/headertreemap.cpp
     src/core/filesystem.cpp
+    src/core/fileindex.cpp
+    src/core/filequery.cpp
+    src/core/filequeryrunner.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_link_libraries(ldirstat_core PRIVATE pthread)
@@ -109,6 +112,9 @@ target_link_libraries(gentree PRIVATE ldirstat_core)
 
 add_executable(graphbench bench/graphbench.cpp)
 target_link_libraries(graphbench PRIVATE ldirstat_core)
+
+add_executable(filelistbench bench/filelistbench.cpp)
+target_link_libraries(filelistbench PRIVATE ldirstat_core)
 
 # Static analysis: cmake -B build -DENABLE_CPPCHECK=ON
 option(ENABLE_CPPCHECK "Run cppcheck during build" OFF)
@@ -182,4 +188,9 @@ if(BUILD_TESTING)
     target_include_directories(modifiedtimehistogram_tests PRIVATE third_party)
     target_link_libraries(modifiedtimehistogram_tests PRIVATE ldirstat_core)
     add_test(NAME modifiedtimehistogram_tests COMMAND modifiedtimehistogram_tests)
+
+    add_executable(filelist_tests tests/filelist_tests.cpp)
+    target_include_directories(filelist_tests PRIVATE third_party)
+    target_link_libraries(filelist_tests PRIVATE ldirstat_core)
+    add_test(NAME filelist_tests COMMAND filelist_tests)
 endif()

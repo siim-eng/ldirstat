@@ -1,0 +1,63 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ldirstat {
+
+// ASCII-only case folding: A-Z -> a-z, every other byte unchanged (design doc C7).
+constexpr char foldAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+// One ANDed term of a query. New kinds (regex, size:, mtime:, ext:, ...) get their own Kind and fields.
+struct QueryTerm {
+    enum class Kind : uint8_t {
+        Text, // `text` is a substring of the folded path relative to the root, file name included
+    };
+
+    Kind kind = Kind::Text;
+    std::string text;   // Text: ASCII-folded needle, never empty
+    uint32_t begin = 0; // byte span of the token in the query text
+    uint32_t end = 0;
+};
+
+struct QueryDiagnostic {
+    enum class Severity : uint8_t {
+        Error,
+        Warning
+    };
+
+    Severity severity = Severity::Error;
+    uint32_t begin = 0; // byte span in the query text
+    uint32_t end = 0;
+    std::string message; // English; the UI may map it to tr() later
+};
+
+// The runner matches at most this many text terms in one pass (one bit each).
+inline constexpr size_t kMaxTextTerms = 8;
+
+struct FileQuery {
+    std::vector<QueryTerm> terms; // all must match
+
+    bool empty() const { return terms.empty(); }
+    // False: the runner can skip names and paths entirely.
+    bool needsNames() const;
+};
+
+struct ParsedQuery {
+    FileQuery query;
+    std::vector<QueryDiagnostic> diagnostics;
+
+    bool ok() const;
+};
+
+// Splits on ASCII whitespace; every token is a Text term. No quotes, negation or field tokens yet:
+// "size:>1G" and "-foo" are plain text. Exact duplicate tokens are dropped. Tokens past kMaxTextTerms
+// are dropped with an Error diagnostic. An empty query matches every file under the root.
+ParsedQuery parseFileQuery(std::string_view text);
+
+} // namespace ldirstat
