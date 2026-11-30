@@ -64,6 +64,7 @@ signals:
     void contextMenuRequested(ldirstat::EntryRef ref, QPoint globalPos);
 
 protected:
+    bool event(QEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;

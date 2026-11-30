@@ -404,16 +404,17 @@ void Scanner::resetRuntimeState() {
     scanRoot_ = kNoEntry;
 }
 
-// Scans the tree below `root` and returns once every directory is done or
-// stop() was called. Worker i appends to entryCursors[i] / nameCursors[i];
-// workers beyond the end of either vector get freshly allocated pages.
 void Scanner::runScanWorkers(EntryRef root,
                              int workerCount,
                              std::vector<DirEntryStore::AppendCursor> entryCursors,
                              std::vector<NameStore::AppendCursor> nameCursors) {
-    const auto count = static_cast<size_t>(workerCount);
-    while (entryCursors.size() < count)
+    while (entryCursors.size() < static_cast<size_t>(workerCount))
         entryCursors.push_back(entryStore_.allocateAppendCursor());
+    // A worker without a page could stop the scan while another worker still has room.
+    std::erase_if(entryCursors, [](const DirEntryStore::AppendCursor &c) { return !c.valid(); });
+    // Keep one worker so an empty directory can finish even without an entry page.
+    const size_t count = std::max<size_t>(entryCursors.size(), 1);
+    entryCursors.resize(count);
     while (nameCursors.size() < count)
         nameCursors.push_back(nameStore_.allocateAppendCursor());
 

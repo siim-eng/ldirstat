@@ -752,7 +752,14 @@ void MainWindow::onScanFinished(EntryRef root) {
         toolbar_->setVisible(false);
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
-        QMessageBox::warning(this, tr("Scan Failed"), tr("Unable to scan \"%1\".").arg(lastScanPath_));
+        if (scanner_.truncated()) {
+            QMessageBox::warning(
+                this,
+                tr("Scan Failed"),
+                tr("Unable to scan \"%1\": out of memory.\n\nNo entries could be allocated.").arg(lastScanPath_));
+        } else {
+            QMessageBox::warning(this, tr("Scan Failed"), tr("Unable to scan \"%1\".").arg(lastScanPath_));
+        }
         return;
     }
 

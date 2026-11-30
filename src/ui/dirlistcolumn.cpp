@@ -1,9 +1,11 @@
 #include "dirlistcolumn.h"
+#include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
 #include "iconutil.h"
 #include "modifiedtimehistogramdialog.h"
 
 #include <QEvent>
+#include <QHelpEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
@@ -12,6 +14,7 @@
 #include <QStyle>
 #include <QTimer>
 #include <QToolButton>
+#include <QToolTip>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -496,6 +499,21 @@ void DirListColumn::paintEvent(QPaintEvent * /*event*/) {
 
     painter.setPen(palette().mid().color());
     painter.drawLine(width() - 1, 0, width() - 1, height());
+}
+
+// Row tooltips expose details for entries too small to appear in the graph.
+bool DirListColumn::event(QEvent *event) {
+    if (event->type() != QEvent::ToolTip) return QWidget::event(event);
+
+    const auto *help = static_cast<QHelpEvent *>(event);
+    const int childIndex = childIndexAtRow(hitTestRow(help->pos()));
+    if (childIndex < 0) {
+        QToolTip::hideText();
+        event->ignore();
+        return true;
+    }
+    QToolTip::showText(help->globalPos(), entryTooltip(store_, names_, children_[childIndex].ref), this);
+    return true;
 }
 
 void DirListColumn::mousePressEvent(QMouseEvent *event) {

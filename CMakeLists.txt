@@ -107,8 +107,6 @@ target_link_libraries(scanmounts PRIVATE ldirstat_core)
 add_executable(gentree bench/gentree.cpp)
 target_link_libraries(gentree PRIVATE ldirstat_core)
 
-add_executable(direntry_layout_bench bench/direntry_layout_bench.cpp)
-
 add_executable(graphbench bench/graphbench.cpp)
 target_link_libraries(graphbench PRIVATE ldirstat_core)
 

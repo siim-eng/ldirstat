@@ -808,4 +808,23 @@ TEST_CASE("a scan that runs out of entry pages is reported truncated with consis
     CHECK_FALSE(scanner.truncated());
 }
 
+TEST_CASE("workers without an entry page do not truncate a scan that fits the pages it has") {
+    TempDir tempDir;
+    for (int d = 0; d < 32; ++d) {
+        const fs::path dir = tempDir.path / ("d" + std::to_string(d));
+        REQUIRE(fs::create_directory(dir));
+        writeFile(dir / "f", "f");
+    }
+
+    ldirstat::DirEntryStore entryStore(1);
+    ldirstat::NameStore nameStore;
+    ldirstat::Scanner scanner(entryStore, nameStore);
+    const ldirstat::EntryRef rootRef = scanner.scan(tempDir.path.string(), 8);
+    REQUIRE(rootRef.valid());
+    CHECK_FALSE(scanner.truncated());
+    scanner.propagate(rootRef);
+    CHECK(entryStore[rootRef].fileCount == 32);
+    CHECK(entryStore[rootRef].dirCount == 32);
+}
+
 } // namespace

@@ -42,6 +42,8 @@
 
 # Benchmarks
 bench/scandirs
+bench/bench.result.txt
+bench/direntry_layout_bench.cpp
 
 # CMake build directory
 build/
