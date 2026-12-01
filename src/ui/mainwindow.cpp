@@ -3,6 +3,7 @@
 
 #include "dirlistview.h"
 #include "entrytooltip.h"
+#include "filelisthub.h"
 #include "graphwidget.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
@@ -66,6 +67,8 @@ MainWindow::MainWindow(QWidget *parent)
         }
     }
 
+    fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
+
     refreshWelcomeVolumes();
     updateBreadcrumbPath();
 
@@ -74,6 +77,9 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow() {
     if (qApp) qApp->removeEventFilter(this);
+
+    // File List jobs read the stores: join them before anything else is torn down.
+    fileListHub_->closeAll();
 
     if (mountProcess_) {
         mountProcess_->kill();
@@ -272,6 +278,7 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         graphFocusRemoved = graphFocusRemoved || (graphFocusDir_.valid() && isEntryInSubtree(graphFocusDir_, ref));
     }
 
+    fileListHub_->closeAll();
     for (EntryRef ref : removedRefs) {
         if (!isEntryInSubtree(ref, currentRoot_)) continue;
         entryStore_.remove(ref);
@@ -328,6 +335,9 @@ void MainWindow::startContinueScan(EntryRef ref) {
     delete scanThread_;
     scanThread_ = nullptr;
 
+    // continueScan() writes into the stores on the scan thread.
+    fileListHub_->closeAll();
+
     activeScanMode_ = ScanMode::ContinueMountPoint;
     pendingContinueMount_ = ref;
 
@@ -351,6 +361,9 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
             openEntryTerminal(ref);
         });
         menu.addAction(copyEntryPathAction_->icon(), copyEntryPathAction_->text(), this, [this, ref]() { copyEntryPath(ref); });
+        if (entryStore_[ref].type == EntryType::Directory) {
+            menu.addAction(tr("List Files Recursively"), this, [this, ref]() { openFileList(ref); });
+        }
     } else {
         setCurrentEntry(ref);
         syncGraphHighlight();
@@ -367,6 +380,14 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
     menu.exec(globalPos);
 
     contextMenuFromDirList_ = false;
+}
+
+void MainWindow::openFileList(EntryRef ref) {
+    if (!ref.valid() || !currentRoot_.valid()) return;
+    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
+    if (entryStore_[ref].type != EntryType::Directory) return;
+
+    fileListHub_->openWindow(currentRoot_, ref);
 }
 
 QString MainWindow::pathForEntry(EntryRef ref) const {
@@ -571,6 +592,7 @@ void MainWindow::startScan(const QString &path) {
     updateEntryActions();
     updateBreadcrumbPath();
 
+    fileListHub_->closeAll();
     entryStore_.clear();
     nameStore_.clear();
     if (graphTypeStack_) {
@@ -723,6 +745,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (scanner_.stopped()) {
+        fileListHub_->closeAll();
         entryStore_.clear();
         nameStore_.clear();
         setCurrentEntry(kNoEntry);
@@ -742,6 +765,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (!root.valid()) {
+        fileListHub_->closeAll();
         entryStore_.clear();
         nameStore_.clear();
         setCurrentEntry(kNoEntry);

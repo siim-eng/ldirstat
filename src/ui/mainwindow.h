@@ -23,6 +23,7 @@ class QWidget;
 namespace ldirstat {
 
 class DirListView;
+class FileListHub;
 class FlameGraphWidget;
 class GraphWidget;
 class HeaderTreeMapWidget;
@@ -102,6 +103,7 @@ private:
     void startContinueScan(EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToDirectory(EntryRef ref);
+    void openFileList(EntryRef ref);
     QString pathForEntry(EntryRef ref) const;
 
     QThread *scanThread_ = nullptr;
@@ -120,6 +122,7 @@ private:
     EntryRef currentEntry_ = kNoEntry;
     EntryRef graphFocusDir_ = kNoEntry;
     ThemeColors themeColors_;
+    FileListHub *fileListHub_ = nullptr; // child QObject; closeAll() before every store mutation
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;

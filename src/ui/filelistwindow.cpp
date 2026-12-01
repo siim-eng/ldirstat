@@ -1,0 +1,400 @@
+#include "filelistwindow.h"
+
+#include "entrytooltip.h"
+#include "filelisthub.h"
+#include "filelistmodel.h"
+
+#include <QEvent>
+#include <QFontMetrics>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
+#include <QProgressBar>
+#include <QSizePolicy>
+#include <QTableView>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <utility>
+
+namespace ldirstat {
+
+namespace {
+
+constexpr int kDebounceMs = 150;
+constexpr int kBusyDelayMs = 200;
+constexpr uint32_t kSumCheckInterval = 65536;
+
+SortKey sortKeyFor(int column) {
+    switch (column) {
+    case FileListModel::NameColumn: return SortKey::Name;
+    case FileListModel::SizeColumn: return SortKey::Size;
+    case FileListModel::ModifiedColumn: return SortKey::Modified;
+    case FileListModel::LinksColumn: return SortKey::Links;
+    default: return SortKey::None; // Folder has no core sort key
+    }
+}
+
+int columnFor(SortKey key) {
+    switch (key) {
+    case SortKey::Name: return FileListModel::NameColumn;
+    case SortKey::Modified: return FileListModel::ModifiedColumn;
+    case SortKey::Links: return FileListModel::LinksColumn;
+    default: return FileListModel::SizeColumn;
+    }
+}
+
+// First click on a header: Name ascending, numbers and dates largest / newest first.
+bool defaultDescending(SortKey key) {
+    return key != SortKey::Name;
+}
+
+bool sameSort(SortSpec a, SortSpec b) {
+    return a.key == b.key && a.descending == b.descending;
+}
+
+bool sameTerms(const FileQuery &a, const FileQuery &b) {
+    return std::equal(a.terms.begin(), a.terms.end(), b.terms.begin(), b.terms.end(), [](const QueryTerm &x, const QueryTerm &y) {
+        return x.kind == y.kind && x.text == y.text;
+    });
+}
+
+} // namespace
+
+FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
+    : QWidget(parent, Qt::Window),
+      hub_(hub),
+      root_(root) {
+    setAttribute(Qt::WA_DeleteOnClose);
+    setWindowTitle(tr("File List"));
+    resize(960, 620);
+
+    auto *layout = new QVBoxLayout(this);
+
+    // File names are not markup, and a long path must not widen the window: elide it to the label's width.
+    rootPath_ = entryFullPath(hub_->entries(), hub_->names(), root_);
+    rootLabel_ = new QLabel(this);
+    rootLabel_->setTextFormat(Qt::PlainText);
+    rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    rootLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    rootLabel_->setToolTip(QStringLiteral("<p style='white-space:pre'>%1</p>").arg(rootPath_.toHtmlEscaped()));
+    rootLabel_->installEventFilter(this);
+    layout->addWidget(rootLabel_);
+    updateRootLabel();
+
+    searchEdit_ = new QLineEdit(this);
+    searchEdit_->setClearButtonEnabled(true);
+    searchEdit_->setPlaceholderText(tr("Search paths (all words must match)"));
+    layout->addWidget(searchEdit_);
+
+    diagnosticLabel_ = new QLabel(this);
+    diagnosticLabel_->setTextFormat(Qt::PlainText);
+    diagnosticLabel_->setVisible(false);
+    layout->addWidget(diagnosticLabel_);
+
+    model_ = new FileListModel(hub_->entries(), hub_->names(), this);
+    table_ = new QTableView(this);
+    table_->setModel(model_);
+    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table_->setShowGrid(false);
+    table_->setWordWrap(false);
+    table_->setAlternatingRowColors(true);
+    QHeaderView *rowHeader = table_->verticalHeader();
+    rowHeader->hide();
+    rowHeader->setSectionResizeMode(QHeaderView::Fixed);
+    rowHeader->setDefaultSectionSize(fontMetrics().height() + 6);
+    QHeaderView *header = table_->horizontalHeader();
+    header->setSectionsClickable(true);
+    header->setSortIndicatorShown(true);
+    header->setHighlightSections(false);
+    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    header->setStretchLastSection(false);
+    table_->setColumnWidth(FileListModel::NameColumn, 280);
+    table_->setColumnWidth(FileListModel::FolderColumn, 340);
+    table_->setColumnWidth(FileListModel::SizeColumn, 90);
+    table_->setColumnWidth(FileListModel::ModifiedColumn, 130);
+    table_->setColumnWidth(FileListModel::LinksColumn, 50);
+    layout->addWidget(table_, 1);
+
+    auto *statusLayout = new QHBoxLayout;
+    countsLabel_ = new QLabel(this);
+    statusLayout->addWidget(countsLabel_, 1);
+    busyLabel_ = new QLabel(this);
+    busyLabel_->setVisible(false);
+    statusLayout->addWidget(busyLabel_);
+    busyBar_ = new QProgressBar(this);
+    busyBar_->setRange(0, 0);
+    busyBar_->setTextVisible(false);
+    busyBar_->setMaximumWidth(120);
+    busyBar_->setVisible(false);
+    statusLayout->addWidget(busyBar_);
+    layout->addLayout(statusLayout);
+
+    debounceTimer_ = new QTimer(this);
+    debounceTimer_->setSingleShot(true);
+    debounceTimer_->setInterval(kDebounceMs);
+    busyTimer_ = new QTimer(this);
+    busyTimer_->setSingleShot(true);
+    busyTimer_->setInterval(kBusyDelayMs);
+
+    connect(searchEdit_, &QLineEdit::textChanged, debounceTimer_, qOverload<>(&QTimer::start));
+    connect(debounceTimer_, &QTimer::timeout, this, [this]() { applyQuery(false); });
+    connect(searchEdit_, &QLineEdit::returnPressed, this, [this]() {
+        debounceTimer_->stop();
+        applyQuery(false);
+    });
+    connect(busyTimer_, &QTimer::timeout, this, [this]() {
+        busyLabel_->setVisible(true);
+        busyBar_->setVisible(true);
+    });
+    connect(header, &QHeaderView::sectionClicked, this, &FileListWindow::onHeaderClicked);
+    syncSortIndicator();
+
+    if (hub_->index() || hub_->indexFailed()) {
+        onIndexReady();
+    } else {
+        connect(hub_, &FileListHub::indexReady, this, &FileListWindow::onIndexReady);
+        startBusy(tr("Building file index…"));
+        hub_->ensureIndex();
+    }
+}
+
+FileListWindow::~FileListWindow() {
+    ++cancel_;
+    if (hub_) {
+        hub_->joinJobs(this);
+        hub_->windowDestroyed(this);
+    }
+}
+
+bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == rootLabel_ && event->type() == QEvent::Resize) updateRootLabel();
+    return QWidget::eventFilter(watched, event);
+}
+
+void FileListWindow::updateRootLabel() {
+    rootLabel_->setText(rootLabel_->fontMetrics().elidedText(rootPath_, Qt::ElideMiddle, rootLabel_->contentsRect().width()));
+}
+
+void FileListWindow::cancelJobs() {
+    ++cancel_;
+}
+
+void FileListWindow::detachFromHub() {
+    if (hub_) disconnect(hub_, nullptr, this, nullptr);
+    hub_ = nullptr;
+    ready_ = false;
+    debounceTimer_->stop();
+    stopBusy();
+    model_->clear();
+    index_.reset();
+}
+
+void FileListWindow::onIndexReady() {
+    if (ready_ || !hub_) return;
+    stopBusy();
+
+    index_ = hub_->index();
+    if (!index_) {
+        showStatus(tr("The file index could not be built."));
+        return;
+    }
+    const std::optional<uint32_t> rootDir = index_->dirIndexOf(root_);
+    if (!rootDir) {
+        index_.reset();
+        showStatus(tr("This folder is not part of the scan."));
+        return;
+    }
+
+    rootDir_ = *rootDir;
+    totalFiles_ = index_->rowsUnder(rootDir_, ListMode::Files).size();
+    model_->setSource(index_, rootDir_);
+    ready_ = true;
+    applyQuery(true);
+}
+
+void FileListWindow::onHeaderClicked(int section) {
+    const SortKey key = sortKeyFor(section);
+    if (key != SortKey::None) {
+        sort_.descending = key == sort_.key ? !sort_.descending : defaultDescending(key);
+        sort_.key = key;
+    }
+    // QHeaderView moves or flips the indicator on its own; put it back to the real sort.
+    syncSortIndicator();
+    if (key != SortKey::None) startSort();
+}
+
+void FileListWindow::syncSortIndicator() {
+    table_->horizontalHeader()->setSortIndicator(columnFor(sort_.key),
+                                                 sort_.descending ? Qt::DescendingOrder : Qt::AscendingOrder);
+}
+
+void FileListWindow::applyQuery(bool force) {
+    ParsedQuery parsed = parseFileQuery(searchEdit_->text().toStdString());
+    if (parsed.diagnostics.empty()) {
+        diagnosticLabel_->clear();
+        diagnosticLabel_->setVisible(false);
+    } else {
+        diagnosticLabel_->setText(QString::fromStdString(parsed.diagnostics.front().message));
+        diagnosticLabel_->setVisible(true);
+    }
+
+    if (!force && queryApplied_ && sameTerms(parsed.query, query_)) return;
+    query_ = std::move(parsed.query);
+    queryApplied_ = true;
+    startFilter();
+}
+
+void FileListWindow::startFilter() {
+    if (!hub_ || !ready_) return;
+
+    const uint64_t ticket = ++cancel_;
+    filterRunning_ = true;
+    pendingRows_.reset();
+    startBusy(tr("Searching…"));
+
+    struct State {
+        FileQuery query;
+        SortSpec sort;
+        bool cancelled = false;
+        bool invalid = false;
+        std::shared_ptr<const std::vector<uint32_t>> rows;
+        uint64_t bytes = 0;
+    };
+    auto state = std::make_shared<State>();
+    state->query = query_;
+    state->sort = sort_;
+
+    QueryRequest request;
+    request.index = index_.get();
+    request.entries = &hub_->entries();
+    request.names = &hub_->names();
+    request.rootDir = rootDir_;
+    request.mode = ListMode::Files;
+    request.query = &state->query;
+    request.sort = sort_;
+    request.threadCount = hub_->threadCount();
+    request.cancel = CancelTicket{&cancel_, ticket};
+
+    hub_->runJob(this, [state, request, index = index_]() {
+        QueryResult result = runFileQuery(request);
+        state->cancelled = result.cancelled;
+        state->invalid = result.invalid;
+        if (result.cancelled || result.invalid) return;
+        // Total allocated size of the shown rows, for the counts line.
+        uint64_t bytes = 0;
+        uint32_t sinceCheck = 0;
+        for (const uint32_t row : result.rows) {
+            if (++sinceCheck == kSumCheckInterval) {
+                sinceCheck = 0;
+                if (request.cancel.cancelled()) {
+                    state->cancelled = true;
+                    return;
+                }
+            }
+            bytes += (*request.entries)[index->fileRef(row)].allocatedSize;
+        }
+        state->bytes = bytes;
+        state->rows = std::make_shared<const std::vector<uint32_t>>(std::move(result.rows));
+    }, [this, state, ticket]() {
+        if (cancel_.load() != ticket) return; // a newer job owns the busy state
+        if (state->cancelled || state->invalid) {
+            filterRunning_ = false;
+            stopBusy();
+            if (state->invalid) showStatus(tr("The search could not be run."));
+            return;
+        }
+        if (sameSort(state->sort, sort_)) {
+            publish(state->rows, state->bytes);
+            return;
+        }
+        // A header was clicked while the filter ran: keep its rows and apply the latest sort to them.
+        pendingRows_ = state->rows;
+        pendingBytes_ = state->bytes;
+        startSort();
+    });
+}
+
+void FileListWindow::startSort() {
+    if (!hub_ || !ready_) return;
+    // A running filter re-sorts its own rows by the latest sort_ when it finishes (see startFilter).
+    if (filterRunning_ && !pendingRows_) return;
+
+    const uint64_t ticket = ++cancel_;
+    startBusy(tr("Sorting…"));
+
+    struct State {
+        std::shared_ptr<const std::vector<uint32_t>> source;
+        std::shared_ptr<const std::vector<uint32_t>> sorted;
+        bool cancelled = false;
+    };
+    auto state = std::make_shared<State>();
+    // Shared, immutable snapshot: the model keeps showing it while the worker sorts its own copy.
+    state->source = pendingRows_ ? pendingRows_ : model_->rows();
+    const uint64_t bytes = pendingRows_ ? pendingBytes_ : shownBytes_;
+
+    QueryRequest request;
+    request.index = index_.get();
+    request.entries = &hub_->entries();
+    request.names = &hub_->names();
+    request.rootDir = rootDir_;
+    request.mode = ListMode::Files;
+    request.sort = sort_;
+    request.threadCount = hub_->threadCount();
+    request.cancel = CancelTicket{&cancel_, ticket};
+
+    hub_->runJob(this, [state, request, index = index_]() {
+        std::vector<uint32_t> rows(*state->source);
+        state->cancelled = sortFileRows(rows, request).cancelled;
+        if (!state->cancelled) state->sorted = std::make_shared<const std::vector<uint32_t>>(std::move(rows));
+    }, [this, state, ticket, bytes]() {
+        if (cancel_.load() != ticket) return;
+        if (state->cancelled) {
+            filterRunning_ = false;
+            pendingRows_.reset();
+            stopBusy();
+            return;
+        }
+        publish(state->sorted, bytes);
+    });
+}
+
+void FileListWindow::publish(std::shared_ptr<const std::vector<uint32_t>> rows, uint64_t bytes) {
+    filterRunning_ = false;
+    pendingRows_.reset();
+    stopBusy();
+    shownBytes_ = bytes;
+    model_->setRows(std::move(rows));
+    table_->scrollToTop();
+    updateCounts();
+}
+
+void FileListWindow::startBusy(const QString &text) {
+    busyLabel_->setText(text);
+    if (!busyBar_->isVisible() && !busyTimer_->isActive()) busyTimer_->start();
+}
+
+void FileListWindow::stopBusy() {
+    busyTimer_->stop();
+    busyLabel_->setVisible(false);
+    busyBar_->setVisible(false);
+}
+
+void FileListWindow::showStatus(const QString &text) {
+    countsLabel_->setText(text);
+}
+
+void FileListWindow::updateCounts() {
+    const QLocale locale;
+    countsLabel_->setText(tr("%1 of %2 files · %3 shown")
+                              .arg(locale.toString(static_cast<qulonglong>(model_->rows()->size())),
+                                   locale.toString(static_cast<qulonglong>(totalFiles_)),
+                                   formatSizePrecise(shownBytes_)));
+}
+
+} // namespace ldirstat

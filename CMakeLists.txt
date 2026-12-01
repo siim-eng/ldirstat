@@ -54,6 +54,9 @@ add_library(ldirstat_ui STATIC
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
+    src/ui/filelisthub.cpp
+    src/ui/filelistmodel.cpp
+    src/ui/filelistwindow.cpp
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
