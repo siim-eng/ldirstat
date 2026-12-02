@@ -219,7 +219,11 @@ private:
     // their names. Ranked, the names still decide each file's tier, so every file is read.
     static constexpr bool kEmitWholeSubtrees = !kRank;
 
-    // Sets up the frames for the chunk's first directory, next_. Returns false when cancelled.
+    // Prepares walk() to start at the chunk's first directory, next_. It may emit rows on the way: the
+    // root's own files, or (unranked) a whole subtree when a rebuilt ancestor already holds every term,
+    // which moves next_ past that subtree. On success, next_ is the first unprocessed directory or
+    // chunkEnd_, and stack_ holds root-first frames that include next_'s parent (walk() pops any deeper
+    // ones). Returns false when cancelled.
     bool enterChunk() {
         stack_.assign(1, Frame{job_.rootDir, 0, 0});
         if (next_ == job_.rootDir) {
