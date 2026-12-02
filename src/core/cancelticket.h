@@ -17,21 +17,18 @@ struct CancelTicket {
     bool cancelled() const { return current != nullptr && current->load(std::memory_order_relaxed) != ticket; }
 };
 
-// Work units (entries visited, names matched, rows gathered) between two loads of the ticket.
-// Measured with bench/filelistbench at 10 M files: the on/off difference of the index build, the text
-// filter and the sort gather stays within run-to-run noise (about +-5 %) for every interval from 16 to
-// 4096, because a relaxed load of an uncontended line costs less than one entry read. 64 keeps a check
-// within one or two 4 KiB pages of entries or names, which bounds the latency when every page faults.
+// Poll after 64 work units to stay responsive when reading entries faults in pages.
+// At 10 M files, filelistbench found similar throughput for intervals from 16 to 4096.
 inline constexpr uint32_t kCancelCheckInterval = 64;
 
-// Charges work and loads the ticket at most once per kCancelCheckInterval units.
-// With kEnabled == false every call compiles to nothing.
+// Accumulates work between ticket checks. Disabled polls compile away.
 template<bool kEnabled> class CancelPoll {
 public:
     explicit CancelPoll(CancelTicket ticket)
         : ticket_(ticket) {}
 
-    // Call before doing `units` of work (keep units <= kCancelCheckInterval). Returns true once cancelled.
+    // Charge before doing the work. A charge that reaches or exceeds the remaining budget checks
+    // the ticket once and resets the budget. Returns true if that check observes cancellation.
     bool charge(uint32_t units) {
         if constexpr (!kEnabled) {
             (void)units;

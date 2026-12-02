@@ -38,17 +38,15 @@ struct QueryRequest {
     SortSpec sort;
     int threadCount = 1; // the calling thread is one of them
     CancelTicket cancel;
-    // Classify every match (MatchRanking). The rows are the same either way; off keeps the cheaper path
-    // that appends the files under a folder matching every term without reading their names.
+    // Collect name-hit tiers for the same result rows. Ranking requires reading each matching file's name.
     bool rankMatches = false;
 };
 
-// Name hits of a ranked query (docs/research/file-filter-ranking.md §c.3). Empty and all-zero unless the
-// request set rankMatches and the query has a text term.
+// Populated only for ranked queries with text terms. Folder-only matches contribute to tierCount alone.
 struct MatchRanking {
-    std::vector<uint32_t> nameHits;                    // H: result rows with a term in the name, preorder
-    std::vector<uint8_t> nameHitTiers;                 // parallel to nameHits: MatchTier T0..T2
-    std::array<uint32_t, kMatchTierCount> tierCount{}; // result rows per MatchTier, T3 included
+    std::vector<uint32_t> nameHits;                    // file rows with a name hit, in preorder
+    std::vector<uint8_t> nameHitTiers;                 // MatchTier of the corresponding nameHits row
+    std::array<uint32_t, kMatchTierCount> tierCount{}; // total result rows per MatchTier
 
     bool empty() const { return nameHits.empty(); }
 };

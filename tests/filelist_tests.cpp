@@ -806,12 +806,11 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
     }
 }
 
-// --- ranking (docs/research/file-filter-ranking.md §c.2, §c.3) ------------------------------------------
+// --- ranking -------------------------------------------------------------------------------------------
 
 namespace {
 
-// §c.2 written out naively, independent of filematch.h: the class of term t for a file whose folded
-// folder (relative to the root) and name are given.
+// Independent reference for the hit class. Inputs are already folded.
 TermHit::Kind referenceKind(std::string_view t, const std::string &folder, const std::string &name) {
     const std::string path = folder.empty() ? name : folder + "/" + name;
     if (path.find(t) == std::string::npos) return TermHit::Kind::None;
@@ -875,7 +874,7 @@ std::optional<MatchTier> tierAt(const Tree &tree, const FileIndex &index, const 
     return std::nullopt;
 }
 
-// A projects folder with build output next to the sources (the cases of file-filter-ranking.md §f).
+// A projects folder with build output next to the sources.
 struct ProjectsTree : Tree {
     ProjectsTree()
         : Tree("/home/user/projects") {

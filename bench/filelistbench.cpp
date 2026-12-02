@@ -1,7 +1,6 @@
-// File List core benchmark (design doc §15.3): builds a synthetic tree directly in the real
-// DirEntryStore / NameStore, then times FileIndex::build, runFileQuery and sortFileRows.
+// Time FileIndex::build, runFileQuery and sortFileRows on a synthetic tree in DirEntryStore and NameStore.
 //
-// Tree (doc Appendix A.1): `dirs` directories whose parent is drawn uniformly or from the last 50
+// The tree has `dirs` directories whose parent is drawn uniformly or from the last 50
 // directories (depth <= 40), `files` files with geometric counts per directory, names of 4-21 random
 // letters with '_' and some capitals plus one of 14 extensions, 1 % of directories named node_modules,
 // lognormal sizes in 4 KiB blocks, random mtimes (1 % unknown), 2 % with hardLinks = 2. Children of a
@@ -332,7 +331,7 @@ const char *keyName(SortKey key) {
     return "?";
 }
 
-// Plain std::sort baselines on the same data: (key, row) pairs as in the design doc, gathered serially.
+// Serial gather and std::sort of (key, row) pairs on the same input.
 struct PairItem {
     uint64_t key;
     uint32_t row;

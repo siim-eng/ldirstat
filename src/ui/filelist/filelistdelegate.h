@@ -8,9 +8,7 @@ namespace ldirstat {
 
 class FileListModel;
 
-// Paints the Name and Folder cells of the File List with a tint behind the text that the published
-// query matched (docs/research/file-filter-ranking.md §c.5). The spans come from classifyFileRow on the
-// cell being painted, so only visible rows are classified, against the query of the shown snapshot.
+// Highlights Name and Folder matches as cells are painted, using the displayed snapshot's query.
 class FileListDelegate : public QStyledItemDelegate {
     Q_OBJECT
 

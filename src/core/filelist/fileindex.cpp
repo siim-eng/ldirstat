@@ -124,16 +124,13 @@ std::unique_ptr<FileIndex> FileIndex::buildImpl(const DirEntryStore &entries,
     struct Frame {
         uint32_t dir = 0;
         EntryRef nextChild;         // next child to look at for a subdirectory
-        bool checkChildren = false; // more children than one check interval
+        bool checkChildren = false; // poll inside long sibling lists
     };
     std::vector<Frame> stack;
 
-    // Checks: once per kCancelCheckInterval DFS steps (a step enters or leaves one directory, so a deep
-    // chain is polled on the way down too), and inside the child loops of directories with at least
-    // kCancelCheckInterval children, so at most about 64 * 64 child visits pass between two loads of the
-    // ticket. Measured at 10 M files (bench/filelistbench): a counter in the common short child loops cost
-    // about 5 % of the build, a check inside enter() about 3 %, and this layout (with enter() forced
-    // inline) stays within noise of the unchecked build.
+    // Count both directory entries and exits toward the poll interval so deep chains stay cancellable in both directions.
+    // Wide directories also poll during sibling scans. Short scans rely on the outer poll to avoid
+    // a per-child counter, which cost about 5% in filelistbench at 10 M files.
     auto enter = [&](EntryRef ref, uint32_t parentDir) __attribute__((always_inline)) {
         const DirEntry &dirEntry = entries[ref];
         const bool checkChildren = kCancellable && dirEntry.childCount >= kCancelCheckInterval;

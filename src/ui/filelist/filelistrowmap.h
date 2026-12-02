@@ -5,8 +5,7 @@
 
 namespace ldirstat {
 
-// View rows of the File List table. Without a strip they are the main rows, one to one. With a strip of
-// s rows (docs/research/file-filter-ranking.md §c.5):
+// View rows map directly to main rows when the strip is empty. A strip of s rows adds two headers.
 //   0          section row "Best name matches"
 //   1 .. s     the strip: copies of main rows
 //   s + 1      section row "All N matches · <order>"

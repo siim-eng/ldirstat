@@ -8,7 +8,7 @@
 
 namespace ldirstat {
 
-// ASCII-only case folding: A-Z -> a-z, every other byte unchanged (design doc C7).
+// Fold ASCII capitals only. Byte offsets in the folded text still refer to the original path.
 constexpr char foldAscii(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }

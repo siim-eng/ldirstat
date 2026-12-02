@@ -8,11 +8,9 @@
 
 namespace ldirstat {
 
-// Where the text terms of a matched file hit (docs/research/file-filter-ranking.md §c.2). Matching itself
-// is unchanged: a term matches when it is a substring of the folded path relative to the root. The class
-// only says which part of that path it was found in.
+// For files matching every term in the folded relative path, name hits determine the tier.
 enum class MatchTier : uint8_t {
-    NameIs,       // T0: every term is the name (Exact)
+    NameIs,       // T0: every term has an Exact name hit (see NameTerm)
     NameContains, // T1: every term is in the name (Exact or Contains)
     SomeInName,   // T2: some, not all, terms are in the name
     ViaFolders,   // T3: no term is in the name
@@ -44,12 +42,10 @@ struct TermHit {
     bool inName() const { return kind == Kind::Contains || kind == Kind::Exact; }
 };
 
-// One folded text term, prepared for nameHit(). E (Exact) is strict:
-// - a term without '/': the name equals it, or is "." + it (a dotfile);
-// - a term starting with '.' (and without '/'): an occurrence ends the name, or is followed only by
-//   numeric suffixes (\.[0-9]+)+ ("libfoo.so.6.11.2" for ".so", "app.log.1" for ".log");
-// - a term with '/': the part after the last '/' is not empty and the path ends with the term, so that
-//   part is the whole name. A term ending in '/' never reaches into a name and is always F.
+// Exact name hits depend on the form of the folded term.
+//   Plain terms match the whole name, optionally after a leading dot ("bashrc" matches ".bashrc").
+//   Dot-prefixed terms without '/' match a suffix, optionally followed by numeric extensions (".so" in "lib.so.6.1").
+//   Terms containing '/' must end at the end of the path. A trailing '/' can only match the folder.
 struct NameTerm {
     static constexpr uint32_t kNoSlash = UINT32_MAX;
 
@@ -132,11 +128,9 @@ constexpr MatchTier tierOf(uint32_t inNameMask, uint32_t exactMask, uint32_t all
     return inNameMask == allMask ? MatchTier::NameContains : MatchTier::SomeInName;
 }
 
-// Classifies the terms of `query` for one file: relFolder is its folder relative to the root ("" directly
-// below it), name its file name, both as stored (not folded). Writes hits[t] for the first hits.size()
-// terms (at most kMaxTextTerms); a term that does not occur gets Kind::None. The tier is meaningful for
-// matching files only.
-// Shared by the filter (through nameHit) and the UI highlights, so the two cannot drift.
+// Takes the stored folder and name. relFolder is relative to the query root and empty for its direct files.
+// Classifies up to min(hits.size(), kMaxTextTerms) query terms using the filter's nameHit() rules.
+// For a matching file, the returned tier describes the terms classified.
 MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, std::string_view name, std::span<TermHit> hits);
 
 } // namespace ldirstat

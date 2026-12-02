@@ -24,12 +24,9 @@ constexpr size_t kMinWorkPerThread = size_t(1) << 15u;
 // Filter chunks per thread, so threads that finish early take more.
 constexpr uint32_t kChunksPerThread = 4;
 
-// Sort: blocks are sorted on their own (LSD radix for packed integer keys, std::sort otherwise), then
-// merged in passes of doubling width. Each merge pass is cut into tasks of kMergeTask output items
-// (merge path), so all threads work on every pass and the ticket is checked per task. A power of two
-// <= 2 * block divides every pair of runs, so a task never spans two pairs.
-// Radix blocks are cheap per item, so they are larger (two fewer merge passes at 10 M rows). A block
-// of names costs more per item: it stays small to keep the cancel latency near a millisecond.
+// Larger radix blocks save merge passes. Smaller comparison-sort blocks keep name sorts responsive to cancellation.
+// Each merge pass pairs runs of equal width, except at the tail. kMergeTask divides a full pair's
+// output size at every pass, so each task reads from just one pair, even in the final merge.
 constexpr size_t kRadixBlock = size_t(1) << 16u;
 constexpr size_t kSortBlock = size_t(1) << 14u;
 constexpr size_t kMergeTask = size_t(1) << 14u;
@@ -70,9 +67,8 @@ template<typename Fn> void runWorkers(uint32_t threads, const Fn &fn) {
     if (error) std::rethrow_exception(error);
 }
 
-// Runs task(t, state) for t in [0, taskCount) on up to `threads` workers. Each worker makes its state =
-// makeState(worker) on its own thread, so no two workers' scratch shares a cache line. The ticket is
-// checked before each task; a task returns false when it saw it fire inside. Returns false when cancelled.
+// Each worker creates its state once on its own thread and reuses it for every task it claims.
+// Returns false if a worker sees cancellation before a task or the task itself returns false.
 template<bool kCancellable, typename MakeState, typename Task>
 bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const MakeState &makeState, const Task &task) {
     std::atomic<size_t> next{0};
@@ -97,7 +93,7 @@ bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Mak
     return !stopped.load(std::memory_order_relaxed);
 }
 
-// runTasks without per-worker state: task(t, worker).
+// Use the worker index as the task's state.
 template<bool kCancellable, typename Task>
 bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Task &task) {
     return runTasks<kCancellable>(threads, taskCount, cancel, std::identity{}, task);
@@ -158,8 +154,8 @@ struct TextNeedles {
     uint32_t allMask = 0;
 };
 
-// One chunk's matches in preorder; chunks are consecutive directory ranges, so their join is preorder too.
-// The rest mirrors MatchRanking (ranked queries only), except that the join derives ViaFolders.
+// Chunks cover consecutive directory ranges. Joining them in chunk order preserves preorder.
+// Ranked queries also record name hits. The join counts folder-only matches from the remaining rows.
 struct ChunkMatches {
     std::vector<uint32_t> rows;
     std::vector<uint32_t> nameHits;
@@ -175,10 +171,8 @@ struct FilterJob {
     TextNeedles text;
 };
 
-// Filters chunks of the root's subtree in preorder, keeping a frame for each directory on the path from
-// the root. A child starts from its parent's mask and searches only for the missing terms, near the
-// appended name (window()), so the cost per entry is O(k + name), not O(path).
-// kRank: every matching file is classified by its name (filematch.h).
+// Walks directories in preorder. Each child inherits the terms found in the parent path,
+// so only newly appended bytes and matches crossing that boundary need a search.
 template<bool kCancellable, bool kRank> class FilterWorker {
 public:
     FilterWorker(const FilterJob &job, CancelTicket cancel)
@@ -190,10 +184,8 @@ public:
 
     // Filters directories [dirBegin, dirEnd) into `matches`. Returns false when cancelled.
     bool filterChunk(uint32_t dirBegin, uint32_t dirEnd, ChunkMatches &matches) {
-        // Reserve every file of the chunk: the output never reallocates (an unpolled copy of all rows so
-        // far), and pages that no match is written to are never touched. Built in this worker and moved
-        // out at the end: in the caller's array, the outputs of neighbouring chunks share cache lines, and
-        // pushing to them there is about 2x slower when most files match by name.
+        // Reserve for a full chunk to avoid copying accumulated hits between cancellation checks.
+        // Append locally so workers updating vector sizes never contend for the same cache line.
         const uint32_t chunkFiles = job_.index.fileBeginOf(dirEnd) - job_.index.fileBeginOf(dirBegin);
         out_ = ChunkMatches{};
         out_.rows.reserve(chunkFiles);
@@ -215,22 +207,18 @@ private:
         uint32_t mask;    // bit t: term t occurs in that path; children inherit every set bit
     };
 
-    // Unranked, a directory whose path holds every term decides all files below it: they match whatever
-    // their names. Ranked, the names still decide each file's tier, so every file is read.
+    // A matching directory path qualifies every file below it. Ranking still needs each file's name.
     static constexpr bool kEmitWholeSubtrees = !kRank;
 
-    // Prepares walk() to start at the chunk's first directory, next_. It may emit rows on the way: the
-    // root's own files, or (unranked) a whole subtree when a rebuilt ancestor already holds every term,
-    // which moves next_ past that subtree. On success, next_ is the first unprocessed directory or
-    // chunkEnd_, and stack_ holds root-first frames that include next_'s parent (walk() pops any deeper
-    // ones). Returns false when cancelled.
+    // Scan the root's files or rebuild ancestors. A fully matched ancestor lets an unranked chunk emit its rows in bulk.
+    // On success, next_ is chunkEnd_ or the first unprocessed directory, whose parent is on stack_.
     bool enterChunk() {
         stack_.assign(1, Frame{job_.rootDir, 0, 0});
         if (next_ == job_.rootDir) {
             const FileIndex::DirRow &root = dirs_[next_++];
             return scanFiles(stack_.back(), root.fileBegin, root.directFileEnd);
         }
-        // A chunk that starts mid-tree rebuilds the frames of its first directory's ancestors, root first.
+        // Collect parents bottom-up, then rebuild their paths root-first.
         ancestors_.clear();
         for (uint32_t a = dirs_[next_].parentDir; a != job_.rootDir; a = dirs_[a].parentDir) {
             if (poll_.charge(1)) return false;
@@ -239,7 +227,7 @@ private:
         for (auto it = ancestors_.rbegin(); it != ancestors_.rend(); ++it) {
             if (poll_.charge(1)) return false;
             const Frame frame = enterDir(*it, stack_.back());
-            // The chunk's head lies inside this ancestor's subtree; the frames above it are enough to go on.
+            // After skipping this ancestor's subtree, walk() only needs frames already on the stack.
             if (kEmitWholeSubtrees && frame.mask == job_.text.allMask) return emitSubtree(*it);
             stack_.push_back(frame);
         }
@@ -265,8 +253,7 @@ private:
         return true;
     }
 
-    // Every file under `dir` matches: appends the rows from next_ to the end of dir's subtree or of the
-    // chunk, without reading them, and moves next_ past them. Returns false when cancelled.
+    // Emit the part of dir's subtree still in this chunk. next_ may already be inside the subtree.
     bool emitSubtree(uint32_t dir) {
         const uint32_t stop = std::min(dirs_[dir].dirEnd, chunkEnd_);
         if (!appendRowRange(out_.rows, dirs_[next_].fileBegin, job_.index.fileBeginOf(stop), poll_)) return false;
@@ -287,7 +274,7 @@ private:
         return static_cast<uint32_t>(out - path_.data());
     }
 
-    // The window of term t: the last (k - 1) bytes before pathLen, then the appended part up to newLen.
+    // A new match can start up to (term length - 1) bytes before the appended text.
     std::string_view window(uint32_t t, uint32_t pathLen, uint32_t newLen) const {
         const auto back = static_cast<uint32_t>(job_.text.needles[t].size() - 1);
         const uint32_t start = pathLen > back ? pathLen - back : 0;
@@ -329,8 +316,7 @@ private:
         return true;
     }
 
-    // One find per term decides both whether the file matches and the term's class: outside a name, a term
-    // can only match through the folder (its frame bit) or, ending in '/', on the separator.
+    // A term that misses the name must match the directory path or end at the slash before the name.
     void classifyFile(const Frame &dir, uint32_t newLen, uint32_t f) {
         const std::string_view path(path_.data(), newLen);
         const uint32_t nameStart = dir.pathLen == 0 ? 0 : dir.pathLen + 1;
@@ -396,9 +382,8 @@ std::vector<uint32_t> chunkBounds(const FileIndex &index, uint32_t rootDir, uint
     return bounds;
 }
 
-// Moves chunk.*field of every chunk into out in chunk order, freeing each. A mostly full single output is
-// kept as is; otherwise the items are copied to an exact-size vector in polled slices, so a selective
-// query does not hold the reservation for every file. Returns false when cancelled.
+// Reuse a single chunk's buffer if it is full enough to keep. Otherwise reserve for the actual hits
+// and release each chunk's buffer as its contents are copied.
 template<bool kCancellable, typename T>
 bool concatChunks(std::vector<ChunkMatches> &chunks,
                   std::vector<T> ChunkMatches::*field,
@@ -507,7 +492,8 @@ template<bool kDescending> struct NameLess {
     }
 };
 
-// Number of items of a that belong to the first k items of the merge of a and b (a strict total order).
+// How many of the first k merged items come from a? The other k - result come from b.
+// Breaking ties by row gives each output boundary a unique split.
 template<typename Item, typename Less>
 size_t coRank(const Item *a, size_t na, const Item *b, size_t nb, size_t k, const Less &less) {
     size_t lo = k > nb ? k - nb : 0;

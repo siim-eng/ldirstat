@@ -9,10 +9,8 @@
 
 namespace ldirstat {
 
-// One published File List result (docs/research/file-filter-ranking.md §c.4). The window shows exactly one
-// snapshot: its rows, strip, highlight query and sort order are published together, so a late job can
-// never put its rows under a newer header or highlight. Immutable once published; a re-sort publishes a
-// new snapshot that shares the query and the ranking.
+// Publish rows, strip, query and sort order together so headers and highlights agree with the displayed rows.
+// A re-sort publishes a new snapshot that shares the original query and ranking.
 struct FileListSnapshot {
     std::shared_ptr<const std::vector<uint32_t>> rows; // the main list in `sort` order, never null
     std::shared_ptr<const MatchRanking> ranking;       // null unless the filter found name hits

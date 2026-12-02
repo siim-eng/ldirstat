@@ -9,13 +9,11 @@
 
 namespace ldirstat {
 
-// The "Best name matches" strip above a ranked File List (docs/research/file-filter-ranking.md §c.3).
+// Default number of rows in the "Best name matches" strip.
 inline constexpr size_t kStripSize = 5;
 
-// The first k name hits ordered by (tier, request.sort, row): a linear top-k pass over
-// ranking.nameHits. Ties within a tier follow the main list's order exactly. Reads index, entries, names,
-// sort, threadCount and cancel of request. Returns no rows once the ticket fires; the caller drops that
-// result.
+// Select up to k name hits, best tier first. Within a tier, use the main list's sort order and row tie-break.
+// Reads the index and stores through request. Returns an empty strip if a worker observes cancellation.
 std::vector<uint32_t> selectStrip(const MatchRanking &ranking, const QueryRequest &request, size_t k = kStripSize);
 
 // Display rule: at least two tiers are non-empty, and the strip does not repeat the head of the main list.
