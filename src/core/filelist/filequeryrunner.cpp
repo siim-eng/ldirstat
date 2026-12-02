@@ -70,7 +70,7 @@ template<typename Fn> void runWorkers(uint32_t threads, const Fn &fn) {
     if (error) std::rethrow_exception(error);
 }
 
-// Runs task(state, t) for t in [0, taskCount) on up to `threads` workers. Each worker makes its state =
+// Runs task(t, state) for t in [0, taskCount) on up to `threads` workers. Each worker makes its state =
 // makeState(worker) on its own thread, so no two workers' scratch shares a cache line. The ticket is
 // checked before each task; a task returns false when it saw it fire inside. Returns false when cancelled.
 template<bool kCancellable, typename MakeState, typename Task>
@@ -88,7 +88,7 @@ bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Mak
                     return;
                 }
             }
-            if (!task(state, t)) {
+            if (!task(t, state)) {
                 stopped.store(true, std::memory_order_relaxed);
                 return;
             }
@@ -100,9 +100,7 @@ bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Mak
 // runTasks without per-worker state: task(t, worker).
 template<bool kCancellable, typename Task>
 bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Task &task) {
-    return runTasks<kCancellable>(threads, taskCount, cancel, std::identity{}, [&](uint32_t worker, size_t t) {
-        return task(t, worker);
-    });
+    return runTasks<kCancellable>(threads, taskCount, cancel, std::identity{}, task);
 }
 
 // Appends begin, begin + 1, ..., end - 1 to out. Returns false when cancelled.
@@ -469,7 +467,7 @@ bool filterRows(const QueryRequest &request, std::vector<uint32_t> &rows, MatchR
     using Worker = FilterWorker<kCancellable, kRank>;
     const bool filtered = runTasks<kCancellable>(threads, chunks.size(), request.cancel, [&](uint32_t) {
         return Worker(job, request.cancel);
-    }, [&](Worker &worker, size_t c) { return worker.filterChunk(bounds[c], bounds[c + 1], chunks[c]); });
+    }, [&](size_t c, Worker &worker) { return worker.filterChunk(bounds[c], bounds[c + 1], chunks[c]); });
     return filtered && joinChunks<kCancellable, kRank>(chunks, rows, ranking, poll);
 }
 
