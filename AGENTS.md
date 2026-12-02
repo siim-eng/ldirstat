@@ -30,7 +30,7 @@ Short repo notes for coding agents. Prefer code over prose when they disagree.
 
 ## Current behavior to know
 
-- `DirEntry` is 64 bytes (layout A, `bench/direntry-layout-report.md` §5) and `EntryType` includes `MountPoint`
+- `DirEntry` is 64 bytes (enforced by a `static_assert` in [src/core/direntry.h](src/core/direntry.h)) and `EntryType` includes `MountPoint`
 - `EntryRef` is a packed u32 (`pageId << 15 | index`); `allocatedSize` drives layout, sort and the size column; `apparentSize` is display-only (directory totals use `apparentContribution()`)
 - Benchmarks: `bench/graphbench.sh` (real-code graph builds; `bench/bench.result.txt` holds recorded results)
 - Default scans stay on one filesystem; skipped mount points show `mnt`
