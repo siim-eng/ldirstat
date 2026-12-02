@@ -70,14 +70,16 @@ template<typename Fn> void runWorkers(uint32_t threads, const Fn &fn) {
     if (error) std::rethrow_exception(error);
 }
 
-// Runs task(t, worker) for t in [0, taskCount) on up to `threads` workers. The ticket is checked before
-// each task, and a task returns false when it saw the ticket fire inside. Returns false when cancelled.
-template<bool kCancellable, typename Task>
-bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Task &task) {
+// Runs task(state, t) for t in [0, taskCount) on up to `threads` workers. Each worker makes its state =
+// makeState(worker) on its own thread, so no two workers' scratch shares a cache line. The ticket is
+// checked before each task; a task returns false when it saw it fire inside. Returns false when cancelled.
+template<bool kCancellable, typename MakeState, typename Task>
+bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const MakeState &makeState, const Task &task) {
     std::atomic<size_t> next{0};
     std::atomic<bool> stopped{false};
     const auto used = static_cast<uint32_t>(std::clamp<size_t>(taskCount, 1, std::max<uint32_t>(threads, 1)));
     runWorkers(used, [&](uint32_t worker) {
+        auto state = makeState(worker);
         for (size_t t = next.fetch_add(1, std::memory_order_relaxed); t < taskCount;
              t = next.fetch_add(1, std::memory_order_relaxed)) {
             if constexpr (kCancellable) {
@@ -86,13 +88,21 @@ bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Tas
                     return;
                 }
             }
-            if (!task(t, worker)) {
+            if (!task(state, t)) {
                 stopped.store(true, std::memory_order_relaxed);
                 return;
             }
         }
     });
     return !stopped.load(std::memory_order_relaxed);
+}
+
+// runTasks without per-worker state: task(t, worker).
+template<bool kCancellable, typename Task>
+bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Task &task) {
+    return runTasks<kCancellable>(threads, taskCount, cancel, std::identity{}, [&](uint32_t worker, size_t t) {
+        return task(t, worker);
+    });
 }
 
 // Appends begin, begin + 1, ..., end - 1 to out. Returns false when cancelled.
@@ -150,10 +160,12 @@ struct TextNeedles {
     uint32_t allMask = 0;
 };
 
-// Name hits of one filter chunk (ranked queries only), concatenated like the rows.
-struct ChunkHits {
+// One chunk's matches in preorder; chunks are consecutive directory ranges, so their join is preorder too.
+// The rest mirrors MatchRanking (ranked queries only), except that the join derives ViaFolders.
+struct ChunkMatches {
     std::vector<uint32_t> rows;
-    std::vector<uint8_t> tiers;
+    std::vector<uint32_t> nameHits;
+    std::vector<uint8_t> nameHitTiers;
     std::array<uint32_t, kMatchTierCount> tierCount{};
 };
 
@@ -165,80 +177,100 @@ struct FilterJob {
     TextNeedles text;
 };
 
-// Walks one preorder chunk of directories with a stack of folded relative paths. A directory matches a
-// term when its parent did, or when the needle occurs in the last (k - 1) bytes of the parent path plus
-// "/" + name, so the cost per entry is O(k + name), not O(path).
-// kRank: classify every matching file (filematch.h). A folder that matches every term is then walked
-// file by file instead of bulk-appended, because the names decide the tier.
+// Filters chunks of the root's subtree in preorder, keeping a frame for each directory on the path from
+// the root. A child starts from its parent's mask and searches only for the missing terms, near the
+// appended name (window()), so the cost per entry is O(k + name), not O(path).
+// kRank: every matching file is classified by its name (filematch.h).
 template<bool kCancellable, bool kRank> class FilterWorker {
 public:
     FilterWorker(const FilterJob &job, CancelTicket cancel)
         : job_(job),
+          dirs_(job.index.dirRows()),
           poll_(cancel) {
         path_.resize(4096);
     }
 
-    // Appends the matching file rows of directories [dirBegin, dirEnd) to out, and with kRank the name
-    // hits among them to *hits. Returns false when cancelled.
-    bool run(uint32_t dirBegin, uint32_t dirEnd, std::vector<uint32_t> &out, ChunkHits *hits) {
-        hits_ = hits;
-        const std::span<const FileIndex::DirRow> dirs = job_.index.dirRows();
-        const uint32_t allMask = job_.text.allMask;
-        stack_.clear();
-        stack_.push_back({job_.rootDir, 0, 0});
-
-        uint32_t d = dirBegin;
-        if (d == job_.rootDir) {
-            const FileIndex::DirRow &root = dirs[d];
-            if (!scanFiles(stack_.back(), root.fileBegin, root.directFileEnd, out)) return false;
-            ++d;
-        } else {
-            // Rebuild the ancestor frames of the first directory, from the root down.
-            ancestors_.clear();
-            for (uint32_t a = dirs[d].parentDir; a != job_.rootDir; a = dirs[a].parentDir) {
-                if (poll_.charge(1)) return false;
-                ancestors_.push_back(a);
-            }
-            for (auto it = ancestors_.rbegin(); it != ancestors_.rend(); ++it) {
-                if (poll_.charge(1)) return false;
-                const Frame frame = enterDir(*it, stack_.back());
-                stack_.push_back(frame);
-            }
+    // Filters directories [dirBegin, dirEnd) into `matches`. Returns false when cancelled.
+    bool filterChunk(uint32_t dirBegin, uint32_t dirEnd, ChunkMatches &matches) {
+        // Reserve every file of the chunk: the output never reallocates (an unpolled copy of all rows so
+        // far), and pages that no match is written to are never touched. Built in this worker and moved
+        // out at the end: in the caller's array, the outputs of neighbouring chunks share cache lines, and
+        // pushing to them there is about 2x slower when most files match by name.
+        const uint32_t chunkFiles = job_.index.fileBeginOf(dirEnd) - job_.index.fileBeginOf(dirBegin);
+        out_ = ChunkMatches{};
+        out_.rows.reserve(chunkFiles);
+        if constexpr (kRank) {
+            out_.nameHits.reserve(chunkFiles);
+            out_.nameHitTiers.reserve(chunkFiles);
         }
-
-        while (d < dirEnd) {
-            if (poll_.charge(1)) return false;
-            const FileIndex::DirRow &row = dirs[d];
-            while (stack_.back().dir != row.parentDir)
-                stack_.pop_back();
-            const Frame parent = stack_.back();
-            if (!kRank && parent.mask == allMask) {
-                // Only for an ancestor rebuilt above: the rest of its subtree in this chunk matches.
-                const uint32_t stop = std::min(dirs[parent.dir].dirEnd, dirEnd);
-                if (!appendRowRange(out, row.fileBegin, job_.index.fileBeginOf(stop), poll_)) return false;
-                d = stop;
-                continue;
-            }
-            const Frame frame = enterDir(d, parent);
-            if (!kRank && frame.mask == allMask) {
-                const uint32_t stop = std::min(row.dirEnd, dirEnd);
-                if (!appendRowRange(out, row.fileBegin, job_.index.fileBeginOf(stop), poll_)) return false;
-                d = stop;
-                continue;
-            }
-            stack_.push_back(frame);
-            if (!scanFiles(frame, row.fileBegin, row.directFileEnd, out)) return false;
-            ++d;
-        }
+        next_ = dirBegin;
+        chunkEnd_ = dirEnd;
+        if (!enterChunk() || !walk()) return false;
+        matches = std::move(out_);
         return true;
     }
 
 private:
     struct Frame {
         uint32_t dir;
-        uint32_t pathLen; // folded path relative to the root, in path_[0, pathLen)
-        uint32_t mask;    // terms matched by the path
+        uint32_t pathLen; // path_[0, pathLen) is the folded path from the root to dir, "" for the root
+        uint32_t mask;    // bit t: term t occurs in that path; children inherit every set bit
     };
+
+    // Unranked, a directory whose path holds every term decides all files below it: they match whatever
+    // their names. Ranked, the names still decide each file's tier, so every file is read.
+    static constexpr bool kEmitWholeSubtrees = !kRank;
+
+    // Sets up the frames for the chunk's first directory, next_. Returns false when cancelled.
+    bool enterChunk() {
+        stack_.assign(1, Frame{job_.rootDir, 0, 0});
+        if (next_ == job_.rootDir) {
+            const FileIndex::DirRow &root = dirs_[next_++];
+            return scanFiles(stack_.back(), root.fileBegin, root.directFileEnd);
+        }
+        // A chunk that starts mid-tree rebuilds the frames of its first directory's ancestors, root first.
+        ancestors_.clear();
+        for (uint32_t a = dirs_[next_].parentDir; a != job_.rootDir; a = dirs_[a].parentDir) {
+            if (poll_.charge(1)) return false;
+            ancestors_.push_back(a);
+        }
+        for (auto it = ancestors_.rbegin(); it != ancestors_.rend(); ++it) {
+            if (poll_.charge(1)) return false;
+            const Frame frame = enterDir(*it, stack_.back());
+            // The chunk's head lies inside this ancestor's subtree; the frames above it are enough to go on.
+            if (kEmitWholeSubtrees && frame.mask == job_.text.allMask) return emitSubtree(*it);
+            stack_.push_back(frame);
+        }
+        return true;
+    }
+
+    // Visits directories [next_, chunkEnd_) in preorder. Returns false when cancelled.
+    bool walk() {
+        while (next_ < chunkEnd_) {
+            if (poll_.charge(1)) return false;
+            const FileIndex::DirRow &row = dirs_[next_];
+            while (stack_.back().dir != row.parentDir)
+                stack_.pop_back();
+            const Frame frame = enterDir(next_, stack_.back());
+            if (kEmitWholeSubtrees && frame.mask == job_.text.allMask) {
+                if (!emitSubtree(next_)) return false;
+                continue;
+            }
+            stack_.push_back(frame);
+            if (!scanFiles(frame, row.fileBegin, row.directFileEnd)) return false;
+            ++next_;
+        }
+        return true;
+    }
+
+    // Every file under `dir` matches: appends the rows from next_ to the end of dir's subtree or of the
+    // chunk, without reading them, and moves next_ past them. Returns false when cancelled.
+    bool emitSubtree(uint32_t dir) {
+        const uint32_t stop = std::min(dirs_[dir].dirEnd, chunkEnd_);
+        if (!appendRowRange(out_.rows, dirs_[next_].fileBegin, job_.index.fileBeginOf(stop), poll_)) return false;
+        next_ = stop;
+        return true;
+    }
 
     std::string_view nameOf(EntryRef ref) const { return job_.names.getUnlocked(job_.entries[ref].name); }
 
@@ -279,7 +311,7 @@ private:
         return true;
     }
 
-    bool scanFiles(const Frame &dir, uint32_t begin, uint32_t end, std::vector<uint32_t> &out) {
+    bool scanFiles(const Frame &dir, uint32_t begin, uint32_t end) {
         const std::span<const EntryRef> files = job_.index.fileRefs();
         for (uint32_t f = begin; f < end;) {
             const uint32_t sliceEnd = (!kCancellable || end - f <= kCancelCheckInterval) ? end : f + kCancelCheckInterval;
@@ -287,9 +319,9 @@ private:
             for (; f < sliceEnd; ++f) {
                 const uint32_t newLen = appendName(dir.pathLen, nameOf(files[f]));
                 if constexpr (kRank)
-                    classifyFile(dir, newLen, f, out);
+                    classifyFile(dir, newLen, f);
                 else if (fileMatches(dir, newLen))
-                    out.push_back(f);
+                    out_.rows.push_back(f);
             }
         }
         return true;
@@ -297,7 +329,7 @@ private:
 
     // One find per term decides both whether the file matches and the term's class: outside a name, a term
     // can only match through the folder (its frame bit) or, ending in '/', on the separator.
-    void classifyFile(const Frame &dir, uint32_t newLen, uint32_t f, std::vector<uint32_t> &out) {
+    void classifyFile(const Frame &dir, uint32_t newLen, uint32_t f) {
         const std::string_view path(path_.data(), newLen);
         const uint32_t nameStart = dir.pathLen == 0 ? 0 : dir.pathLen + 1;
         uint32_t inName = 0;
@@ -311,12 +343,12 @@ private:
             else if ((dir.mask & bit) == 0 && !endsOnSeparator(t, dir.pathLen, newLen))
                 return;
         }
-        out.push_back(f);
+        out_.rows.push_back(f);
         if (inName == 0) return;
         const MatchTier tier = tierOf(inName, exact, job_.text.allMask);
-        hits_->rows.push_back(f);
-        hits_->tiers.push_back(static_cast<uint8_t>(tier));
-        ++hits_->tierCount[static_cast<size_t>(tier)];
+        out_.nameHits.push_back(f);
+        out_.nameHitTiers.push_back(static_cast<uint8_t>(tier));
+        ++out_.tierCount[static_cast<size_t>(tier)];
     }
 
     bool endsOnSeparator(uint32_t t, uint32_t pathLen, uint32_t newLen) const {
@@ -325,11 +357,14 @@ private:
     }
 
     const FilterJob &job_;
+    std::span<const FileIndex::DirRow> dirs_;
     CancelPoll<kCancellable> poll_;
     std::vector<char> path_;
     std::vector<Frame> stack_;
     std::vector<uint32_t> ancestors_;
-    ChunkHits *hits_ = nullptr; // kRank only
+    ChunkMatches out_;      // the current chunk's matches
+    uint32_t next_ = 0;     // the next directory to visit
+    uint32_t chunkEnd_ = 0; // end of the current chunk's directory range
 };
 
 // Splits the root's directory range into chunks of about equal work (directories + files).
@@ -359,64 +394,46 @@ std::vector<uint32_t> chunkBounds(const FileIndex &index, uint32_t rootDir, uint
     return bounds;
 }
 
-// Moves the per-chunk outputs into out in chunk order, freeing each. A mostly full single output is kept
-// as is; otherwise the items are copied to an exact-size vector in polled slices, so a selective query
-// does not hold the reservation for every file. Returns false when cancelled.
+// Moves chunk.*field of every chunk into out in chunk order, freeing each. A mostly full single output is
+// kept as is; otherwise the items are copied to an exact-size vector in polled slices, so a selective
+// query does not hold the reservation for every file. Returns false when cancelled.
 template<bool kCancellable, typename T>
-bool concatChunks(std::vector<std::vector<T>> &outputs, std::vector<T> &out, CancelPoll<kCancellable> &poll) {
-    if (outputs.size() == 1 && outputs[0].size() >= outputs[0].capacity() / 2) {
-        out = std::move(outputs[0]);
+bool concatChunks(std::vector<ChunkMatches> &chunks,
+                  std::vector<T> ChunkMatches::*field,
+                  std::vector<T> &out,
+                  CancelPoll<kCancellable> &poll) {
+    if (chunks.size() == 1 && (chunks[0].*field).size() >= (chunks[0].*field).capacity() / 2) {
+        out = std::move(chunks[0].*field);
         return true;
     }
     size_t total = 0;
-    for (const std::vector<T> &output : outputs)
-        total += output.size();
+    for (const ChunkMatches &chunk : chunks)
+        total += (chunk.*field).size();
     out.reserve(total);
-    for (std::vector<T> &output : outputs) {
-        if (!appendRows(out, output, poll)) return false;
-        std::vector<T>().swap(output);
+    for (ChunkMatches &chunk : chunks) {
+        if (!appendRows(out, chunk.*field, poll)) return false;
+        std::vector<T>().swap(chunk.*field);
     }
     return true;
 }
 
-template<bool kCancellable>
-bool concatHits(std::vector<ChunkHits> &chunks, size_t rowCount, MatchRanking &ranking, CancelPoll<kCancellable> &poll) {
-    std::vector<std::vector<uint32_t>> rows(chunks.size());
-    std::vector<std::vector<uint8_t>> tiers(chunks.size());
-    for (size_t c = 0; c < chunks.size(); ++c) {
-        rows[c] = std::move(chunks[c].rows);
-        tiers[c] = std::move(chunks[c].tiers);
-        for (size_t tier = 0; tier < kMatchTierCount; ++tier)
-            ranking.tierCount[tier] += chunks[c].tierCount[tier];
-    }
-    if (!concatChunks(rows, ranking.nameHits, poll) || !concatChunks(tiers, ranking.nameHitTiers, poll)) return false;
-    ranking.tierCount[static_cast<size_t>(MatchTier::ViaFolders)] = static_cast<uint32_t>(rowCount - ranking.nameHits.size());
-    return true;
-}
-
-// Filters directories [dirBegin, dirEnd) into rows (and with kRank, *hits). Returns false when cancelled.
+// Joins the chunks' matches into rows and, with kRank, ranking. Returns false when cancelled.
 template<bool kCancellable, bool kRank>
-bool filterChunk(FilterWorker<kCancellable, kRank> &worker,
-                 const FileIndex &index,
-                 uint32_t dirBegin,
-                 uint32_t dirEnd,
-                 std::vector<uint32_t> &rows,
-                 ChunkHits *hits) {
-    // Reserve every file of the chunk: the output never reallocates (an unpolled copy of all rows so
-    // far), and pages that no match is written to are never touched. The vectors are local while the
-    // chunk runs: next to each other in the caller's array, every push_back would write a cache line that
-    // other workers write too (about 2x slower when most files match by name).
-    const uint32_t chunkFiles = index.fileBeginOf(dirEnd) - index.fileBeginOf(dirBegin);
-    std::vector<uint32_t> out;
-    out.reserve(chunkFiles);
-    ChunkHits outHits;
+bool joinChunks(std::vector<ChunkMatches> &chunks,
+                std::vector<uint32_t> &rows,
+                MatchRanking &ranking,
+                CancelPoll<kCancellable> &poll) {
+    if (!concatChunks(chunks, &ChunkMatches::rows, rows, poll)) return false;
     if constexpr (kRank) {
-        outHits.rows.reserve(chunkFiles);
-        outHits.tiers.reserve(chunkFiles);
+        for (const ChunkMatches &chunk : chunks)
+            for (size_t tier = 0; tier < kMatchTierCount; ++tier)
+                ranking.tierCount[tier] += chunk.tierCount[tier];
+        if (!concatChunks(chunks, &ChunkMatches::nameHits, ranking.nameHits, poll)
+            || !concatChunks(chunks, &ChunkMatches::nameHitTiers, ranking.nameHitTiers, poll))
+            return false;
+        ranking.tierCount[static_cast<size_t>(MatchTier::ViaFolders)] =
+            static_cast<uint32_t>(rows.size() - ranking.nameHits.size());
     }
-    if (!worker.run(dirBegin, dirEnd, out, kRank ? &outHits : nullptr)) return false;
-    rows = std::move(out);
-    if constexpr (kRank) *hits = std::move(outHits);
     return true;
 }
 
@@ -448,28 +465,12 @@ bool filterRows(const QueryRequest &request, std::vector<uint32_t> &rows, MatchR
     const uint64_t work = uint64_t(root.dirEnd - request.rootDir) + (root.fileEnd - root.fileBegin);
     const uint32_t threads = workerCount(request.threadCount, work);
     const std::vector<uint32_t> bounds = chunkBounds(index, request.rootDir, threads == 1 ? 1 : threads * kChunksPerThread);
-    const size_t chunkCount = bounds.size() - 1;
-
-    std::vector<std::vector<uint32_t>> outputs(chunkCount);
-    std::vector<ChunkHits> hitOutputs(kRank ? chunkCount : 0);
-    std::atomic<size_t> nextChunk{0};
-    std::atomic<bool> stopped{false};
-    runWorkers(std::min<uint32_t>(threads, static_cast<uint32_t>(chunkCount)), [&](uint32_t) {
-        FilterWorker<kCancellable, kRank> worker(job, request.cancel);
-        for (size_t c = nextChunk.fetch_add(1, std::memory_order_relaxed); c < chunkCount;
-             c = nextChunk.fetch_add(1, std::memory_order_relaxed)) {
-            if (stopped.load(std::memory_order_relaxed)) return;
-            if (!filterChunk(worker, index, bounds[c], bounds[c + 1], outputs[c], kRank ? &hitOutputs[c] : nullptr)) {
-                stopped.store(true, std::memory_order_relaxed);
-                return;
-            }
-        }
-    });
-    if (stopped.load(std::memory_order_relaxed)) return false;
-
-    if (!concatChunks(outputs, rows, poll)) return false;
-    if constexpr (kRank) return concatHits(hitOutputs, rows.size(), ranking, poll);
-    return true;
+    std::vector<ChunkMatches> chunks(bounds.size() - 1);
+    using Worker = FilterWorker<kCancellable, kRank>;
+    const bool filtered = runTasks<kCancellable>(threads, chunks.size(), request.cancel, [&](uint32_t) {
+        return Worker(job, request.cancel);
+    }, [&](Worker &worker, size_t c) { return worker.filterChunk(bounds[c], bounds[c + 1], chunks[c]); });
+    return filtered && joinChunks<kCancellable, kRank>(chunks, rows, ranking, poll);
 }
 
 // --- sort ----------------------------------------------------------------------------------------------
