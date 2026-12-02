@@ -6,6 +6,12 @@ Short repo notes for coding agents. Prefer code over prose when they disagree.
 - Stack: C++20, CMake, Ninja, Qt6 Widgets UI, stdlib-only core, pthread scanner threads
 - Targets: `ldirstat_core`, `ldirstat_ui`, `LDirStat`, `scandirs`, `scanmounts`, `gentree`
 
+## Git
+
+- AI agents may create branches and commits only for temporary research work (prototypes, experiments).
+- Permanent code changes are staged, committed and pushed only by a human. Agents edit the working tree
+  and leave staging, committing and pushing to the human.
+
 ## Structure
 
 - `scripts/`: repo helper scripts: `build.sh`, `format.sh`, `tidy.sh`, `cppcheck.sh`
