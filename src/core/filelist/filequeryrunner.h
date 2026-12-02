@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
 #include "cancelticket.h"
 #include "direntrystore.h"
 #include "fileindex.h"
+#include "filematch.h"
 #include "filequery.h"
 #include "namestore.h"
 
@@ -36,10 +38,24 @@ struct QueryRequest {
     SortSpec sort;
     int threadCount = 1; // the calling thread is one of them
     CancelTicket cancel;
+    // Classify every match (MatchRanking). The rows are the same either way; off keeps the cheaper path
+    // that appends the files under a folder matching every term without reading their names.
+    bool rankMatches = false;
+};
+
+// Name hits of a ranked query (docs/research/file-filter-ranking.md §c.3). Empty and all-zero unless the
+// request set rankMatches and the query has a text term.
+struct MatchRanking {
+    std::vector<uint32_t> nameHits;                    // H: result rows with a term in the name, preorder
+    std::vector<uint8_t> nameHitTiers;                 // parallel to nameHits: MatchTier T0..T2
+    std::array<uint32_t, kMatchTierCount> tierCount{}; // result rows per MatchTier, T3 included
+
+    bool empty() const { return nameHits.empty(); }
 };
 
 struct QueryResult {
     std::vector<uint32_t> rows; // file rows of the index; empty unless the job completed
+    MatchRanking ranking;       // unaffected by the sort: nameHits stay in preorder
     uint64_t generation = 0;    // index generation the rows refer to
     bool cancelled = false;
     bool invalid = false; // missing stores, root out of range, Directories mode, or an unsupported query

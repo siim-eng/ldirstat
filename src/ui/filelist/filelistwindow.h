@@ -5,13 +5,14 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 #include "direntry.h"
-#include "fileindex.h"
-#include "filequery.h"
-#include "filequeryrunner.h"
+#include "filelist/fileindex.h"
+#include "filelist/filequery.h"
+#include "filelist/filequeryrunner.h"
+#include "filelistsnapshot.h"
 
+class QCheckBox;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -24,7 +25,8 @@ class FileListHub;
 class FileListModel;
 
 // Non-modal "File List" window: every file under one directory, with a search field and sortable columns.
-// Filtering and sorting run on the hub's workers; only the result of the newest job is published.
+// Filtering and sorting run on the hub's workers; only the result of the newest job is published, as one
+// FileListSnapshot (rows, "Best name matches" strip, highlight query and sort indicator together).
 class FileListWindow : public QWidget {
     Q_OBJECT
 
@@ -46,7 +48,10 @@ private:
     void applyQuery(bool force);
     void startFilter();
     void startSort();
-    void publish(std::shared_ptr<const std::vector<uint32_t>> rows, uint64_t bytes);
+    // A request for the window's index, root and latest sort, cancelled by `ticket`.
+    QueryRequest makeRequest(uint64_t ticket) const;
+    void publish(std::shared_ptr<const FileListSnapshot> snapshot);
+    void updateSectionSpans();
     void updateRootLabel();
     void startBusy(const QString &text);
     void stopBusy();
@@ -60,6 +65,7 @@ private:
     QLabel *rootLabel_ = nullptr;
     FileListModel *model_ = nullptr;
     QLineEdit *searchEdit_ = nullptr;
+    QCheckBox *rankCheck_ = nullptr; // "Best name matches": QueryRequest::rankMatches
     QLabel *diagnosticLabel_ = nullptr;
     QTableView *table_ = nullptr;
     QLabel *countsLabel_ = nullptr;
@@ -74,12 +80,10 @@ private:
     bool queryApplied_ = false;
     bool filterRunning_ = false; // until its rows are published, including a follow-up sort
     // A finished filter whose sort spec went stale while it ran: sorted again before it is published.
-    std::shared_ptr<const std::vector<uint32_t>> pendingRows_;
-    uint64_t pendingBytes_ = 0;
-    FileQuery query_;
-    SortSpec sort_; // Size descending
+    std::shared_ptr<const FileListSnapshot> pendingSnapshot_;
+    FileQuery query_; // the last applied query
+    SortSpec sort_;   // the latest requested order (Size descending); the header shows the published one
     uint32_t totalFiles_ = 0;
-    uint64_t shownBytes_ = 0;
 
     // Bumped by every new filter or sort, by cancelJobs() and on close. Jobs hold a pointer to it, so the
     // window joins its jobs before it is destroyed.

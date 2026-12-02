@@ -2,12 +2,15 @@
 #include "doctest/doctest.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <random>
+#include <regex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -16,9 +19,11 @@
 #include <vector>
 
 #include "direntrystore.h"
-#include "fileindex.h"
-#include "filequery.h"
-#include "filequeryrunner.h"
+#include "filelist/fileindex.h"
+#include "filelist/filematch.h"
+#include "filelist/filequery.h"
+#include "filelist/filequeryrunner.h"
+#include "filelist/filestrip.h"
 #include "namestore.h"
 
 namespace {
@@ -799,4 +804,433 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
             }
         }
     }
+}
+
+// --- ranking (docs/research/file-filter-ranking.md §c.2, §c.3) ------------------------------------------
+
+namespace {
+
+// §c.2 written out naively, independent of filematch.h: the class of term t for a file whose folded
+// folder (relative to the root) and name are given.
+TermHit::Kind referenceKind(std::string_view t, const std::string &folder, const std::string &name) {
+    const std::string path = folder.empty() ? name : folder + "/" + name;
+    if (path.find(t) == std::string::npos) return TermHit::Kind::None;
+    if (t.back() == '/') return TermHit::Kind::Folder;
+    const size_t nameStart = path.size() - name.size();
+    const size_t slash = t.rfind('/');
+    if (slash != std::string_view::npos) {
+        bool inName = false;
+        for (size_t p = path.find(t); p != std::string::npos; p = path.find(t, p + 1))
+            inName = inName || p + t.size() > nameStart;
+        if (!inName) return TermHit::Kind::Folder;
+        return name == t.substr(slash + 1) ? TermHit::Kind::Exact : TermHit::Kind::Contains;
+    }
+    if (name.find(t) == std::string::npos) return TermHit::Kind::Folder;
+    if (name == t || name == "." + std::string(t)) return TermHit::Kind::Exact;
+    if (t.front() == '.') {
+        static const std::regex numericSuffixes(R"((\.[0-9]+)*)");
+        for (size_t p = name.find(t); p != std::string::npos; p = name.find(t, p + 1))
+            if (std::regex_match(name.substr(p + t.size()), numericSuffixes)) return TermHit::Kind::Exact;
+    }
+    return TermHit::Kind::Contains;
+}
+
+MatchTier referenceTier(const std::vector<TermHit::Kind> &kinds) {
+    const auto inName = std::count_if(kinds.begin(), kinds.end(), [](TermHit::Kind k) {
+        return k == TermHit::Kind::Contains || k == TermHit::Kind::Exact;
+    });
+    const auto exact = std::count(kinds.begin(), kinds.end(), TermHit::Kind::Exact);
+    if (inName == 0) return MatchTier::ViaFolders;
+    if (exact == static_cast<std::ptrdiff_t>(kinds.size())) return MatchTier::NameIs;
+    return inName == static_cast<std::ptrdiff_t>(kinds.size()) ? MatchTier::NameContains : MatchTier::SomeInName;
+}
+
+std::string folderOf(const Tree &tree, const FileIndex &index, uint32_t rootDir, uint32_t row) {
+    return tree.relativePath(tree.entries[index.fileRef(row)].parent, index.dirRef(rootDir));
+}
+
+QueryResult rankedQuery(const Tree &tree,
+                        const FileIndex &index,
+                        uint32_t rootDir,
+                        const FileQuery &query,
+                        int threads,
+                        SortSpec sort = {SortKey::None, false}) {
+    QueryRequest request = makeRequest(tree, index, rootDir, &query, threads);
+    request.rankMatches = true;
+    request.sort = sort;
+    QueryResult result = runFileQuery(request);
+    REQUIRE_FALSE(result.cancelled);
+    REQUIRE_FALSE(result.invalid);
+    return result;
+}
+
+// Tier of the file at relPath in a ranked result: from nameHitTiers, or T3 for a row outside H.
+std::optional<MatchTier> tierAt(const Tree &tree, const FileIndex &index, const QueryResult &result, std::string_view relPath) {
+    for (const uint32_t row : result.rows) {
+        if (tree.relativePath(index.fileRef(row), tree.root) != relPath) continue;
+        const auto it = std::find(result.ranking.nameHits.begin(), result.ranking.nameHits.end(), row);
+        if (it == result.ranking.nameHits.end()) return MatchTier::ViaFolders;
+        return static_cast<MatchTier>(result.ranking.nameHitTiers[static_cast<size_t>(it - result.ranking.nameHits.begin())]);
+    }
+    return std::nullopt;
+}
+
+// A projects folder with build output next to the sources (the cases of file-filter-ranking.md §f).
+struct ProjectsTree : Tree {
+    ProjectsTree()
+        : Tree("/home/user/projects") {
+        const EntryRef ldirstat = dir(root, "ldirstat");
+        file(ldirstat, "ldirstat.png", 20'000, 100);
+        file(ldirstat, ".bashrc", 100, 110);
+        const EntryRef build = dir(ldirstat, "build");
+        file(build, "LDirStat", 1'600'000, 300);
+        file(build, "build.ninja", 400'000, 200);
+        const EntryRef cmake = dir(build, "CMakeFiles");
+        file(cmake, "main.cpp.o", 900'000, 250);
+        const EntryRef lib = dir(build, "lib");
+        file(lib, "libKF6BreezeIcons.so.6", 18'500'000, 50);
+        file(lib, "libfoo.so.6.11.2", 3'000'000, 60);
+        file(lib, "ld.so.conf", 10, 70);
+        const EntryRef buildd = dir(ldirstat, "buildd");
+        file(buildd, "LDirStat", 8'400'000, 400);
+        const EntryRef dist = dir(ldirstat, "dist");
+        file(dist, "LDirStat-0.6.2-x86_64.AppImage", 62'800'000, 500);
+        const EntryRef docs = dir(ldirstat, "docs");
+        file(docs, "README.md", 5'000, 10);
+        const EntryRef src = dir(ldirstat, "src");
+        file(src, "main.cpp", 3'000, 20);
+    }
+};
+
+// Random tree whose names are joined from a few tokens, so exact names, dotfiles and numeric suffixes
+// ("lib.so.1.22", ".so", "a") are common.
+struct TokenTree : Tree {
+    TokenTree(uint32_t dirCount, uint32_t fileCount, uint64_t seed)
+        : Tree("/token/root") {
+        static constexpr std::array<std::string_view, 12>
+            kTokens{"a", "b", "lib", "so", ".so", ".1", ".22", ".x", "-", "ab", ".", "A"};
+        std::mt19937_64 rng(seed);
+        auto name = [&] {
+            std::string out;
+            for (uint64_t n = 1 + rng() % 4; n > 0; --n)
+                out += kTokens[rng() % kTokens.size()];
+            return out;
+        };
+        std::vector<EntryRef> dirs{root};
+        for (uint32_t i = 0; i < dirCount + fileCount; ++i) {
+            const EntryRef parent = dirs[static_cast<size_t>(rng() % dirs.size())];
+            if (i < dirCount)
+                dirs.push_back(dir(parent, name()));
+            else
+                file(parent, name(), (rng() % 64) * 4096, 1 + static_cast<uint32_t>(rng() % 1000));
+        }
+    }
+};
+
+std::vector<std::string> pathsOf(const Tree &tree, const FileIndex &index, const std::vector<uint32_t> &rows) {
+    std::vector<std::string> out;
+    for (const uint32_t row : rows)
+        out.push_back(tree.relativePath(index.fileRef(row), tree.root));
+    return out;
+}
+
+} // namespace
+
+namespace {
+
+void checkRankingAgainstBruteForce(const Tree &tree, const std::vector<std::string> &queries) {
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+    for (const uint32_t rootDir : {0u, index->dirCount() / 3}) {
+        for (const std::string &text : queries) {
+            CAPTURE(rootDir);
+            CAPTURE(text);
+            const ParsedQuery parsed = parseFileQuery(text);
+            const std::vector<uint32_t> matched = referenceFilter(tree, *index, rootDir, parsed.query);
+
+            MatchRanking expected;
+            for (const uint32_t row : matched) {
+                const std::string folder = folderOf(tree, *index, rootDir, row);
+                const std::string name(tree.nameOf(index->fileRef(row)));
+                const std::string path = folded(folder.empty() ? name : folder + "/" + name);
+                const size_t nameStart = path.size() - name.size();
+                std::array<TermHit, kMaxTextTerms> hits{};
+                const MatchTier tier = classifyFileRow(parsed.query, folder, name, hits);
+
+                std::vector<TermHit::Kind> kinds;
+                for (size_t t = 0; t < parsed.query.terms.size(); ++t) {
+                    const std::string_view term = parsed.query.terms[t].text;
+                    kinds.push_back(referenceKind(term, folded(folder), folded(name)));
+                    REQUIRE(hits[t].kind == kinds.back());
+                    // Spans point at the term, in the name (or reaching into it) and in the folder part.
+                    if (hits[t].inName()) {
+                        REQUIRE(path.substr(hits[t].name.begin, hits[t].name.end - hits[t].name.begin) == term);
+                        REQUIRE(hits[t].name.end > nameStart);
+                    }
+                    if (!hits[t].folder.empty()) {
+                        REQUIRE(path.substr(hits[t].folder.begin, hits[t].folder.end - hits[t].folder.begin) == term);
+                        REQUIRE(hits[t].folder.end <= nameStart);
+                    }
+                }
+                REQUIRE(tier == referenceTier(kinds));
+                ++expected.tierCount[static_cast<size_t>(tier)];
+                if (tier == MatchTier::ViaFolders) continue;
+                expected.nameHits.push_back(row);
+                expected.nameHitTiers.push_back(static_cast<uint8_t>(tier));
+            }
+
+            for (const int threads : {1, 3, 8}) {
+                CAPTURE(threads);
+                const QueryResult result = rankedQuery(tree, *index, rootDir, parsed.query, threads);
+                REQUIRE(result.rows == matched);
+                REQUIRE(result.ranking.nameHits == expected.nameHits);
+                REQUIRE(result.ranking.nameHitTiers == expected.nameHitTiers);
+                if (parsed.query.empty()) {
+                    REQUIRE(result.ranking.tierCount == std::array<uint32_t, kMatchTierCount>{});
+                } else {
+                    REQUIRE(result.ranking.tierCount == expected.tierCount);
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("ranking: classifyFileRow and the runner's tiers match a brute-force classification, 1 and N threads") {
+    SUBCASE("random names") {
+        const RandomTree tree(3000, 40000, 11);
+        checkRankingAgainstBruteForce(
+            tree,
+            {"a", "zq", ".1", ".a", "a.", "-", "c/", "/c", "a/b", "b/a", "x y", "a b c", "common-prefix", "/", ".0 a"});
+    }
+    SUBCASE("names from tokens") {
+        const TokenTree tree(2000, 40000, 5);
+        checkRankingAgainstBruteForce(
+            tree,
+            {"a", "lib", ".so", ".1", ".so.1", "so", ".", "ab", "-a", "a/", "/a", "b/lib", "so/a.so", "lib .so", "a b"});
+    }
+}
+
+TEST_CASE("ranking: match classes and tiers on a projects tree") {
+    ProjectsTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+    auto tier = [&](std::string_view query, std::string_view relPath) {
+        const ParsedQuery parsed = parseFileQuery(query);
+        return tierAt(tree, *index, rankedQuery(tree, *index, 0, parsed.query, 1), relPath);
+    };
+    auto kind = [&](std::string_view query, std::string_view folder, std::string_view name) {
+        const ParsedQuery parsed = parseFileQuery(query);
+        std::array<TermHit, kMaxTextTerms> hits{};
+        classifyFileRow(parsed.query, folder, name, hits);
+        return hits[0].kind;
+    };
+
+    // A file named exactly like the term (case folded) is T0; a stem match is only C.
+    CHECK(tier("ldirstat", "ldirstat/build/LDirStat") == MatchTier::NameIs);
+    CHECK(tier("ldirstat", "ldirstat/buildd/LDirStat") == MatchTier::NameIs);
+    CHECK(tier("ldirstat", "ldirstat/ldirstat.png") == MatchTier::NameContains);
+    CHECK(kind("ldirstat", "ldirstat", "ldirstat.png") == TermHit::Kind::Contains);
+    CHECK(tier("ldirstat", "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage") == MatchTier::NameContains);
+    CHECK(tier("ldirstat", "ldirstat/docs/README.md") == MatchTier::ViaFolders);
+    CHECK(tier("bashrc", "ldirstat/.bashrc") == MatchTier::NameIs); // a dotfile
+
+    // A term that matches only a folder is T3, also when it ends in '/'.
+    CHECK(tier("docs", "ldirstat/docs/README.md") == MatchTier::ViaFolders);
+    CHECK(tier("docs/", "ldirstat/docs/README.md") == MatchTier::ViaFolders);
+    CHECK(tier("build", "ldirstat/build/LDirStat") == MatchTier::ViaFolders);
+    CHECK(tier("build", "ldirstat/build/build.ninja") == MatchTier::NameContains);
+    CHECK(tier("build/", "ldirstat/build/build.ninja") == MatchTier::ViaFolders);
+
+    // Dot terms: an occurrence at the end, or followed only by numeric suffixes, is E.
+    CHECK(tier(".so.6", "ldirstat/build/lib/libKF6BreezeIcons.so.6") == MatchTier::NameIs);
+    CHECK(tier(".so.6", "ldirstat/build/lib/libfoo.so.6.11.2") == MatchTier::NameIs);
+    CHECK(tier(".so", "ldirstat/build/lib/libfoo.so.6.11.2") == MatchTier::NameIs);
+    CHECK(tier(".so", "ldirstat/build/lib/ld.so.conf") == MatchTier::NameContains);
+    CHECK(tier(".cpp", "ldirstat/src/main.cpp") == MatchTier::NameIs);
+    CHECK(tier(".cpp", "ldirstat/build/CMakeFiles/main.cpp.o") == MatchTier::NameContains);
+    CHECK(kind(".cpp", "src", "a.cpp.19FF.idx") == TermHit::Kind::Contains);
+    CHECK(kind(".log", "", "app.log.1") == TermHit::Kind::Exact);
+    CHECK(kind(".log", "", "app.log.") == TermHit::Kind::Contains);
+
+    // Slash terms: E when the part after the last '/' is the whole name, C when it reaches into the name.
+    CHECK(tier("build/ldirstat", "ldirstat/build/LDirStat") == MatchTier::NameIs);
+    CHECK(tier("d/ldir", "ldirstat/buildd/LDirStat") == MatchTier::NameContains);
+    CHECK(tier("ldirstat/build", "ldirstat/build/LDirStat") == MatchTier::ViaFolders);
+    CHECK(kind("core/opus.h", "core/opus.h", "opus.h") == TermHit::Kind::Folder); // only the folder holds it
+
+    // Multi-term: every word E, every word in the name, some words in the name.
+    CHECK(tier("ldirstat build", "ldirstat/build/LDirStat") == MatchTier::SomeInName);
+    CHECK(tier("ldirstat build", "ldirstat/build/build.ninja") == MatchTier::SomeInName);
+    CHECK(tier("ldirstat build", "ldirstat/docs/README.md") == std::nullopt);
+    CHECK(tier("main .cpp", "ldirstat/src/main.cpp") == MatchTier::NameContains);
+    CHECK(tier("ldirstat build/ldirstat", "ldirstat/build/LDirStat") == MatchTier::NameIs);
+    CHECK(tier("ldirstat docs", "ldirstat/docs/README.md") == MatchTier::ViaFolders);
+
+    // Highlight spans are byte offsets in folder + "/" + name, valid for the unfolded text too.
+    const ParsedQuery parsed = parseFileQuery("LDIR build/");
+    std::array<TermHit, kMaxTextTerms> hits{};
+    CHECK(classifyFileRow(parsed.query, "ldirstat/build", "LDirStat", hits) == MatchTier::SomeInName);
+    CHECK(hits[0].kind == TermHit::Kind::Contains);
+    CHECK(hits[0].name.begin == 15);
+    CHECK(hits[0].name.end == 19);
+    CHECK(hits[0].folder.begin == 0);
+    CHECK(hits[0].folder.end == 4);
+    CHECK(hits[1].kind == TermHit::Kind::Folder);
+    CHECK(hits[1].name.empty());
+    CHECK(hits[1].folder.begin == 9);
+    CHECK(hits[1].folder.end == 15);
+}
+
+TEST_CASE("ranking: off returns today's rows and no ranking; on matches the same rows in every order") {
+    RandomTree tree(30000, 400000, 3);
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+
+    for (const std::string text : {"", "a", "zq", "common-prefix", "/C", "a/b", "x y", ".1 -", "c/", "nomatchhere"}) {
+        CAPTURE(text);
+        const ParsedQuery parsed = parseFileQuery(text);
+        const std::vector<uint32_t> expected = referenceFilter(tree, *index, 0, parsed.query);
+        for (const int threads : {1, 8}) {
+            CAPTURE(threads);
+            for (const SortSpec sort :
+                 {SortSpec{SortKey::None, false}, SortSpec{SortKey::Size, true}, SortSpec{SortKey::Name, false}}) {
+                QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, threads);
+                request.sort = sort;
+                const QueryResult off = runFileQuery(request);
+                REQUIRE_FALSE(off.cancelled);
+                CHECK(off.ranking.nameHits.empty());
+                CHECK(off.ranking.nameHitTiers.empty());
+                CHECK(off.ranking.tierCount == std::array<uint32_t, kMatchTierCount>{});
+                if (sort.key == SortKey::None) {
+                    REQUIRE(off.rows == expected);
+                }
+
+                request.rankMatches = true;
+                const QueryResult on = runFileQuery(request);
+                REQUIRE_FALSE(on.cancelled);
+                REQUIRE(on.rows == off.rows);
+                const auto &counts = on.ranking.tierCount;
+                if (!parsed.query.empty()) CHECK(std::accumulate(counts.begin(), counts.end(), size_t(0)) == on.rows.size());
+                CHECK(std::is_sorted(on.ranking.nameHits.begin(), on.ranking.nameHits.end())); // preorder
+            }
+        }
+    }
+
+    // A ranked job with a stale ticket is cancelled and returns no ranking.
+    const std::atomic<uint64_t> current{1};
+    const ParsedQuery parsed = parseFileQuery("a");
+    QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 4);
+    request.rankMatches = true;
+    request.cancel = CancelTicket{&current, 0};
+    const QueryResult stale = runFileQuery(request);
+    CHECK(stale.cancelled);
+    CHECK(stale.ranking.nameHits.empty());
+    CHECK(selectStrip(rankedQuery(tree, *index, 0, parsed.query, 1).ranking, request).empty());
+}
+
+TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key in both directions") {
+    RandomTree tree(30000, 400000, 3);
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+
+    for (const std::string text : {"a", "a b", ".1", "x/"}) {
+        CAPTURE(text);
+        const ParsedQuery parsed = parseFileQuery(text);
+        const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 8);
+        const MatchRanking &ranking = result.ranking;
+        for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name, SortKey::Modified, SortKey::Links}) {
+            for (const bool descending : {false, true}) {
+                CAPTURE(static_cast<int>(key));
+                CAPTURE(descending);
+                const SortSpec sort{key, descending};
+                // Brute force: H in column order (ties by row), then stably by tier.
+                std::vector<uint32_t> expected = referenceSort(tree, *index, ranking.nameHits, sort);
+                std::unordered_map<uint32_t, uint8_t> tierOfRow;
+                for (size_t i = 0; i < ranking.nameHits.size(); ++i)
+                    tierOfRow[ranking.nameHits[i]] = ranking.nameHitTiers[i];
+                std::stable_sort(expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+                    return tierOfRow[a] < tierOfRow[b];
+                });
+
+                for (const size_t k : {size_t(1), kStripSize, size_t(12)}) {
+                    for (const int threads : {1, 8}) {
+                        QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, threads);
+                        request.sort = sort;
+                        const std::vector<uint32_t> strip = selectStrip(ranking, request, k);
+                        const size_t n = std::min(k, expected.size());
+                        REQUIRE(strip
+                                == std::vector<uint32_t>(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(n)));
+                    }
+                }
+            }
+        }
+    }
+
+    // The projects tree: the files named exactly LDirStat lead, then the column decides.
+    ProjectsTree projects;
+    const auto projectsIndex = FileIndex::build(projects.entries, projects.root, 1);
+    REQUIRE(projectsIndex);
+    const ParsedQuery ldirstat = parseFileQuery("ldirstat");
+    const QueryResult result = rankedQuery(projects, *projectsIndex, 0, ldirstat.query, 1);
+    auto strip = [&](SortSpec sort) {
+        QueryRequest request = makeRequest(projects, *projectsIndex, 0, &ldirstat.query, 1);
+        request.sort = sort;
+        return pathsOf(projects, *projectsIndex, selectStrip(result.ranking, request));
+    };
+    using V = std::vector<std::string>;
+    CHECK(strip({SortKey::Size, true})
+          == V{"ldirstat/buildd/LDirStat",
+               "ldirstat/build/LDirStat",
+               "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage",
+               "ldirstat/ldirstat.png"});
+    CHECK(strip({SortKey::Size, false})
+          == V{"ldirstat/build/LDirStat",
+               "ldirstat/buildd/LDirStat",
+               "ldirstat/ldirstat.png",
+               "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage"});
+    CHECK(strip({SortKey::Name, false})
+          == V{"ldirstat/build/LDirStat",
+               "ldirstat/buildd/LDirStat",
+               "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage",
+               "ldirstat/ldirstat.png"});
+    CHECK(strip({SortKey::Name, true})
+          == V{"ldirstat/build/LDirStat",
+               "ldirstat/buildd/LDirStat",
+               "ldirstat/ldirstat.png",
+               "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage"});
+}
+
+TEST_CASE("strip: shown only for mixed tiers that do not repeat the head of the main list") {
+    MatchRanking ranking;
+    const std::vector<uint32_t> main{7, 3, 9, 1};
+    ranking.tierCount = {2, 0, 0, 2};
+    CHECK(stripVisible(ranking, main, std::vector<uint32_t>{3, 7}));
+    CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{7, 3})); // the first rows again
+    CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{}));
+    CHECK(stripVisible(ranking, std::vector<uint32_t>{7}, std::vector<uint32_t>{7, 3}));
+    ranking.tierCount = {4, 0, 0, 0}; // one tier only
+    CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{3, 7}));
+    ranking.tierCount = {0, 0, 0, 4};
+    CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{3, 7}));
+
+    ProjectsTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+    auto visible = [&](std::string_view text, SortSpec sort) {
+        const ParsedQuery parsed = parseFileQuery(text);
+        const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 1, sort);
+        QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 1);
+        request.sort = sort;
+        return stripVisible(result.ranking, result.rows, selectStrip(result.ranking, request));
+    };
+    const SortSpec bySize{SortKey::Size, true};
+    CHECK(visible("ldirstat", bySize));                 // T0, T1 and T3; the AppImage leads the list
+    CHECK(visible("ldirstat", {SortKey::Name, false})); // ".bashrc" leads the list
+    CHECK_FALSE(visible("docs", bySize));               // folder matches only
+    CHECK_FALSE(visible("ldirstat/", bySize));          // folder matches only
+    CHECK_FALSE(visible(".appimage", bySize));          // one T0 row
+    CHECK_FALSE(visible("lib", bySize));                // T1 libraries are also the largest rows
+    CHECK(visible("lib", {SortKey::Size, false}));      // ld.so.conf (T3, 10 B) leads ascending
 }

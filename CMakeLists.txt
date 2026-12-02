@@ -40,9 +40,11 @@ add_library(ldirstat_core STATIC
     src/core/packedtreemap.cpp
     src/core/headertreemap.cpp
     src/core/filesystem.cpp
-    src/core/fileindex.cpp
-    src/core/filequery.cpp
-    src/core/filequeryrunner.cpp
+    src/core/filelist/fileindex.cpp
+    src/core/filelist/filematch.cpp
+    src/core/filelist/filequery.cpp
+    src/core/filelist/filequeryrunner.cpp
+    src/core/filelist/filestrip.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_link_libraries(ldirstat_core PRIVATE pthread)
@@ -54,9 +56,11 @@ add_library(ldirstat_ui STATIC
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
-    src/ui/filelisthub.cpp
-    src/ui/filelistmodel.cpp
-    src/ui/filelistwindow.cpp
+    src/ui/filelist/filelistdelegate.cpp
+    src/ui/filelist/filelisthub.cpp
+    src/ui/filelist/filelistmodel.cpp
+    src/ui/filelist/filelistsnapshot.cpp
+    src/ui/filelist/filelistwindow.cpp
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp

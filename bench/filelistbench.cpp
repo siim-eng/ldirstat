@@ -10,7 +10,10 @@
 // Each measurement runs the code path with the cancel checks compiled out (null ticket, "off") and with a
 // ticket that never fires ("on"), interleaved, and prints median / min / max in milliseconds.
 //
-// Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only index|filter|sort|latency] [--query TEXT]...
+// --rank sets QueryRequest::rankMatches on every query (the "Best name matches" path), prints the name hit
+// count and times selectStrip on the result.
+//
+// Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only index|filter|sort|latency] [--rank] [--query TEXT]...
 
 #include <algorithm>
 #include <atomic>
@@ -30,9 +33,10 @@
 #include <vector>
 
 #include "direntrystore.h"
-#include "fileindex.h"
-#include "filequery.h"
-#include "filequeryrunner.h"
+#include "filelist/fileindex.h"
+#include "filelist/filequery.h"
+#include "filelist/filequeryrunner.h"
+#include "filelist/filestrip.h"
 #include "namestore.h"
 
 namespace {
@@ -48,6 +52,7 @@ struct Options {
     uint64_t seed = 42;
     std::string only;                 // empty: every section
     std::vector<std::string> queries; // empty: the default query set
+    bool rank = false;                // QueryRequest::rankMatches
 
     bool runs(std::string_view section) const { return only.empty() || only == section; }
 };
@@ -418,10 +423,12 @@ int main(int argc, char **argv) {
             options.only = argv[++i];
         else if (arg == "--query" && i + 1 < argc)
             options.queries.emplace_back(argv[++i]);
+        else if (arg == "--rank")
+            options.rank = true;
         else {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
-                         "index|filter|sort|latency] [--query TEXT]...\n");
+                         "index|filter|sort|latency] [--rank] [--query TEXT]...\n");
             return 2;
         }
     }
@@ -437,7 +444,11 @@ int main(int argc, char **argv) {
                 tree.names.pageCount(),
                 double(tree.nameBytes) / (double(options.files) + options.dirs),
                 msSince(start));
-    std::printf("threads N = %d, reps = %d, kCancelCheckInterval = %u\n\n", options.threads, options.reps, kCancelCheckInterval);
+    std::printf("threads N = %d, reps = %d, kCancelCheckInterval = %u, rankMatches = %d\n\n",
+                options.threads,
+                options.reps,
+                kCancelCheckInterval,
+                options.rank ? 1 : 0);
 
     if (options.runs("index"))
         measureOffOn("FileIndex::build", options.reps, [&](CancelTicket cancel) {
@@ -461,6 +472,7 @@ int main(int argc, char **argv) {
         r.sort = sort;
         r.threadCount = threads;
         r.cancel = cancel;
+        r.rankMatches = options.rank;
         return r;
     };
 
@@ -469,15 +481,33 @@ int main(int argc, char **argv) {
                                 : options.queries;
     for (const std::string &text : options.runs("filter") ? queries : std::vector<std::string>{}) {
         const ParsedQuery parsed = parseFileQuery(text);
+        MatchRanking ranking;
         for (const int threads : {1, options.threads}) {
             size_t rows = 0;
             char title[128];
             std::snprintf(title, sizeof(title), "filter '%s' threads=%d", text.c_str(), threads);
             measureOffOn(title, options.reps, [&](CancelTicket cancel) {
-                const QueryResult result = runFileQuery(request(&parsed.query, threads, {SortKey::None, false}, cancel));
+                QueryResult result = runFileQuery(request(&parsed.query, threads, {SortKey::None, false}, cancel));
                 rows = result.rows.size();
+                ranking = std::move(result.ranking);
             });
             std::printf("  rows %zu\n", rows);
+            if (options.rank) std::printf("  name hits %zu\n", ranking.nameHits.size());
+        }
+        if (options.rank && !ranking.empty()) {
+            // The strip re-pick after a header click, without the filter.
+            for (const SortSpec sort : {SortSpec{SortKey::Size, true}, SortSpec{SortKey::Name, false}}) {
+                char title[128];
+                std::snprintf(title,
+                              sizeof(title),
+                              "selectStrip '%s' %s threads=%d",
+                              text.c_str(),
+                              keyName(sort.key),
+                              options.threads);
+                measureOffOn(title, options.reps, [&](CancelTicket cancel) {
+                    if (selectStrip(ranking, request(&parsed.query, options.threads, sort, cancel)).empty()) std::abort();
+                });
+            }
         }
     }
     std::printf("\n");

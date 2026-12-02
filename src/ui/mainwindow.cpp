@@ -3,7 +3,7 @@
 
 #include "dirlistview.h"
 #include "entrytooltip.h"
-#include "filelisthub.h"
+#include "filelist/filelisthub.h"
 #include "graphwidget.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"

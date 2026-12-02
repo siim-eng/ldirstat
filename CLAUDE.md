@@ -10,7 +10,9 @@ Short repo notes for coding agents. Prefer code over prose when they disagree.
 
 - `scripts/`: repo helper scripts: `build.sh`, `format.sh`, `tidy.sh`, `cppcheck.sh`
 - `src/core/`: no Qt; scanner, filesystem info, flamegraph/treemap layout, arena stores
+- `src/core/filelist/`: File List search: file index, query parsing, filter/sort runner, match classes, best-match strip
 - `src/ui/`: `MainWindow`, builder, dir column browser, graph widgets, scan progress, welcome screen
+- `src/ui/filelist/`: File List window, hub, table model, row map, snapshot, highlight delegate
 - `src/app/`: app entry point
 - `bench/`: small benchmark tools
 

@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "direntrystore.h"
-#include "fileindex.h"
+#include "filelist/fileindex.h"
 #include "namestore.h"
 
 class QWidget;
