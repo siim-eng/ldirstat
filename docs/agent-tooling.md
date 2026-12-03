@@ -2,7 +2,9 @@
 
 This is the evidence behind the **Verification** rules in [`AGENTS.md`](../AGENTS.md). It records how long
 each check takes, how noisy each benchmark is, and which benchmark command can detect a ~5 % slowdown
-within the 2-minute comparison budget. All numbers come from one machine (below) on 2026-12-03.
+within the 2-minute comparison budget. The timings come from the machine below on 2026-12-03.
+Commit `9be0409` records the measurements and benchmark harness. Its parent `822e825` has the
+same application and test sources. The original measurements do not identify a checkout for each run.
 
 ## Machine
 
@@ -23,7 +25,11 @@ what an agent works with day to day, so the noise numbers include it.
 
 ### Timings
 
-| Tool | Command | Wall time | Notes |
+These entries describe the timed operations. CTest invocations shown without a directory were timed
+in the corresponding build directory. Use the root-relative commands in [AGENTS.md](../AGENTS.md#verification)
+when verifying a change.
+
+| Tool | Measured operation | Wall time | Notes |
 |---|---|---|---|
 | Format check | `scripts/format.sh --check` | 0.3 s | 85 files |
 | Format (fix) | `scripts/format.sh` | 0.3 s | |
@@ -51,7 +57,7 @@ what an agent works with day to day, so the noise numbers include it.
 | ASan + UBSan | `-DLDIRSTAT_SANITIZE=address,undefined`: clean build / `ctest -j16` | 22.1 s / 321 s | `filelist_tests` 320.7 s; `ctest -j16 -E filelist_tests` 0.7 s |
 | TSan | `-DLDIRSTAT_SANITIZE=thread`: clean build / `ctest -j16` | 13.1 s / 629 s | `filelist_tests` 629.1 s |
 | TSan, targeted | `scanner_tests` + `dirworkqueue_tests` | 1.3 s | |
-| | `filelist_tests -tc='cancellation*'` | 42 s | the two cancellation cases |
+| | `filelist_tests -tc='cancellation*'` | 42 s | cancellation cases selected by the wildcard |
 
 The sanitizer builds follow the comment in `CMakeLists.txt` (no `CMAKE_BUILD_TYPE`, so `-O0` and asserts on)
 and must live in their own build directory (for example `build-asan/`), never in `build/`.
@@ -71,29 +77,23 @@ and must live in their own build directory (for example `build-asan/`), never in
 | index: ranges on a random deep tree, including a nested root | 0.03 s | 0.5 s | 0.9 s |
 | everything else | < 0.01 s | < 0.1 s | < 0.1 s |
 
-### Baseline findings (before any change)
+### Static analysis observations on 2026-12-03
 
-These checks do not start clean, so an agent has to compare against the baseline, not expect silence:
+- The clang-tidy 23 cleanup recorded in `5cfe70c` produced a clean run of
+  `scripts/tidy.sh`. It disabled `bugprone-signed-bitwise`, fixed other findings, and documented
+  the remaining exceptions with `NOLINT`.
+- The measurement report in `9be0409` recorded six cppcheck findings in `src/`: four
+  `uninitMemberVarNoCtor` diagnostics for `EntryStat` in `scanner.cpp` and two const suggestions.
+  The `--all` run also covered findings in `tests/` and `bench/`. Compare diagnostics by check,
+  location, and cause. Totals alone can hide a new warning when an old one disappears.
 
-- `scripts/tidy.sh` exits 0 but prints 57 warning lines with clang-tidy 23, for example
-  `bugprone-signed-bitwise` in `filesystem.cpp`, `scanner.cpp` and `filecategorizer.h`, and
-  `bugprone-derived-method-shadowing-base-method` in `dirlistcolumn.h`. `.clang-tidy` also uses the
-  deprecated name `performance-faster-string-find`.
-- `scripts/cppcheck.sh` reports 6 findings in `src/` (4 × `uninitMemberVarNoCtor` for `EntryStat` in
-  `scanner.cpp`, 2 × const suggestions); `--all` reports more in `tests/` and `bench/`.
+### Why the verification rules use targeted checks
 
-### Recommendations and why
-
-| When | Run | Cost | Reason |
-|---|---|---|---|
-| After every C++ edit | `scripts/format.sh`, then the incremental build `cmake --build build` | 0.3 s + 0.6-25 s | Formatting is free; the build is needed anyway. |
-| Before handing back any C++ change | `ctest --test-dir build` (Release) | 10 s | Covers all 10 tests. Debug `ctest` costs 92 s and adds only the 6 `assert`s in `src/`; the sanitizer runs below also keep asserts on. |
-| Before handing back a `src/` change | `scripts/cppcheck.sh`, compare with the 6 baseline findings | ≤ 3 s | Cheap. Use `--all` (12 s) only when `tests/` or `bench/` changed. |
-| Before handing back a `src/` change | `clang-tidy -p build --config-file=.clang-tidy --quiet <changed .cpp files>`, no new warnings in changed lines | 1-9 s per file, 68 s for `filequeryrunner.cpp` | Per-file cost is dominated by the path-sensitive analyzer. The whole tree is 156 s serial / 76 s parallel. |
-| Changed a header that many `.cpp` files include, or `.clang-tidy` | `run-clang-tidy -p build -quiet -j 16 -config-file=.clang-tidy 'src/.*\.cpp$'` | 76 s | Headers are only analyzed through the files that include them. |
-| Changed threading, worker queues or cancel tickets | TSan build, then `scanner_tests`, `dirworkqueue_tests` and `filelist_tests -tc='cancellation*'` | 13 s build + 43 s | The full TSan suite is 10.5 min; run it only when a human asks. |
-| Changed memory handling: arena stores, `DirEntryStore`, `NameStore`, raw buffers, index math | ASan + UBSan build, then `ctest -j16 -E filelist_tests`, plus `filelist_tests` when `src/core/filelist/` changed | 22 s build + 1 s, plus 0.5-102 s per matching `filelist_tests` case (321 s for all) | `filelist_tests` costs minutes under any sanitizer; every other test is < 1 s. |
-| Do not use routinely | `-DENABLE_CPPCHECK=ON` | +2.7 s per clean build | Same checks as `scripts/cppcheck.sh` but spread over build output, with `--error-exitcode=0`, so nothing fails. |
+The Release suite took about 10 s. Debug took 92 s, and the sanitizer configurations also exercise
+assertions. Most of the sanitizer runtime came from `filelist_tests`, which is why the verification
+rules select its cases by the changed code. For clang-tidy, the path-sensitive analyzer dominated
+the slowest translation unit. Checking a header through an including translation unit exercises its
+compile flags. The parallel scan covers widely included headers and changes to the tidy configuration.
 
 ## 2. Benchmarks
 
@@ -124,8 +124,8 @@ the untimed index build. Per `graphbench` launch: ~0.6 s for the tree and propag
 
 ### The 30-minute run
 
-At the current HEAD no single mode is slow: a full `filelistbench --rank` takes 84 s, and every `--rank`
-section is within 1.4× of its unranked twin. The cost comes from multiplying: a before/after
+In the recorded run, a full `filelistbench --rank` took 84 s, and every `--rank`
+section was within 1.4× of its unranked twin. The cost comes from multiplying: a before/after
 comparison of the full default run with 3 launches per side is 6 × ~80 s ≈ 8 min before any rebuild,
 and `--reps` scales the filter and sort sections linearly (the cancel-latency section does not). The
 earlier estimate was based on a single 17 s section, not the full run. The rule this leads to: time one
@@ -153,7 +153,20 @@ launch of the exact command first, then multiply by 2 × launches before startin
 
 ### Recommended commands per code area
 
-`BASE` is the baseline build directory printed by `bench/buildbase.sh`; `build/` holds the changed code.
+From the repository root, run this setup and the selected table command **in the same Bash invocation**
+so the command can use `$base`. The baseline defaults to `HEAD`. Pass a revision to `bench/buildbase.sh`
+when comparing against another commit.
+
+```bash
+set -eo pipefail
+cmake --build build
+base=$(bench/buildbase.sh | tail -n 1)
+# Append the command for the changed code from the table below.
+```
+
+Keep other heavy work idle during the comparison. For a command outside the table, time one launch
+with `timeout` and multiply by twice the launch count before starting the comparison.
+
 "Wall" is the measured time of the whole comparison, both sides. "A/A" is the largest absolute median
 delta over the two A/A comparisons, counting only metrics of ≥ 5 ms (`filelistbench`) or ≥ 1 µs
 (`graphbench`). "5 % injected" is the median delta the injected build produced and how many of the
@@ -161,18 +174,18 @@ metrics the verdict flagged.
 
 | Area (files) | Command | Wall | A/A | Layout | 5 % injected |
 |---|---|---|---|---|---|
-| Scanner: scan workers, `DirWorkQueue`, `filesystem` (`scanner.cpp`, `dirworkqueue.h`) | `bench/abcompare.sh -n 40 -c 0-7 -m '^scan$' $BASE/scandirs build/scandirs /usr 8` | 7 s | 0.5 % | 0.8 % | +4.1 %, flagged (z = 5.0) |
-| Scanner: `propagate()` | `bench/abcompare.sh -n 20 $BASE/graphbench build/graphbench --only propagate` | 27 s | 0.7 % | 0.9 % | +6.3 %, flagged |
-| `DirEntry` / `DirEntryStore` / `NameStore` layout | `bench/abcompare.sh -n 10 $BASE/graphbench build/graphbench --only cold,walk` | 48 s | 0.7 % | 0.2 % | cold +5.2 %, flagged (`walk` is benchmark code, so nothing was injected there) |
-| `PackedTreeMap` (`packedtreemap.*`) | `bench/abcompare.sh -n 5 $BASE/graphbench build/graphbench --only packed` | 83 s | 3.6 % (`packed deep`, z = 1.2); others 1.1 % | 1.2 % | +4.7 … +6.3 %, 3/3 flagged |
-| `HeaderTreeMap` (`headertreemap.*`) | `bench/abcompare.sh -n 10 $BASE/graphbench build/graphbench --only header` | 33 s | 0.5 % | 0.3 % | +4.3 … +4.7 %, 3/3 flagged |
-| `FlameGraph` (`flamegraph.*`) | `bench/abcompare.sh -n 20 $BASE/graphbench build/graphbench --only flame` | 28 s | 1.4 % | 2.7 % | +4.7 … +7.4 %, 3/3 flagged |
+| Scanner: scan workers, `DirWorkQueue`, `filesystem` (`scanner.cpp`, `dirworkqueue.h`) | `bench/abcompare.sh -n 40 -c 0-7 -m '^scan$' "$base/scandirs" build/scandirs /usr 8` | 7 s | 0.5 % | 0.8 % | +4.1 %, flagged (z = 5.0) |
+| Scanner: `propagate()` | `bench/abcompare.sh -n 20 "$base/graphbench" build/graphbench --only propagate` | 27 s | 0.7 % | 0.9 % | +6.3 %, flagged |
+| `DirEntry` / `DirEntryStore` / `NameStore` layout | `bench/abcompare.sh -n 10 "$base/graphbench" build/graphbench --only cold,walk`. Also run the file index row if it reads the changed fields. | 48 s | 0.7 % | 0.2 % | cold +5.2 %, flagged (`walk` is benchmark code, so nothing was injected there) |
+| `PackedTreeMap` (`packedtreemap.*`) | `bench/abcompare.sh -n 5 "$base/graphbench" build/graphbench --only packed` | 83 s | 3.6 % (`packed deep`, z = 1.2); others 1.1 % | 1.2 % | +4.7 … +6.3 %, 3/3 flagged |
+| `HeaderTreeMap` (`headertreemap.*`) | `bench/abcompare.sh -n 10 "$base/graphbench" build/graphbench --only header` | 33 s | 0.5 % | 0.3 % | +4.3 … +4.7 %, 3/3 flagged |
+| `FlameGraph` (`flamegraph.*`) | `bench/abcompare.sh -n 20 "$base/graphbench" build/graphbench --only flame` | 28 s | 1.4 % | 2.7 % | +4.7 … +7.4 %, 3/3 flagged |
 | `treemapcommon.h` (both treemaps) | the packed and the header command | 116 s | as above | | |
-| File index (`fileindex.*`) | `bench/abcompare.sh -n 10 -c 0-7 $BASE/filelistbench build/filelistbench --only index --checks on` | 44 s | 0.2 % | 0.1 % | +5.6 %, flagged |
-| Filter and match (`filequery.*`, `filematch.*`, filter path of `filequeryrunner.cpp`) | `bench/abcompare.sh -n 5 -c 0-7 $BASE/filelistbench build/filelistbench --only filter --checks on --reps 3` | 59 s | 1.2 % | 0.9 % | +4.4 … +6.2 %, 10/10 flagged |
-| Sort (`sortFileRows`, `filesortkeys.h`) | `bench/abcompare.sh -n 3 -c 0-7 $BASE/filelistbench build/filelistbench --only sort --checks on --no-std-sort --reps 3` | ~85 s | 0.7 % | 1.3 % | +4.0 … +6.4 %, 18/18 flagged |
-| Ranking and strip (`filestrip.*`, ranking in `filematch.*` / `filequeryrunner.cpp`) | `bench/abcompare.sh -n 10 -c 0-7 $BASE/filelistbench build/filelistbench --rank --only filter --checks on --reps 3 --query a --query .iso --query qx` | 94 s | threads=1: 0.5 %; threads=8 and strip: 2.8 % | 2.8 % | +3.3 … +5.6 %, 7/8 flagged (`selectStrip 'a' size` +5.4 % with z = 1.8 was not) |
-| Cancel checks (`cancelticket.h`, check sites) | the command of the area the check sits in, with `--checks both`; plus one `build/filelistbench --only latency` run (13 s) | | | | latency is reported in ms and compared by eye, not as a 5 % metric |
+| File index (`fileindex.*`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --only index --checks on` | 44 s | 0.2 % | 0.1 % | +5.6 %, flagged |
+| Filter and match (`filequery.*`, `filematch.*`, filter path of `filequeryrunner.cpp`) | `bench/abcompare.sh -n 5 -c 0-7 "$base/filelistbench" build/filelistbench --only filter --checks on --reps 3` | 59 s | 1.2 % | 0.9 % | +4.4 … +6.2 %, 10/10 flagged |
+| Sort (`sortFileRows`, `filesortkeys.h`) | `bench/abcompare.sh -n 3 -c 0-7 "$base/filelistbench" build/filelistbench --only sort --checks on --no-std-sort --reps 3` | ~85 s | 0.7 % | 1.3 % | +4.0 … +6.4 %, 18/18 flagged |
+| Ranking and strip (`filestrip.*`, ranking in `filematch.*` / `filequeryrunner.cpp`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --rank --only filter --checks on --reps 3 --query a --query .iso --query qx` | 94 s | threads=1: 0.5 %; threads=8 and strip: 2.8 % | 2.8 % | +3.3 … +5.6 %, 7/8 flagged (`selectStrip 'a' size` +5.4 % with z = 1.8 was not) |
+| Cancel checks (`cancelticket.h`, check sites) | the command for the changed code, using `--checks both` for `filelistbench`. Also run `timeout 60 build/filelistbench --only latency` once (13 s) | | | | latency is reported in ms and compared by eye, not as a 5 % metric |
 | UI (`src/ui/`) | none | | | | No UI benchmark exists. A UI change that alters how a graph is built uses that graph's command. |
 
 The sort row was measured with 4 launches per side (113 s). Re-analysing the first 3 launches of the
@@ -206,10 +219,10 @@ flagged), so the recommendation is 3 launches.
 
 Longer commands for when a human asks for more confidence (beyond the 2-minute budget):
 
-- Graph layouts with every metric: `bench/abcompare.sh -n 8 $BASE/graphbench build/graphbench`
+- Graph layouts with every metric: `bench/abcompare.sh -n 8 "$base/graphbench" build/graphbench`
   (~3 min), or `bench/graphbench.sh 5` on each binary for the format in `bench/bench.result.txt`.
 - Ranking and strip with the multithreaded rows tighter: the ranking command with `-n 20` (~3 min).
-- The full file-list suite: `bench/abcompare.sh -n 3 -c 0-7 -t 200 $BASE/filelistbench build/filelistbench`
+- The full file-list suite: `bench/abcompare.sh -n 3 -c 0-7 -t 200 "$base/filelistbench" build/filelistbench`
   (~8 min; add `--rank` for ~8.5 min).
 
 ### Rules that follow from the data
@@ -219,8 +232,7 @@ Longer commands for when a human asks for more confidence (beyond the 2-minute b
    frequency) is larger than the variation between reps inside one process.
 2. Alternate the baseline and the changed binary (the script does), so a slow drift in temperature or
    background load hits both sides equally.
-3. Treat |delta| < 3 % as noise, even with a SLOWER verdict from a rebuild: code layout alone moves
-   results that far.
+3. Treat |delta| < 3 % as noise. Code layout alone moved results that far in the recorded runs.
 4. Look at the correctness warnings: the script compares `graphbench` checksums and `filelistbench`
    row and hit counts across all launches. A change that alters them is not a pure performance change.
 5. Build the baseline with `bench/buildbase.sh`. It extracts the revision with `git archive` into a
@@ -258,5 +270,4 @@ identical (checked against the previous binaries).
   changes the default output.
 - Add a size knob to `filelist_tests`, so the sanitizer runs of the slow cases take seconds instead of
   minutes.
-- Clean up the 57 baseline clang-tidy warnings and the 6 cppcheck findings, so "no warnings" becomes the
-  rule instead of "no new warnings".
+- Review the cppcheck findings recorded above when working on the affected code.
