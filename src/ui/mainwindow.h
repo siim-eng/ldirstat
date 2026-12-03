@@ -72,6 +72,10 @@ private slots:
     void mountAndScan(const QString &devicePath);
     void showEntryContextMenu(EntryRef ref, QPoint globalPos);
     void showDirListContextMenu(EntryRef ref, QPoint globalPos);
+    // Ctrl+F: the File List of the whole scan, its search field focused.
+    void findFiles();
+    // Show in Main Window from a File List: raise this window and select ref in its parent directory.
+    void showFileListEntry(EntryRef ref);
 
 private:
     enum class ScanMode : uint8_t {
@@ -102,7 +106,8 @@ private:
     void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
-    void navigateToDirectory(EntryRef ref);
+    void navigateToEntry(EntryRef ref);
+    bool canListFiles(EntryRef dir) const;
     void openFileList(EntryRef ref);
     QString pathForEntry(EntryRef ref) const;
 

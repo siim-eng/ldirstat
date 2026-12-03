@@ -5,6 +5,7 @@
 #include "filelisthub.h"
 #include "filelistmodel.h"
 
+#include <QAction>
 #include <QCheckBox>
 #include <QEvent>
 #include <QFontMetrics>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMenu>
 #include <QProgressBar>
 #include <QScreen>
 #include <QScrollBar>
@@ -65,14 +67,17 @@ bool sumBytes(const std::vector<uint32_t> &rows, const QueryRequest &request, ui
 
 } // namespace
 
-FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
-    : QWidget(parent, Qt::Window),
+FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
+    : QWidget(nullptr, Qt::Window),
       hub_(hub),
       root_(root) {
     setAttribute(Qt::WA_DeleteOnClose);
+    // Closing the main window quits the application even while File Lists are open.
+    setAttribute(Qt::WA_QuitOnClose, false);
     setWindowTitle(tr("File List"));
     auto *closeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this, this, &QWidget::close);
     closeShortcut->setAutoRepeat(false);
+    new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this, this, &FileListWindow::focusSearch);
 
     auto *layout = new QVBoxLayout(this);
 
@@ -133,6 +138,11 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
     table_->setColumnWidth(FileListModel::OwnerColumn, 90);
     table_->setColumnWidth(FileListModel::GroupColumn, 90);
     table_->setColumnWidth(FileListModel::PermissionsColumn, 112);
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
+    showAction_ = new QAction(tr("Show in Main Window"), table_);
+    showAction_->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
+    showAction_->setShortcutContext(Qt::WidgetShortcut);
+    table_->addAction(showAction_);
     layout->addWidget(table_, 1);
     // Wide enough to show every column at its initial width, but no wider than the screen.
     int columnsWidth = 0;
@@ -175,6 +185,12 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
         busyBar_->setVisible(true);
     });
     connect(header, &QHeaderView::sectionClicked, this, &FileListWindow::onHeaderClicked);
+    // Not QAbstractItemView::activated: some styles activate on a single click.
+    connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex &index) {
+        showInMainWindow(fileAt(index.row()));
+    });
+    connect(showAction_, &QAction::triggered, this, [this]() { showInMainWindow(fileAt(table_->currentIndex().row())); });
+    connect(table_, &QWidget::customContextMenuRequested, this, &FileListWindow::showContextMenu);
     connect(rankCheck_, &QCheckBox::toggled, this, [this]() {
         if (queryApplied_ && query_.needsNames()) startFilter();
     });
@@ -204,6 +220,35 @@ bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
 
 void FileListWindow::updateRootLabel() {
     rootLabel_->setText(rootLabel_->fontMetrics().elidedText(rootPath_, Qt::ElideMiddle, rootLabel_->contentsRect().width()));
+}
+
+void FileListWindow::focusSearch() {
+    searchEdit_->setFocus(Qt::ShortcutFocusReason);
+    searchEdit_->selectAll();
+}
+
+EntryRef FileListWindow::fileAt(int viewRow) const {
+    if (!index_) return kNoEntry;
+    const std::optional<uint32_t> fileRow = model_->fileRowAt(viewRow);
+    return fileRow ? index_->fileRef(*fileRow) : kNoEntry;
+}
+
+void FileListWindow::showInMainWindow(EntryRef ref) {
+    if (hub_ && ref.valid()) hub_->requestShowEntry(ref);
+}
+
+void FileListWindow::showContextMenu(QPoint pos) {
+    const QModelIndex index = table_->indexAt(pos);
+    // The clicked file, not the current row: a filter or sort published while the menu is open resets the
+    // rows. The ref stays valid as long as the window is attached (the hub detaches before stores change).
+    const EntryRef ref = index.isValid() ? fileAt(index.row()) : kNoEntry;
+    if (!hub_ || !ref.valid()) return;
+    table_->setCurrentIndex(index);
+    QMenu menu(this);
+    QAction *showAction = menu.addAction(showAction_->text());
+    showAction->setShortcuts(showAction_->shortcuts()); // shown only; Enter still goes to showAction_
+    showAction->setShortcutContext(Qt::WidgetShortcut);
+    if (menu.exec(table_->viewport()->mapToGlobal(pos)) == showAction) showInMainWindow(ref);
 }
 
 void FileListWindow::cancelJobs() {

@@ -166,6 +166,8 @@ Notes:
 | Ctrl+C | Copy the selected item path |
 | Delete | Move selected items to trash |
 | Ctrl+Delete | Permanently delete selected items |
+| Ctrl+F | Open the File List of the whole scan with its search field focused; in a File List, focus its search field |
+| Enter / double-click in a File List | Show the file in the main window (the File List stays open) |
 | Escape | Close a dialog (does not close the main window) |
 | Ctrl+Q | Quit LDirStat (stops a scan in progress) |
 

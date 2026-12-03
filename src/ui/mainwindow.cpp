@@ -68,6 +68,7 @@ MainWindow::MainWindow(QWidget *parent)
     }
 
     fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
+    connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
     refreshWelcomeVolumes();
     updateBreadcrumbPath();
@@ -382,12 +383,30 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
     contextMenuFromDirList_ = false;
 }
 
+bool MainWindow::canListFiles(EntryRef dir) const {
+    if (!dir.valid() || !currentRoot_.valid()) return false;
+    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return false;
+    return entryStore_[dir].type == EntryType::Directory;
+}
+
 void MainWindow::openFileList(EntryRef ref) {
+    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref);
+}
+
+void MainWindow::findFiles() {
+    if (canListFiles(currentRoot_)) fileListHub_->showWindow(currentRoot_, currentRoot_);
+}
+
+void MainWindow::showFileListEntry(EntryRef ref) {
     if (!ref.valid() || !currentRoot_.valid()) return;
     if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
-    if (entryStore_[ref].type != EntryType::Directory) return;
 
-    fileListHub_->openWindow(currentRoot_, ref);
+    if (viewStack_->currentIndex() != 1) onOverview(); // back from the Overview page
+    navigateToEntry(ref);
+    dirListView_->setFocus(Qt::OtherFocusReason);
+    if (isMinimized()) showNormal();
+    raise();
+    activateWindow();
 }
 
 QString MainWindow::pathForEntry(EntryRef ref) const {
@@ -406,7 +425,7 @@ EntryRef MainWindow::breadcrumbDirectory() const {
     return currentRoot_;
 }
 
-void MainWindow::navigateToDirectory(EntryRef ref) {
+void MainWindow::navigateToEntry(EntryRef ref) {
     if (!ref.valid()) return;
 
     setCurrentEntry(ref);
@@ -476,7 +495,7 @@ void MainWindow::updateBreadcrumbPath() {
         const bool isClickable = chainIndex > 0 && chainIndex < static_cast<int>(dirChain.size());
         if (isClickable) {
             const EntryRef targetDir = dirChain[chainIndex];
-            connect(button, &QToolButton::clicked, this, [this, targetDir]() { navigateToDirectory(targetDir); });
+            connect(button, &QToolButton::clicked, this, [this, targetDir]() { navigateToEntry(targetDir); });
         } else {
             button->setEnabled(false);
         }

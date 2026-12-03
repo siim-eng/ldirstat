@@ -51,6 +51,12 @@ void MainWindowBuilder::configureWindow(MainWindow *w) {
     quitAction->setAutoRepeat(false);
     w->addAction(quitAction);
     QObject::connect(quitAction, &QAction::triggered, w, &QWidget::close);
+
+    auto *findAction = new QAction(MainWindow::tr("Find Files"), w);
+    findAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_F));
+    findAction->setShortcutContext(Qt::WindowShortcut);
+    w->addAction(findAction);
+    QObject::connect(findAction, &QAction::triggered, w, &MainWindow::findFiles);
 }
 
 void MainWindowBuilder::buildToolbar(MainWindow *w) {

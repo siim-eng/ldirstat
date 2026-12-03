@@ -4,35 +4,57 @@
 
 #include <QMetaObject>
 #include <QThread>
-#include <QWidget>
 
 #include <algorithm>
 #include <utility>
 
 namespace ldirstat {
 
-FileListHub::FileListHub(const DirEntryStore &entries, const NameStore &names, QWidget *mainWindow)
-    : QObject(mainWindow),
+FileListHub::FileListHub(const DirEntryStore &entries, const NameStore &names, QObject *parent)
+    : QObject(parent),
       entries_(entries),
       names_(names),
-      mainWindow_(mainWindow),
       // The scanner's rule (MainWindow::startScan).
       threadCount_(std::clamp(QThread::idealThreadCount() / 2, 1, 8)) {}
 
 FileListHub::~FileListHub() {
     closeAll();
+    for (const QPointer<FileListWindow> &window : created_)
+        delete window.data();
 }
 
 void FileListHub::openWindow(EntryRef scanRoot, EntryRef root) {
-    if (!scanRoot.valid() || !root.valid()) return;
+    if (FileListWindow *window = createWindow(scanRoot, root)) window->show();
+}
+
+void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
+    const auto open = std::find_if(windows_.rbegin(), windows_.rend(), [root](const FileListWindow *window) {
+        return window->root() == root && window->isVisible();
+    });
+    FileListWindow *window = open != windows_.rend() ? *open : createWindow(scanRoot, root);
+    if (!window) return;
+
+    if (window->isMinimized())
+        window->showNormal();
+    else
+        window->show();
+    window->raise();
+    window->activateWindow();
+    window->focusSearch();
+}
+
+FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root) {
+    if (!scanRoot.valid() || !root.valid()) return nullptr;
     if (!index_ && !indexBuilding_) {
         scanRoot_ = scanRoot;
         indexFailed_ = false;
     }
 
-    auto *window = new FileListWindow(this, root, mainWindow_);
+    created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
+    auto *window = new FileListWindow(this, root);
     windows_.push_back(window);
-    window->show();
+    created_.emplace_back(window);
+    return window;
 }
 
 void FileListHub::ensureIndex() {

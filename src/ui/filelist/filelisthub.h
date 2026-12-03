@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
 
 #include <atomic>
 #include <cstdint>
@@ -13,14 +14,13 @@
 #include "filelist/fileindex.h"
 #include "namestore.h"
 
-class QWidget;
-
 namespace ldirstat {
 
 class FileListWindow;
 
 // Owns the FileIndex shared by every File List window and runs their worker jobs (index build, filter,
-// sort). Owned by MainWindow, GUI thread only.
+// sort). Owned by MainWindow, GUI thread only. The windows are top-level windows without a parent, so the
+// main window can be raised above them; the hub deletes those still alive when it is destroyed.
 //
 // Single-writer rule: no job may read the stores while they change. Before any store mutation MainWindow
 // calls closeAll(), which cancels and joins every job, closes every window and drops the index.
@@ -28,11 +28,16 @@ class FileListHub : public QObject {
     Q_OBJECT
 
 public:
-    FileListHub(const DirEntryStore &entries, const NameStore &names, QWidget *mainWindow);
+    FileListHub(const DirEntryStore &entries, const NameStore &names, QObject *parent);
     ~FileListHub() override;
 
     // Opens a new File List window listing the files under `root`, a directory inside the scan at scanRoot.
     void openWindow(EntryRef scanRoot, EntryRef root);
+    // Raises the newest open window listing `root`, or opens one, and focuses its search field.
+    void showWindow(EntryRef scanRoot, EntryRef root);
+
+    // Show in Main Window: emits showEntryRequested(ref) for a file of a window's result.
+    void requestShowEntry(EntryRef ref) { emit showEntryRequested(ref); }
 
     // Mutation fence: cancel, then join, every job; close every window; drop the index.
     void closeAll();
@@ -58,6 +63,7 @@ public:
 
 signals:
     void indexReady();
+    void showEntryRequested(EntryRef ref);
 
 private:
     struct Job {
@@ -66,16 +72,19 @@ private:
         std::thread thread;
     };
 
+    FileListWindow *createWindow(EntryRef scanRoot, EntryRef root);
     void finishJob(uint64_t id, const std::function<void()> &done);
 
     const DirEntryStore &entries_;
     const NameStore &names_;
-    QWidget *mainWindow_ = nullptr;
     int threadCount_ = 1;
 
     std::vector<Job> jobs_;
     uint64_t nextJobId_ = 0;
-    std::vector<FileListWindow *> windows_;
+    std::vector<FileListWindow *> windows_; // open and attached, oldest first
+    // Every window created and not yet deleted, closed ones included: a closed window is deleted later by
+    // the event loop, which no longer runs when the hub is destroyed at exit.
+    std::vector<QPointer<FileListWindow>> created_;
 
     EntryRef scanRoot_ = kNoEntry;
     std::shared_ptr<const FileIndex> index_;

@@ -12,6 +12,7 @@
 #include "filelist/filequeryrunner.h"
 #include "filelistsnapshot.h"
 
+class QAction;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
@@ -27,12 +28,16 @@ class FileListModel;
 // Non-modal "File List" window: every file under one directory, with a search field and sortable columns.
 // Filtering and sorting run on the hub's workers; only the result of the newest job is published, as one
 // FileListSnapshot (rows, "Best name matches" strip, highlight query and sort indicator together).
+// A top-level window without a parent; Ctrl+F focuses the search field, Escape closes the window.
 class FileListWindow : public QWidget {
     Q_OBJECT
 
 public:
-    FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent);
+    FileListWindow(FileListHub *hub, EntryRef root);
     ~FileListWindow() override;
+
+    EntryRef root() const { return root_; }
+    void focusSearch();
 
     // Called by the hub's fence: cancelJobs() before it joins the jobs, detachFromHub() after.
     void cancelJobs();
@@ -44,6 +49,11 @@ protected:
 private:
     void onIndexReady();
     void onHeaderClicked(int section);
+    // The file at a view row; kNoEntry for a section row or without an index.
+    EntryRef fileAt(int viewRow) const;
+    // Show in Main Window; ignored for kNoEntry or once detached from the hub.
+    void showInMainWindow(EntryRef ref);
+    void showContextMenu(QPoint pos);
     // force: run even when the parsed query equals the last applied one.
     void applyQuery(bool force);
     void startFilter();
@@ -68,6 +78,7 @@ private:
     QCheckBox *rankCheck_ = nullptr; // "Best name matches": QueryRequest::rankMatches
     QLabel *diagnosticLabel_ = nullptr;
     QTableView *table_ = nullptr;
+    QAction *showAction_ = nullptr; // Show in Main Window for the current row: Enter
     QLabel *countsLabel_ = nullptr;
     QLabel *busyLabel_ = nullptr;
     QProgressBar *busyBar_ = nullptr;
