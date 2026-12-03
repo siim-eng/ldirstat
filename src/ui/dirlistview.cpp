@@ -104,7 +104,7 @@ bool DirListView::handleArrowKey(int key, Qt::KeyboardModifiers modifiers) {
         suppressColumnFocusChanges_ = true;
         truncateColumnsAfter(focusedColumnIndex);
         setActiveColumnIndex(parentColumnIndex);
-        if (focusedColumnIndex < static_cast<int>(columns_.size())) columns_[focusedColumnIndex]->clearFocus();
+        if (focusedColumnIndex < static_cast<int>(columns_.size())) columns_[focusedColumnIndex]->clearFocusedEntry();
         rootFocused_ = false;
         columns_[parentColumnIndex]->setFocusedRef(focusedDir, true);
         syncPathHighlights();
@@ -206,7 +206,7 @@ void DirListView::selectEntry(EntryRef ref) {
         rootFocused_ = true;
         if (!columns_.empty()) {
             columns_[0]->clearSelection();
-            columns_[0]->clearFocus();
+            columns_[0]->clearFocusedEntry();
         }
     }
 
@@ -342,7 +342,7 @@ void DirListView::enterRootFocus(bool emitSelection) {
 
     truncateColumnsAfter(0);
     columns_[0]->clearSelection();
-    columns_[0]->clearFocus();
+    columns_[0]->clearFocusedEntry();
     syncPathHighlights();
     rootFocused_ = true;
     setActiveColumnIndex(0);

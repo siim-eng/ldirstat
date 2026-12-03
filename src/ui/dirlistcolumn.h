@@ -45,7 +45,7 @@ public:
     void setKeyboardActive(bool active);
     void setThemeColors(const ThemeColors &colors);
     void clearSelection();
-    void clearFocus();
+    void clearFocusedEntry();
     void selectAllVisible();
     void invertVisibleSelection();
     void clearFilter();

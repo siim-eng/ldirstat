@@ -352,7 +352,7 @@ void DirListColumn::setFocusedIndex(int row, bool selectFocused) {
     const int childIndex = childIndexAtRow(row);
     if (childIndex < 0) {
         if (selectFocused) clearSelection();
-        clearFocus();
+        clearFocusedEntry();
         return;
     }
 
@@ -370,7 +370,7 @@ void DirListColumn::setFocusedRef(EntryRef ref, bool selectFocused) {
     const int childIndex = childIndexForRef(ref);
     if (childIndex < 0 || visibleRowByChild_[childIndex] < 0) {
         if (selectFocused) clearSelection();
-        clearFocus();
+        clearFocusedEntry();
         return;
     }
 
@@ -405,7 +405,7 @@ void DirListColumn::clearSelection() {
     update();
 }
 
-void DirListColumn::clearFocus() {
+void DirListColumn::clearFocusedEntry() {
     const EntryRef previousFocus = focusedRef();
     if (!previousFocus.valid()) return;
 

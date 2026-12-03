@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -247,7 +248,7 @@ protected:
             const uint64_t value = metricValue(bin, metricMode_);
             if (value == 0 || maxValue == 0 || barWidth <= 0) continue;
 
-            int filledWidth = static_cast<int>((static_cast<long double>(value) * barWidth / maxValue) + 0.5L);
+            int filledWidth = static_cast<int>(std::lround(static_cast<long double>(value) * barWidth / maxValue));
             filledWidth = std::clamp(filledWidth, 1, barWidth);
 
             const int cellY = rowY + (rowHeight - cellHeight) / 2;
