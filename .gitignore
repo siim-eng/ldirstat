@@ -48,6 +48,7 @@ bench/direntry_layout_bench.cpp
 # CMake build directory
 build/
 buildd/
+build-*/
 dist/
 compile_commands.json
 .clangd

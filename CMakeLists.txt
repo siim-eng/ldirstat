@@ -41,9 +41,11 @@ add_library(ldirstat_core STATIC
     src/core/headertreemap.cpp
     src/core/filesystem.cpp
     src/core/filelist/fileindex.cpp
+    src/core/filelist/filefilter.cpp
     src/core/filelist/filematch.cpp
     src/core/filelist/filequery.cpp
     src/core/filelist/filequeryrunner.cpp
+    src/core/filelist/filesort.cpp
     src/core/filelist/filestrip.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
