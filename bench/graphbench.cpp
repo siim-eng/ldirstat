@@ -5,7 +5,10 @@
 // The source compiles against the old DirEntry (single `size` field) and the new one
 // (`allocatedSize` + `apparentSize`), so one source measures before and after a layout change.
 //
-// Usage: graphbench [--entries N] [--seed S] [--reps R] [--workers W]
+// Usage: graphbench [--entries N] [--seed S] [--reps R] [--workers W] [--only LIST]
+//   --only LIST  comma-separated measurement groups: propagate, cold, walk, packed, header, flame (default:
+//                all). "propagate (once)" is part of the tree setup and always printed, so --only propagate
+//                prints just that line.
 // Output: one "metric median min" line per measurement (microseconds), plus checksums.
 
 #include <algorithm>
@@ -38,6 +41,9 @@ struct Options {
     uint64_t seed = 42;
     int reps = 7;
     int workers = 16;
+    std::vector<std::string> only; // empty: every group
+
+    bool runs(std::string_view group) const { return only.empty() || std::find(only.begin(), only.end(), group) != only.end(); }
 };
 
 template<typename E> constexpr bool kHasAllocatedSize = requires(E e) { e.allocatedSize; };
@@ -467,7 +473,16 @@ bool parseArgs(int argc, char **argv, Options &options) {
             options.reps = static_cast<int>(std::strtol(value, nullptr, 10));
         else if (arg == "--workers")
             options.workers = static_cast<int>(std::strtol(value, nullptr, 10));
-        else
+        else if (arg == "--only") {
+            for (std::string_view list = value; !list.empty();) {
+                const std::string_view group = list.substr(0, list.find(','));
+                list.remove_prefix(std::min(list.size(), group.size() + 1));
+                if (group != "propagate" && group != "cold" && group != "walk" && group != "packed" && group != "header"
+                    && group != "flame")
+                    return false;
+                options.only.emplace_back(group);
+            }
+        } else
             return false;
     }
     return options.entries > 0 && options.reps > 0 && options.workers > 0;
@@ -478,7 +493,10 @@ bool parseArgs(int argc, char **argv, Options &options) {
 int main(int argc, char **argv) {
     Options options;
     if (!parseArgs(argc, argv, options)) {
-        std::fprintf(stderr, "Usage: %s [--entries N] [--seed S] [--reps R] [--workers W]\n", argv[0]);
+        std::fprintf(
+            stderr,
+            "Usage: %s [--entries N] [--seed S] [--reps R] [--workers W] [--only propagate,cold,walk,packed,header,flame]\n",
+            argv[0]);
         return 1;
     }
 
@@ -511,7 +529,7 @@ int main(int argc, char **argv) {
     // fresh map after a scan, so each rep builds into a new one; construction and destruction stay
     // outside the timed region.
     std::vector<double> cold;
-    for (int rep = 0; rep < options.reps; ++rep) {
+    for (int rep = 0; rep < (options.runs("cold") ? options.reps : 0); ++rep) {
         PackedCase fresh;
         flushCaches();
         auto start = Clock::now();
@@ -519,16 +537,16 @@ int main(int argc, char **argv) {
         cold.push_back(microsSince(start));
         asm volatile("" : : "r"(fresh.map.nodes().data()) : "memory");
     }
-    report("packed root (cold)", cold);
+    if (!cold.empty()) report("packed root (cold)", cold);
 
     std::vector<double> walkSamples;
     uint64_t walkSum = 0;
-    for (int rep = 0; rep < options.reps; ++rep) {
+    for (int rep = 0; rep < (options.runs("walk") ? options.reps : 0); ++rep) {
         auto start = Clock::now();
         walkSum = walk(store, root);
         walkSamples.push_back(microsSince(start));
     }
-    report("walk", walkSamples);
+    if (!walkSamples.empty()) report("walk", walkSamples);
 
     std::vector<std::pair<std::string, BuildResult>> checks;
     auto runWarm = [&](const char *name, auto &graph, EntryRef focus) {
@@ -545,15 +563,21 @@ int main(int argc, char **argv) {
     PackedCase packed;
     HeaderCase header;
     FlameCase flame;
-    runWarm("packed root", packed, foci.root);
-    runWarm("packed deep", packed, foci.deep);
-    runWarm("packed largest", packed, foci.largest);
-    runWarm("header root", header, foci.root);
-    runWarm("header deep", header, foci.deep);
-    runWarm("header largest", header, foci.largest);
-    runWarm("flame root", flame, foci.root);
-    runWarm("flame deep", flame, foci.deep);
-    runWarm("flame largest", flame, foci.largest);
+    if (options.runs("packed")) {
+        runWarm("packed root", packed, foci.root);
+        runWarm("packed deep", packed, foci.deep);
+        runWarm("packed largest", packed, foci.largest);
+    }
+    if (options.runs("header")) {
+        runWarm("header root", header, foci.root);
+        runWarm("header deep", header, foci.deep);
+        runWarm("header largest", header, foci.largest);
+    }
+    if (options.runs("flame")) {
+        runWarm("flame root", flame, foci.root);
+        runWarm("flame deep", flame, foci.deep);
+        runWarm("flame largest", flame, foci.largest);
+    }
 
     // THP backing of the process (entry pages dominate it).
     if (std::FILE *f = std::fopen("/proc/self/smaps_rollup", "r")) {
@@ -562,7 +586,7 @@ int main(int argc, char **argv) {
             if (std::strncmp(line, "AnonHugePages:", 14) == 0) std::printf("thp %s", line + 14);
         std::fclose(f);
     }
-    std::printf("checksum walk %llu\n", static_cast<unsigned long long>(walkSum));
+    if (!walkSamples.empty()) std::printf("checksum walk %llu\n", static_cast<unsigned long long>(walkSum));
     for (const auto &[name, r] : checks)
         std::printf("checksum %-16s nodes %8zu hash %016llx\n", name.c_str(), r.nodes, static_cast<unsigned long long>(r.hash));
     return 0;

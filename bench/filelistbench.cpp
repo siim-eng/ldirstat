@@ -12,7 +12,16 @@
 // --rank sets QueryRequest::rankMatches on every query (the "Best name matches" path), prints the name hit
 // count and times selectStrip on the result.
 //
-// Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only index|filter|sort|latency] [--rank] [--query TEXT]...
+// Narrowing flags for quick before/after comparisons (bench/abcompare.sh, docs/agent-tooling.md); the
+// defaults run everything:
+//   --only LIST       comma-separated sections: index, filter, strip, sort, latency. "strip" times only
+//                     selectStrip (needs --rank); "filter" with --rank also times selectStrip, as before.
+//   --checks MODE     on, off or both (default): time only the run with or without cancel checks.
+//   --sort-keys LIST  comma-separated subset of size, mtime, links, name (default: all four).
+//   --no-std-sort     skip the serial std::sort reference timings in the sort section.
+//
+// Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only LIST] [--rank] [--query TEXT]...
+//                      [--checks on|off|both] [--sort-keys LIST] [--no-std-sort]
 
 #include <algorithm>
 #include <atomic>
@@ -49,12 +58,30 @@ struct Options {
     int threads = 8;
     int reps = 5;
     uint64_t seed = 42;
-    std::string only;                 // empty: every section
+    std::vector<std::string> only;    // empty: every section
     std::vector<std::string> queries; // empty: the default query set
     bool rank = false;                // QueryRequest::rankMatches
+    bool checksOff = true;            // time the run without cancel checks (null ticket)
+    bool checksOn = true;             // time the run with a ticket that never fires
+    std::vector<SortKey> sortKeys{SortKey::Size, SortKey::Modified, SortKey::Links, SortKey::Name};
+    bool stdSort = true; // the serial std::sort reference in the sort section
 
-    bool runs(std::string_view section) const { return only.empty() || only == section; }
+    bool runs(std::string_view section) const {
+        return only.empty() || std::find(only.begin(), only.end(), section) != only.end();
+    }
+    bool sorts(SortKey key) const { return std::find(sortKeys.begin(), sortKeys.end(), key) != sortKeys.end(); }
 };
+
+std::vector<std::string> splitList(std::string_view text) {
+    std::vector<std::string> items;
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        if (comma != 0) items.emplace_back(text.substr(0, comma));
+        if (comma == std::string_view::npos) break;
+        text.remove_prefix(comma + 1);
+    }
+    return items;
+}
 
 double msSince(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -279,25 +306,25 @@ void generateShape(Synthetic &tree, uint32_t levels, uint32_t flatFiles) {
     if (flatFiles > 0) tree.entries[tree.root].fileCount = flatFiles;
 }
 
-// Runs fn(cancel) reps times with checks off and on, interleaved.
-template<typename Fn> void measureOffOn(const char *title, int reps, Fn &&fn) {
+// Runs fn(cancel) reps times with checks off and on, interleaved (or only one of them, see --checks).
+template<typename Fn> void measureOffOn(const char *title, const Options &options, Fn &&fn) {
     std::atomic<uint64_t> never{0};
     std::vector<double> off;
     std::vector<double> on;
-    for (int rep = 0; rep < reps; ++rep) {
+    for (int rep = 0; rep < options.reps; ++rep) {
         for (const bool enabled : {false, true}) {
+            if (!(enabled ? options.checksOn : options.checksOff)) continue;
             const CancelTicket ticket = enabled ? CancelTicket{&never, 0} : CancelTicket{};
             const auto start = Clock::now();
             fn(ticket);
             (enabled ? on : off).push_back(msSince(start));
         }
     }
-    const Stats offStats = statsOf(off);
-    const Stats onStats = statsOf(on);
     std::printf("%s\n", title);
-    printStats("off", offStats);
-    printStats("on", onStats);
-    std::printf("  on/off median %+.1f %%\n", (onStats.median / offStats.median - 1.0) * 100.0);
+    if (!off.empty()) printStats("off", statsOf(off));
+    if (!on.empty()) printStats("on", statsOf(on));
+    if (!off.empty() && !on.empty())
+        std::printf("  on/off median %+.1f %%\n", (statsOf(on).median / statsOf(off).median - 1.0) * 100.0);
 }
 
 // Starts fn(ticket) on a thread, bumps the ticket after `delay`, and returns the ms from bump to return.
@@ -418,18 +445,56 @@ int main(int argc, char **argv) {
             options.reps = static_cast<int>(reps);
         } else if (arg == "--seed")
             options.seed = next();
-        else if (arg == "--only" && i + 1 < argc)
-            options.only = argv[++i];
-        else if (arg == "--query" && i + 1 < argc)
+        else if (arg == "--only" && i + 1 < argc) {
+            options.only = splitList(argv[++i]);
+            for (const std::string &section : options.only) {
+                if (section != "index" && section != "filter" && section != "strip" && section != "sort"
+                    && section != "latency") {
+                    std::fprintf(stderr, "--only: unknown section '%s'\n", section.c_str());
+                    return 2;
+                }
+            }
+        } else if (arg == "--query" && i + 1 < argc)
             options.queries.emplace_back(argv[++i]);
         else if (arg == "--rank")
             options.rank = true;
+        else if (arg == "--checks" && i + 1 < argc) {
+            const std::string_view mode = argv[++i];
+            if (mode != "on" && mode != "off" && mode != "both") {
+                std::fprintf(stderr, "--checks must be on, off or both\n");
+                return 2;
+            }
+            options.checksOn = mode != "off";
+            options.checksOff = mode != "on";
+        } else if (arg == "--sort-keys" && i + 1 < argc) {
+            options.sortKeys.clear();
+            for (const std::string &name : splitList(argv[++i])) {
+                if (name == "size")
+                    options.sortKeys.push_back(SortKey::Size);
+                else if (name == "mtime")
+                    options.sortKeys.push_back(SortKey::Modified);
+                else if (name == "links")
+                    options.sortKeys.push_back(SortKey::Links);
+                else if (name == "name")
+                    options.sortKeys.push_back(SortKey::Name);
+                else {
+                    std::fprintf(stderr, "--sort-keys: unknown key '%s'\n", name.c_str());
+                    return 2;
+                }
+            }
+        } else if (arg == "--no-std-sort")
+            options.stdSort = false;
         else {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
-                         "index|filter|sort|latency] [--rank] [--query TEXT]...\n");
+                         "index,filter,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
+                         "[--sort-keys size,mtime,links,name] [--no-std-sort]\n");
             return 2;
         }
+    }
+    if (options.runs("strip") && !options.runs("filter") && !options.rank) {
+        std::fprintf(stderr, "--only strip needs --rank\n");
+        return 2;
     }
 
     Synthetic tree;
@@ -450,7 +515,7 @@ int main(int argc, char **argv) {
                 options.rank ? 1 : 0);
 
     if (options.runs("index"))
-        measureOffOn("FileIndex::build", options.reps, [&](CancelTicket cancel) {
+        measureOffOn("FileIndex::build", options, [&](CancelTicket cancel) {
             auto index = FileIndex::build(tree.entries, tree.root, 1, cancel);
             if (!index) std::abort();
         });
@@ -478,14 +543,18 @@ int main(int argc, char **argv) {
     const std::vector<std::string> queries =
         options.queries.empty() ? std::vector<std::string>{"zzzq", "qx", "node_modules", "a", ".iso", "list opus docs", ""}
                                 : options.queries;
-    for (const std::string &text : options.runs("filter") ? queries : std::vector<std::string>{}) {
+    const bool timeFilter = options.runs("filter");
+    const bool timeStrip = options.rank && (timeFilter || options.runs("strip"));
+    for (const std::string &text : timeFilter || timeStrip ? queries : std::vector<std::string>{}) {
         const ParsedQuery parsed = parseFileQuery(text);
         MatchRanking ranking;
-        for (const int threads : {1, options.threads}) {
+        if (!timeFilter) // --only strip: the ranking comes from one untimed filter
+            ranking = runFileQuery(request(&parsed.query, options.threads, {SortKey::None, false}, {})).ranking;
+        for (const int threads : timeFilter ? std::vector<int>{1, options.threads} : std::vector<int>{}) {
             size_t rows = 0;
             char title[128];
             std::snprintf(title, sizeof(title), "filter '%s' threads=%d", text.c_str(), threads);
-            measureOffOn(title, options.reps, [&](CancelTicket cancel) {
+            measureOffOn(title, options, [&](CancelTicket cancel) {
                 QueryResult result = runFileQuery(request(&parsed.query, threads, {SortKey::None, false}, cancel));
                 rows = result.rows.size();
                 ranking = std::move(result.ranking);
@@ -493,7 +562,7 @@ int main(int argc, char **argv) {
             std::printf("  rows %zu\n", rows);
             if (options.rank) std::printf("  name hits %zu\n", ranking.nameHits.size());
         }
-        if (options.rank && !ranking.empty()) {
+        if (timeStrip && !ranking.empty()) {
             // The strip re-pick after a header click, without the filter.
             for (const SortSpec sort : {SortSpec{SortKey::Size, true}, SortSpec{SortKey::Name, false}}) {
                 char title[128];
@@ -503,7 +572,7 @@ int main(int argc, char **argv) {
                               text.c_str(),
                               keyName(sort.key),
                               options.threads);
-                measureOffOn(title, options.reps, [&](CancelTicket cancel) {
+                measureOffOn(title, options, [&](CancelTicket cancel) {
                     if (selectStrip(ranking, request(&parsed.query, options.threads, sort, cancel)).empty()) std::abort();
                 });
             }
@@ -517,8 +586,7 @@ int main(int argc, char **argv) {
         all[i] = i;
     std::vector<uint32_t> shuffled = all;
     std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937_64(7));
-    const std::vector<SortKey> sortKeys{SortKey::Size, SortKey::Modified, SortKey::Links, SortKey::Name};
-    for (const SortKey key : options.runs("sort") ? sortKeys : std::vector<SortKey>{}) {
+    for (const SortKey key : options.runs("sort") ? options.sortKeys : std::vector<SortKey>{}) {
         for (const bool descending : {true, false}) {
             for (const int threads : {1, options.threads}) {
                 char title[128];
@@ -530,12 +598,13 @@ int main(int argc, char **argv) {
                               threads,
                               all.size());
                 std::vector<uint32_t> rows;
-                measureOffOn(title, options.reps, [&](CancelTicket cancel) {
+                measureOffOn(title, options, [&](CancelTicket cancel) {
                     rows = all;
                     const SortResult result = sortFileRows(rows, request(nullptr, threads, {key, descending}, cancel));
                     if (result.cancelled) std::abort();
                 });
             }
+            if (!options.stdSort) continue;
             std::vector<double> base;
             for (int rep = 0; rep < std::max(1, options.reps / 2); ++rep)
                 base.push_back(baselineSort(tree, *index, all, key, descending));
@@ -544,14 +613,16 @@ int main(int argc, char **argv) {
     }
     if (options.runs("sort")) {
         std::vector<uint32_t> rows;
-        measureOffOn("sortFileRows size desc threads=1 (shuffled input)", options.reps, [&](CancelTicket cancel) {
-            rows = shuffled;
-            sortFileRows(rows, request(nullptr, 1, {SortKey::Size, true}, cancel));
-        });
-        measureOffOn("sortFileRows name asc threads=N (shuffled input)", options.reps, [&](CancelTicket cancel) {
-            rows = shuffled;
-            sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, cancel));
-        });
+        if (options.sorts(SortKey::Size))
+            measureOffOn("sortFileRows size desc threads=1 (shuffled input)", options, [&](CancelTicket cancel) {
+                rows = shuffled;
+                sortFileRows(rows, request(nullptr, 1, {SortKey::Size, true}, cancel));
+            });
+        if (options.sorts(SortKey::Name))
+            measureOffOn("sortFileRows name asc threads=N (shuffled input)", options, [&](CancelTicket cancel) {
+                rows = shuffled;
+                sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, cancel));
+            });
     }
     std::printf("\n");
 
