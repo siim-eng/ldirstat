@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/stat.h>
+
 #include "direntrystore.h"
 #include "filelist/fileindex.h"
 #include "filelist/filematch.h"
@@ -175,6 +177,17 @@ std::vector<uint32_t> referenceSort(const Tree &tree, const FileIndex &index, st
             const int c = compareFolded(tree.names.get(a.name), tree.names.get(b.name));
             return spec.descending ? -c : c;
         }
+        case SortKey::Owner:
+        case SortKey::Group:
+        case SortKey::Permissions: {
+            if (a.mode == 0 || b.mode == 0) return cmp(a.mode == 0, b.mode == 0); // unknown last, ties by row
+            auto value = [&](const DirEntry &e) -> uint32_t {
+                if (spec.key == SortKey::Owner) return e.uid;
+                if (spec.key == SortKey::Group) return e.gid;
+                return e.mode & 07777u;
+            };
+            return spec.descending ? -cmp(value(a), value(b)) : cmp(value(a), value(b));
+        }
         }
         return 0;
     };
@@ -225,6 +238,10 @@ struct RandomTree : Tree {
     RandomTree(uint32_t dirCount, uint32_t fileCount, uint64_t seed, bool wideSizes = false)
         : Tree("/random/root") {
         std::mt19937_64 rng(seed);
+        // Owners, groups and modes use their own generator, so names and sizes stay as they were.
+        std::mt19937_64 ownerRng(seed ^ 0x9e3779b97f4a7c15u);
+        constexpr std::array<uint32_t, 4> kIds{0, 1000, 1001, 65534};
+        constexpr std::array<uint16_t, 5> kModes{S_IFREG | 0644, S_IFREG | 0600, S_IFREG | 0755, S_IFREG | 04755, S_IFLNK | 0777};
         std::vector<EntryRef> dirs{root};
         std::uniform_int_distribution<uint32_t> mtime(0, 30'000'000);
         std::uniform_int_distribution<uint32_t> links(1, 3);
@@ -245,7 +262,10 @@ struct RandomTree : Tree {
                 const uint64_t size = wideSizes ? anySize(rng) : (rng() % 64) * 4096;
                 const uint32_t minutes = rng() % 10 == 0 ? 0 : mtime(rng);
                 const EntryType type = rng() % 50 == 0 ? EntryType::Symlink : EntryType::File;
-                file(parent, name, size, minutes, links(rng), type);
+                DirEntry &entry = entries[file(parent, name, size, minutes, links(rng), type)];
+                entry.uid = kIds[ownerRng() % kIds.size()];
+                entry.gid = kIds[ownerRng() % kIds.size()];
+                entry.mode = ownerRng() % 20 == 0 ? 0 : kModes[ownerRng() % kModes.size()]; // 0: not stat'ed
                 --filesLeft;
             }
         }
@@ -503,6 +523,43 @@ TEST_CASE("filter: matches brute force and is identical with 1 and N threads") {
     }
 }
 
+TEST_CASE("sort: owner, group and permissions by number, unknown last in both directions") {
+    Tree tree("/owners");
+    auto add = [&](std::string_view name, uint32_t uid, uint32_t gid, uint16_t mode) {
+        DirEntry &entry = tree.entries[tree.file(tree.root, name)];
+        entry.uid = uid;
+        entry.gid = gid;
+        entry.mode = mode;
+    };
+    add("a", 1000, 100, S_IFREG | 0644);
+    add("b", 0, 0, 0); // not stat'ed: uid and gid 0 must not sort as root
+    add("c", 0, 100, S_IFREG | 04755);
+    add("d", 65534, 5, S_IFLNK | 0777); // type bits are ignored
+    add("e", 1000, 5, S_IFREG | 0600);
+    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    REQUIRE(index);
+    std::vector<uint32_t> all(index->fileCount());
+    std::iota(all.begin(), all.end(), 0u);
+    auto sorted = [&](SortKey key, bool descending) {
+        std::vector<uint32_t> rows = all;
+        QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
+        request.sort = {key, descending};
+        REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+        std::string out;
+        for (const uint32_t row : rows)
+            out += tree.nameOf(index->fileRef(row));
+        return out;
+    };
+    // Ties (a and e own 1000) keep row order in both directions.
+    CHECK(sorted(SortKey::Owner, false) == "caedb");
+    CHECK(sorted(SortKey::Owner, true) == "daecb");
+    CHECK(sorted(SortKey::Group, false) == "deacb");
+    CHECK(sorted(SortKey::Group, true) == "acdeb");
+    // 0600 < 0644 < 0777 < 04755.
+    CHECK(sorted(SortKey::Permissions, false) == "eadcb");
+    CHECK(sorted(SortKey::Permissions, true) == "cdaeb");
+}
+
 TEST_CASE("sort: every key in both directions on the small tree") {
     RepoTree tree;
     const auto index = FileIndex::build(tree.entries, tree.root, 1);
@@ -628,7 +685,14 @@ TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and
         const ParsedQuery parsed = parseFileQuery("a");
         const std::vector<uint32_t> filtered = referenceFilter(tree, *index, 0, parsed.query);
         REQUIRE(filtered.size() > 40000);
-        for (const SortKey key : {SortKey::Size, SortKey::Modified, SortKey::Links, SortKey::Name, SortKey::None}) {
+        for (const SortKey key : {SortKey::Size,
+                                  SortKey::Modified,
+                                  SortKey::Links,
+                                  SortKey::Name,
+                                  SortKey::Owner,
+                                  SortKey::Group,
+                                  SortKey::Permissions,
+                                  SortKey::None}) {
             if (wide && key != SortKey::Size) continue;
             for (const bool descending : {false, true}) {
                 CAPTURE(static_cast<int>(key));
@@ -1139,7 +1203,14 @@ TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key i
         const ParsedQuery parsed = parseFileQuery(text);
         const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 8);
         const MatchRanking &ranking = result.ranking;
-        for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name, SortKey::Modified, SortKey::Links}) {
+        for (const SortKey key : {SortKey::None,
+                                  SortKey::Size,
+                                  SortKey::Name,
+                                  SortKey::Modified,
+                                  SortKey::Links,
+                                  SortKey::Owner,
+                                  SortKey::Group,
+                                  SortKey::Permissions}) {
             for (const bool descending : {false, true}) {
                 CAPTURE(static_cast<int>(key));
                 CAPTURE(descending);

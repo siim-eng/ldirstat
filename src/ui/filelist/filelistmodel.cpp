@@ -3,6 +3,7 @@
 #include "entrytooltip.h"
 
 #include <QFont>
+#include <QFontDatabase>
 #include <QLocale>
 
 #include <utility>
@@ -21,6 +22,9 @@ SortKey FileListModel::sortKeyFor(int column) {
     case SizeColumn: return SortKey::Size;
     case ModifiedColumn: return SortKey::Modified;
     case LinksColumn: return SortKey::Links;
+    case OwnerColumn: return SortKey::Owner;
+    case GroupColumn: return SortKey::Group;
+    case PermissionsColumn: return SortKey::Permissions;
     default: return SortKey::None;
     }
 }
@@ -30,6 +34,9 @@ int FileListModel::columnFor(SortKey key) {
     case SortKey::Name: return NameColumn;
     case SortKey::Modified: return ModifiedColumn;
     case SortKey::Links: return LinksColumn;
+    case SortKey::Owner: return OwnerColumn;
+    case SortKey::Group: return GroupColumn;
+    case SortKey::Permissions: return PermissionsColumn;
     default: return SizeColumn;
     }
 }
@@ -128,8 +135,15 @@ QVariant FileListModel::fileData(uint32_t fileRow, int column, int role) const {
         case LinksColumn:
             if (!entry.isFile()) return {};
             return QString::number(entry.hardLinks);
+        // mode 0: the entry could not be stat'ed, so uid and gid are not known either.
+        case OwnerColumn: return entry.mode == 0 ? QVariant() : ownerName(entry.uid);
+        case GroupColumn: return entry.mode == 0 ? QVariant() : groupName(entry.gid);
+        case PermissionsColumn: return entry.mode == 0 ? QVariant() : formatPermissions(entry.mode);
         default: return {};
         }
+    case Qt::FontRole:
+        if (column == PermissionsColumn) return QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        return {};
     case Qt::ToolTipRole: return entryTooltip(entries_, names_, ref);
     case Qt::TextAlignmentRole:
         if (column == SizeColumn || column == LinksColumn) return QVariant::fromValue(Qt::AlignRight | Qt::AlignVCenter);
@@ -173,6 +187,9 @@ QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int
         case SizeColumn: return tr("Size");
         case ModifiedColumn: return tr("Modified");
         case LinksColumn: return tr("Links");
+        case OwnerColumn: return tr("Owner");
+        case GroupColumn: return tr("Group");
+        case PermissionsColumn: return tr("Permissions");
         default: return {};
         }
     }
@@ -182,6 +199,9 @@ QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int
         case SizeColumn: return tr("Size on disk");
         case ModifiedColumn: return tr("Later of modification and creation time");
         case LinksColumn: return tr("Hard links");
+        case OwnerColumn: return tr("Owning user; sorts by user ID");
+        case GroupColumn: return tr("Owning group; sorts by group ID");
+        case PermissionsColumn: return tr("Permission bits, as in ls -l");
         default: return {};
         }
     }

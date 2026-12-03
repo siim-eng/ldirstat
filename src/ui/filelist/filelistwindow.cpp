@@ -14,6 +14,8 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QProgressBar>
+#include <QScreen>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSizePolicy>
 #include <QTableView>
@@ -31,9 +33,10 @@ constexpr int kDebounceMs = 150;
 constexpr int kBusyDelayMs = 200;
 constexpr uint32_t kSumCheckInterval = 65536;
 
-// First click on a header: Name ascending, numbers and dates largest / newest first.
+// First click on a header: size, date and links largest / newest first; name, owner, group and
+// permissions ascending.
 bool defaultDescending(SortKey key) {
-    return key != SortKey::Name;
+    return key == SortKey::Size || key == SortKey::Modified || key == SortKey::Links;
 }
 
 bool sameSort(SortSpec a, SortSpec b) {
@@ -68,7 +71,6 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
       root_(root) {
     setAttribute(Qt::WA_DeleteOnClose);
     setWindowTitle(tr("File List"));
-    resize(960, 620);
     auto *closeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this, this, &QWidget::close);
     closeShortcut->setAutoRepeat(false);
 
@@ -128,7 +130,18 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
     table_->setColumnWidth(FileListModel::SizeColumn, 90);
     table_->setColumnWidth(FileListModel::ModifiedColumn, 130);
     table_->setColumnWidth(FileListModel::LinksColumn, 50);
+    table_->setColumnWidth(FileListModel::OwnerColumn, 90);
+    table_->setColumnWidth(FileListModel::GroupColumn, 90);
+    table_->setColumnWidth(FileListModel::PermissionsColumn, 112);
     layout->addWidget(table_, 1);
+    // Wide enough to show every column at its initial width, but no wider than the screen.
+    int columnsWidth = 0;
+    for (int column = 0; column < FileListModel::ColumnCount; ++column)
+        columnsWidth += table_->columnWidth(column);
+    const QMargins margins = layout->contentsMargins();
+    const int width = columnsWidth + table_->verticalScrollBar()->sizeHint().width() + 2 * table_->frameWidth() + margins.left()
+                      + margins.right();
+    resize(std::min(width, screen()->availableGeometry().width()), 620);
 
     auto *statusLayout = new QHBoxLayout;
     countsLabel_ = new QLabel(this);

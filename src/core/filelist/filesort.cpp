@@ -248,6 +248,13 @@ public:
             return descending ? sortNumeric<SortKey::Modified, true>(sorted) : sortNumeric<SortKey::Modified, false>(sorted);
         case SortKey::Links:
             return descending ? sortNumeric<SortKey::Links, true>(sorted) : sortNumeric<SortKey::Links, false>(sorted);
+        case SortKey::Owner:
+            return descending ? sortNumeric<SortKey::Owner, true>(sorted) : sortNumeric<SortKey::Owner, false>(sorted);
+        case SortKey::Group:
+            return descending ? sortNumeric<SortKey::Group, true>(sorted) : sortNumeric<SortKey::Group, false>(sorted);
+        case SortKey::Permissions:
+            return descending ? sortNumeric<SortKey::Permissions, true>(sorted)
+                              : sortNumeric<SortKey::Permissions, false>(sorted);
         case SortKey::Name: return descending ? sortByName<true>(sorted) : sortByName<false>(sorted);
         }
         return true;

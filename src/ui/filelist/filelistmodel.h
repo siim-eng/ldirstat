@@ -29,6 +29,9 @@ public:
         SizeColumn,
         ModifiedColumn,
         LinksColumn,
+        OwnerColumn,
+        GroupColumn,
+        PermissionsColumn,
         ColumnCount
     };
 

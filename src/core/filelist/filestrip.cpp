@@ -59,6 +59,12 @@ private:
             return descending ? numericKey<SortKey::Modified, true>(entry) : numericKey<SortKey::Modified, false>(entry);
         case SortKey::Links:
             return descending ? numericKey<SortKey::Links, true>(entry) : numericKey<SortKey::Links, false>(entry);
+        case SortKey::Owner:
+            return descending ? numericKey<SortKey::Owner, true>(entry) : numericKey<SortKey::Owner, false>(entry);
+        case SortKey::Group:
+            return descending ? numericKey<SortKey::Group, true>(entry) : numericKey<SortKey::Group, false>(entry);
+        case SortKey::Permissions:
+            return descending ? numericKey<SortKey::Permissions, true>(entry) : numericKey<SortKey::Permissions, false>(entry);
         }
         return 0;
     }

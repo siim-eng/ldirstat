@@ -9,6 +9,13 @@
 
 namespace ldirstat {
 
+// A uid or gid; unknown (mode 0: not stat'ed) last in both directions. (uint32_t)-1 is never an owner,
+// so known ids stay below UINT32_MAX and the key fits 32 bits.
+template<bool kDescending> uint64_t idKey(const DirEntry &entry, uint32_t id) {
+    if (entry.mode == 0) return UINT32_MAX;
+    return kDescending ? UINT32_MAX - 1 - id : id;
+}
+
 // Sort keys of the File List, shared by the row sort and the strip selection so both order ties alike.
 // Numeric keys are mapped so that ascending (key, row) order is the requested order.
 template<SortKey kKey, bool kDescending> uint64_t numericKey(const DirEntry &entry) {
@@ -20,6 +27,15 @@ template<SortKey kKey, bool kDescending> uint64_t numericKey(const DirEntry &ent
         return kDescending ? uint32_t(~minutes) : minutes - 1;
     } else if constexpr (kKey == SortKey::Links) {
         return kDescending ? uint32_t(~entry.hardLinks) : entry.hardLinks;
+    } else if constexpr (kKey == SortKey::Owner) {
+        return idKey<kDescending>(entry, entry.uid);
+    } else if constexpr (kKey == SortKey::Group) {
+        return idKey<kDescending>(entry, entry.gid);
+    } else if constexpr (kKey == SortKey::Permissions) {
+        constexpr uint32_t kBits = 07777;
+        if (entry.mode == 0) return kBits + 1; // unknown: last in both directions
+        const uint32_t bits = entry.mode & kBits;
+        return kDescending ? kBits - bits : bits;
     } else {
         (void)entry;
         return 0;

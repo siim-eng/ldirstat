@@ -19,6 +19,11 @@ enum class SortKey : uint8_t {
     Size,     // allocatedSize
     Modified, // modifiedMinutes(); unknown (0) sorts last in both directions
     Links,    // hardLinks
+    // The next three are unknown when mode is 0 (the entry could not be stat'ed); unknown sorts last in
+    // both directions.
+    Owner,       // uid, by number
+    Group,       // gid, by number
+    Permissions, // mode & 07777 (permission, setuid/setgid and sticky bits)
 };
 
 // Ties are always broken by ascending row (preorder), so every order is deterministic.

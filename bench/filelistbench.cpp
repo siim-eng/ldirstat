@@ -3,8 +3,9 @@
 // The tree has `dirs` directories whose parent is drawn uniformly or from the last 50
 // directories (depth <= 40), `files` files with geometric counts per directory, names of 4-21 random
 // letters with '_' and some capitals plus one of 14 extensions, 1 % of directories named node_modules,
-// lognormal sizes in 4 KiB blocks, random mtimes (1 % unknown), 2 % with hardLinks = 2. Children of a
-// directory are appended together in BFS order, like one scan worker per directory.
+// lognormal sizes in 4 KiB blocks, random mtimes (1 % unknown), 2 % with hardLinks = 2, owner and group
+// from 4 ids and one of 4 modes (1 % unknown). Children of a directory are appended together in BFS
+// order, like one scan worker per directory.
 //
 // Each measurement runs the code path with the cancel checks compiled out (null ticket, "off") and with a
 // ticket that never fires ("on"), interleaved, and prints median / min / max in milliseconds.
@@ -17,13 +18,15 @@
 //   --only LIST       comma-separated sections: index, filter, strip, sort, latency. "strip" times only
 //                     selectStrip (needs --rank); "filter" with --rank also times selectStrip, as before.
 //   --checks MODE     on, off or both (default): time only the run with or without cancel checks.
-//   --sort-keys LIST  comma-separated subset of size, mtime, links, name (default: all four).
+//   --sort-keys LIST  comma-separated subset of size, mtime, links, name, owner, group, perms
+//                     (default: size, mtime, links, name).
 //   --no-std-sort     skip the serial std::sort reference timings in the sort section.
 //
 // Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only LIST] [--rank] [--query TEXT]...
 //                      [--checks on|off|both] [--sort-keys LIST] [--no-std-sort]
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -39,6 +42,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <sys/stat.h>
 
 #include "direntrystore.h"
 #include "filelist/fileindex.h"
@@ -200,6 +205,10 @@ void generate(Synthetic &tree, const Options &options) {
     };
 
     std::lognormal_distribution<double> lognormal(9.0, 2.5);
+    // Owners, groups and modes come from their own generator, so the rest of the tree stays as before.
+    std::mt19937_64 ownerRng(options.seed ^ 0x9e3779b97f4a7c15u);
+    constexpr std::array<uint32_t, 4> kIds{0, 1000, 1001, 65534};
+    constexpr std::array<uint16_t, 4> kModes{S_IFREG | 0644, S_IFREG | 0600, S_IFREG | 0755, S_IFREG | 0664};
     std::vector<EntryRef> dirRef(dirCount);
     dirRef[0] = addEntry(kNoEntry, EntryType::Directory, "/synthetic/root");
     DirEntry &rootEntry = tree.entries[dirRef[0]];
@@ -235,6 +244,9 @@ void generate(Synthetic &tree, const Options &options) {
                 entry.apparentSize = entry.allocatedSize;
                 entry.setModifiedMinutes(rng() % 100 == 0 ? 0 : static_cast<uint32_t>(20'000'000 + rng() % 9'000'000));
                 entry.hardLinks = rng() % 50 == 0 ? 2 : 1;
+                entry.uid = kIds[ownerRng() % kIds.size()];
+                entry.gid = kIds[ownerRng() % kIds.size()];
+                entry.mode = ownerRng() % 100 == 0 ? 0 : kModes[ownerRng() % kModes.size()]; // 1 % unknown
             }
             if (previous.valid())
                 tree.entries[previous].nextSibling = ref;
@@ -354,6 +366,9 @@ const char *keyName(SortKey key) {
     case SortKey::Size: return "size";
     case SortKey::Modified: return "mtime";
     case SortKey::Links: return "links";
+    case SortKey::Owner: return "owner";
+    case SortKey::Group: return "group";
+    case SortKey::Permissions: return "perms";
     }
     return "?";
 }
@@ -384,6 +399,17 @@ double baselineSort(const Synthetic &tree,
             break;
         }
         case SortKey::Links: k = descending ? uint32_t(~entry.hardLinks) : entry.hardLinks; break;
+        case SortKey::Owner:
+        case SortKey::Group: {
+            const uint32_t id = key == SortKey::Owner ? entry.uid : entry.gid;
+            k = entry.mode == 0 ? UINT32_MAX : (descending ? UINT32_MAX - 1 - id : id);
+            break;
+        }
+        case SortKey::Permissions: {
+            const uint32_t bits = entry.mode & 07777u;
+            k = entry.mode == 0 ? 010000u : (descending ? 07777u - bits : bits);
+            break;
+        }
         case SortKey::Name: {
             const std::string_view name = tree.names.getUnlocked(entry.name);
             for (size_t b = 0; b < 8; ++b)
@@ -477,6 +503,12 @@ int main(int argc, char **argv) {
                     options.sortKeys.push_back(SortKey::Links);
                 else if (name == "name")
                     options.sortKeys.push_back(SortKey::Name);
+                else if (name == "owner")
+                    options.sortKeys.push_back(SortKey::Owner);
+                else if (name == "group")
+                    options.sortKeys.push_back(SortKey::Group);
+                else if (name == "perms")
+                    options.sortKeys.push_back(SortKey::Permissions);
                 else {
                     std::fprintf(stderr, "--sort-keys: unknown key '%s'\n", name.c_str());
                     return 2;
@@ -488,7 +520,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
                          "index,filter,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
-                         "[--sort-keys size,mtime,links,name] [--no-std-sort]\n");
+                         "[--sort-keys size,mtime,links,name,owner,group,perms] [--no-std-sort]\n");
             return 2;
         }
     }
