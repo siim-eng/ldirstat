@@ -14,6 +14,7 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QProgressBar>
+#include <QShortcut>
 #include <QSizePolicy>
 #include <QTableView>
 #include <QTimer>
@@ -68,6 +69,8 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, QWidget *parent)
     setAttribute(Qt::WA_DeleteOnClose);
     setWindowTitle(tr("File List"));
     resize(960, 620);
+    auto *closeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this, this, &QWidget::close);
+    closeShortcut->setAutoRepeat(false);
 
     auto *layout = new QVBoxLayout(this);
 
