@@ -1,11 +1,26 @@
 #include "fileindex.h"
 
+#include "filesort.h"
+
 #include <algorithm>
 #include <memory>
 
 namespace ldirstat {
 
 namespace {
+
+// Runs body(begin, end) over [0, n) in slices of kCancelCheckInterval, checking the ticket before each.
+template<bool kCancellable, typename Body> bool forEachPolledSlice(size_t n, CancelTicket cancel, const Body &body) {
+    for (size_t begin = 0; begin < n;) {
+        const size_t end = (!kCancellable || n - begin <= kCancelCheckInterval) ? n : begin + kCancelCheckInterval;
+        if constexpr (kCancellable) {
+            if (cancel.cancelled()) return false;
+        }
+        body(begin, end);
+        begin = end;
+    }
+    return true;
+}
 
 // Two stable 16-bit counting passes over the ref half: the dir-index half is already ascending.
 // The ticket is checked once per slice of kCancelCheckInterval keys, outside the inner loops. The scratch
@@ -16,15 +31,7 @@ template<bool kCancellable> bool sortDirLookup(std::vector<uint64_t> &keys, Canc
     const std::unique_ptr<uint64_t[]> scratch = std::make_unique_for_overwrite<uint64_t[]>(n);
     std::vector<uint32_t> offsets(kDigits);
     auto forEachSlice = [&](auto &&body) {
-        for (size_t begin = 0; begin < n;) {
-            const size_t end = (!kCancellable || n - begin <= kCancelCheckInterval) ? n : begin + kCancelCheckInterval;
-            if constexpr (kCancellable) {
-                if (cancel.cancelled()) return false;
-            }
-            body(begin, end);
-            begin = end;
-        }
-        return true;
+        return forEachPolledSlice<kCancellable>(n, cancel, body);
     };
     // keys -> scratch on the low digit, scratch -> keys on the high digit.
     uint64_t *from = keys.data();
@@ -94,15 +101,17 @@ EntryRef nextSubdirectory(const DirEntryStore &entries, EntryRef child, CancelTi
 } // namespace
 
 std::unique_ptr<FileIndex> FileIndex::build(const DirEntryStore &entries,
+                                            const NameStore &names,
                                             EntryRef scanRoot,
                                             uint64_t generation,
                                             CancelTicket cancel) {
-    if (cancel.enabled()) return buildImpl<true>(entries, scanRoot, generation, cancel);
-    return buildImpl<false>(entries, scanRoot, generation, cancel);
+    if (cancel.enabled()) return buildImpl<true>(entries, names, scanRoot, generation, cancel);
+    return buildImpl<false>(entries, names, scanRoot, generation, cancel);
 }
 
 template<bool kCancellable>
 std::unique_ptr<FileIndex> FileIndex::buildImpl(const DirEntryStore &entries,
+                                                const NameStore &names,
                                                 EntryRef scanRoot,
                                                 uint64_t generation,
                                                 CancelTicket cancel) {
@@ -193,9 +202,65 @@ std::unique_ptr<FileIndex> FileIndex::buildImpl(const DirEntryStore &entries,
         begin = end;
     }
     if (!sortDirLookup<kCancellable>(lookup, cancel)) return nullptr;
+    if (!index->computeDirRanks<kCancellable>(entries, names, cancel)) return nullptr;
     // A small tree finishes before its first periodic check.
     if (cancel.cancelled()) return nullptr;
     return index;
+}
+
+// Folder ranks in three O(D) steps after the name sort. The scratch (the sort's items and merge buffer,
+// then three 4-byte arrays per directory) is freed before return.
+template<bool kCancellable>
+bool FileIndex::computeDirRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel) {
+    const auto dirCount = static_cast<uint32_t>(dirs_.size());
+    // a. Every directory but the root, by folded name; folded-equal names by directory index.
+    std::vector<uint32_t> byName;
+    if (!detail::sortDirsByName(entries, names, dirs_, byName, cancel)) return false;
+
+    // b. Bucket by parent: a stable counting sort keeps each parent's children in name order. next[p + 1]
+    // counts p's children; after the prefix sum next[p] is where they start.
+    std::vector<uint32_t> next(size_t(dirCount) + 1, 0);
+    const bool counted = forEachPolledSlice<kCancellable>(dirCount - 1, cancel, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            ++next[dirs_[i + 1].parentDir + 1];
+    });
+    if (!counted) return false;
+    for (uint32_t p = 1; p <= dirCount; ++p)
+        next[p] += next[p - 1];
+    std::vector<uint32_t> children(dirCount - 1);
+    const bool placed = forEachPolledSlice<kCancellable>(byName.size(), cancel, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            children[next[dirs_[byName[i]].parentDir]++] = byName[i];
+    });
+    if (!placed) return false;
+    byName = {};
+    next = {};
+
+    // c. Hand out ranks in tree order. The children are grouped by ascending parent index, and a parent
+    // precedes its children in preorder, so each group's parent is ranked before the group starts. The
+    // first child ranks right after its parent; each next sibling after the previous sibling's subtree.
+    dirRank_.resize(dirCount);
+    dirRank_[0] = 0;
+    uint32_t parent = kNoDir;
+    uint32_t rank = 0;
+    return forEachPolledSlice<kCancellable>(children.size(), cancel, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const uint32_t child = children[i];
+            const uint32_t childParent = dirs_[child].parentDir;
+            if (childParent != parent) {
+                parent = childParent;
+                rank = dirRank_[parent] + 1;
+            }
+            dirRank_[child] = rank;
+            rank += dirs_[child].dirEnd - child;
+        }
+    });
+}
+
+uint32_t FileIndex::dirOfFile(uint32_t fileRow) const {
+    const auto it =
+        std::partition_point(dirs_.begin(), dirs_.end(), [fileRow](const DirRow &row) { return row.directFileEnd <= fileRow; });
+    return static_cast<uint32_t>(it - dirs_.begin());
 }
 
 std::optional<uint32_t> FileIndex::dirIndexOf(EntryRef dir) const {
@@ -214,7 +279,7 @@ FileIndex::RowRange FileIndex::rowsUnder(uint32_t rootDir, ListMode mode) const 
 
 size_t FileIndex::memoryBytes() const {
     return sizeof(*this) + files_.capacity() * sizeof(EntryRef) + dirs_.capacity() * sizeof(DirRow)
-           + dirLookup_.capacity() * sizeof(uint64_t);
+           + dirLookup_.capacity() * sizeof(uint64_t) + dirRank_.capacity() * sizeof(uint32_t);
 }
 
 } // namespace ldirstat

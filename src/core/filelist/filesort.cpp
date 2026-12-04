@@ -43,14 +43,16 @@ struct KeyRowLess {
     bool operator()(const KeyRow &a, const KeyRow &b) const { return a.key != b.key ? a.key < b.key : a.row < b.row; }
 };
 
-template<bool kDescending> struct NameLess {
+// Keys hold the first kTailFrom folded name bytes; ties compare the rest of the names.
+template<bool kDescending, size_t kTailFrom = kNameTailFrom> struct NameLess {
     const DirEntryStore *entries;
     const NameStore *names;
 
     bool operator()(const KeyRow &a, const KeyRow &b) const {
         if (a.key != b.key) return a.key < b.key;
         const int c = compareFoldedTail(names->getUnlocked((*entries)[EntryRef{a.ref}].name),
-                                        names->getUnlocked((*entries)[EntryRef{b.ref}].name));
+                                        names->getUnlocked((*entries)[EntryRef{b.ref}].name),
+                                        kTailFrom);
         if (c != 0) return kDescending ? c > 0 : c < 0;
         return a.row < b.row;
     }
@@ -227,6 +229,50 @@ bool sortItems(std::unique_ptr<Item[]> &items,
     return true;
 }
 
+// Finds the directory of each file row for one gather task. Rows mostly arrive in preorder, so the
+// directory of the previous row is a good start: a row in it or past it costs O(1) or O(log gap). Any
+// other row (a re-sort from another key) pays a full O(log D) search.
+class FolderCursor {
+public:
+    explicit FolderCursor(const FileIndex &index)
+        : index_(&index),
+          dirs_(index.dirRows()) {}
+
+    uint32_t dirOf(uint32_t row) {
+        if (dir_ != FileIndex::kNoDir && row >= dirs_[dir_].fileBegin) {
+            if (row < dirs_[dir_].directFileEnd) return dir_;
+            dir_ = forward(row);
+        } else {
+            dir_ = index_->dirOfFile(row);
+        }
+        return dir_;
+    }
+
+private:
+    // The first directory after dir_ whose directFileEnd is past row (row >= directFileEnd of dir_). Probes
+    // dir_ + 1, + 2, + 4, ... then binary-searches the last step. The last directory's directFileEnd is
+    // fileCount(), so a valid row always stops the probe.
+    uint32_t forward(uint32_t row) const {
+        const size_t count = dirs_.size();
+        size_t lo = dir_; // directFileEnd(lo) <= row
+        size_t hi = lo + 1;
+        for (size_t step = 1; hi < count && dirs_[hi].directFileEnd <= row; step *= 2) {
+            lo = hi;
+            hi = lo + step * 2;
+        }
+        hi = std::min(hi, count - 1);
+        const auto first = dirs_.begin() + static_cast<std::ptrdiff_t>(lo + 1);
+        const auto last = dirs_.begin() + static_cast<std::ptrdiff_t>(hi);
+        const auto it =
+            std::partition_point(first, last, [row](const FileIndex::DirRow &dir) { return dir.directFileEnd <= row; });
+        return static_cast<uint32_t>(it - dirs_.begin());
+    }
+
+    const FileIndex *index_;
+    std::span<const FileIndex::DirRow> dirs_;
+    uint32_t dir_ = FileIndex::kNoDir;
+};
+
 template<bool kCancellable> class RowSorter {
 public:
     RowSorter(const QueryRequest &request, const std::vector<uint32_t> &rows)
@@ -256,6 +302,7 @@ public:
             return descending ? sortNumeric<SortKey::Permissions, true>(sorted)
                               : sortNumeric<SortKey::Permissions, false>(sorted);
         case SortKey::Name: return descending ? sortByName<true>(sorted) : sortByName<false>(sorted);
+        case SortKey::Folder: return descending ? sortByFolder<true>(sorted) : sortByFolder<false>(sorted);
         }
         return true;
     }
@@ -263,20 +310,28 @@ public:
 private:
     const DirEntry &entryOf(uint32_t row) const { return (*request_.entries)[files_[row]]; }
 
-    // Runs fill(begin, end) over [0, n) in tasks of kGatherTask rows, polling every kCancelCheckInterval.
-    template<typename Fill> bool gather(const Fill &fill) {
+    // Runs fill(begin, end, state) over [0, n) in tasks of kGatherTask rows, polling every
+    // kCancelCheckInterval. Each task starts with a fresh state from makeState().
+    template<typename MakeState, typename Fill> bool gather(const MakeState &makeState, const Fill &fill) {
         const size_t n = rows_.size();
         return runTasks<kCancellable>(threads_, (n + kGatherTask - 1) / kGatherTask, request_.cancel, [&](size_t t, uint32_t) {
             CancelPoll<kCancellable> poll(request_.cancel);
+            auto state = makeState();
             const size_t end = std::min(n, (t + 1) * kGatherTask);
             for (size_t i = t * kGatherTask; i < end;) {
                 const size_t sliceEnd = kCancellable ? std::min(end, i + kCancelCheckInterval) : end;
                 if (poll.charge(static_cast<uint32_t>(sliceEnd - i))) return false;
-                fill(i, sliceEnd);
+                fill(i, sliceEnd, state);
                 i = sliceEnd;
             }
             return true;
         });
+    }
+
+    // Runs fill(begin, end) like gather above, without task state.
+    template<typename Fill> bool gather(const Fill &fill) {
+        struct NoState {};
+        return gather([] { return NoState{}; }, [&](size_t begin, size_t end, NoState &) { fill(begin, end); });
     }
 
     // Gathers 64-bit keys, then packs (key bits that vary, row) into one uint64_t when they fit, which is
@@ -365,13 +420,84 @@ private:
                                        request_.cancel);
     }
 
+    // (folder rank, first 4 folded name bytes) keys, ties by the rest of the name, then row.
+    // cppcheck-suppress unusedPrivateFunction
+    template<bool kDescending> bool sortByFolder(std::vector<uint32_t> &sorted) {
+        const size_t n = rows_.size();
+        std::unique_ptr<KeyRow[]> items = std::make_unique_for_overwrite<KeyRow[]>(n);
+        KeyRow *out = items.get();
+        const FileIndex &index = *request_.index;
+        const DirEntryStore &entries = *request_.entries;
+        const NameStore &names = *request_.names;
+        const bool gathered = gather([&] { return FolderCursor(index); }, [&](size_t begin, size_t end, FolderCursor &cursor) {
+            for (size_t i = begin; i < end; ++i) {
+                const uint32_t row = rows_[i];
+                const EntryRef ref = files_[row];
+                const uint32_t rank = index.dirRank(cursor.dirOf(row));
+                out[i] = {folderKey<kDescending>(rank, names.getUnlocked(entries[ref].name)), row, ref.value};
+            }
+        });
+        if (!gathered) return false;
+        auto rowOf = [](const KeyRow &item) {
+            return item.row;
+        };
+        auto noPrepare = [](size_t, size_t) {
+        };
+        return sortItems<kCancellable>(items,
+                                       n,
+                                       sorted,
+                                       NameLess<kDescending, kFolderTailFrom>{&entries, &names},
+                                       rowOf,
+                                       noPrepare,
+                                       threads_,
+                                       request_.cancel);
+    }
+
     const QueryRequest &request_;
     const std::vector<uint32_t> &rows_;
     std::span<const EntryRef> files_;
     uint32_t threads_;
 };
 
+template<bool kCancellable>
+bool sortDirsByNameImpl(const DirEntryStore &entries,
+                        const NameStore &names,
+                        std::span<const FileIndex::DirRow> dirs,
+                        std::vector<uint32_t> &sorted,
+                        CancelTicket cancel) {
+    if (dirs.size() <= 1) return true;
+    const size_t n = dirs.size() - 1;
+    std::unique_ptr<KeyRow[]> items = std::make_unique_for_overwrite<KeyRow[]>(n);
+    for (size_t begin = 0; begin < n;) {
+        const size_t end = (!kCancellable || n - begin <= kCancelCheckInterval) ? n : begin + kCancelCheckInterval;
+        if constexpr (kCancellable) {
+            if (cancel.cancelled()) return false;
+        }
+        for (size_t i = begin; i < end; ++i) {
+            const auto dirIdx = static_cast<uint32_t>(i + 1);
+            const EntryRef ref = dirs[dirIdx].ref;
+            items[i] = {foldedPrefixKey(names.getUnlocked(entries[ref].name)), dirIdx, ref.value};
+        }
+        begin = end;
+    }
+    auto rowOf = [](const KeyRow &item) {
+        return item.row;
+    };
+    auto noPrepare = [](size_t, size_t) {
+    };
+    return sortItems<kCancellable>(items, n, sorted, NameLess<false>{&entries, &names}, rowOf, noPrepare, 1, cancel);
+}
+
 } // namespace
+
+bool sortDirsByName(const DirEntryStore &entries,
+                    const NameStore &names,
+                    std::span<const FileIndex::DirRow> dirs,
+                    std::vector<uint32_t> &sorted,
+                    CancelTicket cancel) {
+    if (cancel.enabled()) return sortDirsByNameImpl<true>(entries, names, dirs, sorted, cancel);
+    return sortDirsByNameImpl<false>(entries, names, dirs, sorted, cancel);
+}
 
 bool sortRows(const QueryRequest &request, const std::vector<uint32_t> &rows, std::vector<uint32_t> &sorted) {
     if (request.cancel.enabled()) return RowSorter<true>(request, rows).run(sorted);

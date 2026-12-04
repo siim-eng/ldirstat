@@ -29,14 +29,16 @@ public:
 
     Candidate candidate(uint32_t row, uint8_t tier) const {
         const EntryRef ref = files_[row];
-        return {tier, keyOf(ref), row, ref};
+        return {tier, keyOf(row, ref), row, ref};
     }
 
     bool operator()(const Candidate &a, const Candidate &b) const {
         if (a.tier != b.tier) return a.tier < b.tier;
         if (a.key != b.key) return a.key < b.key;
-        if (request_.sort.key == SortKey::Name) {
-            const int c = compareFoldedTail(nameOf(a.ref), nameOf(b.ref));
+        const SortKey key = request_.sort.key;
+        if (key == SortKey::Name || key == SortKey::Folder) {
+            const int c =
+                compareFoldedTail(nameOf(a.ref), nameOf(b.ref), key == SortKey::Folder ? kFolderTailFrom : kNameTailFrom);
             if (c != 0) return request_.sort.descending ? c > 0 : c < 0;
         }
         return a.row < b.row;
@@ -45,7 +47,9 @@ public:
 private:
     std::string_view nameOf(EntryRef ref) const { return request_.names->getUnlocked((*request_.entries)[ref].name); }
 
-    uint64_t keyOf(EntryRef ref) const {
+    // Folder: a plain O(log D) directory lookup. The strip sees name hits only, and this order is shared
+    // by every worker, so there is no cursor.
+    uint64_t keyOf(uint32_t row, EntryRef ref) const {
         const DirEntry &entry = (*request_.entries)[ref];
         const bool descending = request_.sort.descending;
         switch (request_.sort.key) {
@@ -65,6 +69,10 @@ private:
             return descending ? numericKey<SortKey::Group, true>(entry) : numericKey<SortKey::Group, false>(entry);
         case SortKey::Permissions:
             return descending ? numericKey<SortKey::Permissions, true>(entry) : numericKey<SortKey::Permissions, false>(entry);
+        case SortKey::Folder: {
+            const uint32_t rank = request_.index->dirRank(request_.index->dirOfFile(row));
+            return descending ? folderKey<true>(rank, nameOf(ref)) : folderKey<false>(rank, nameOf(ref));
+        }
         }
         return 0;
     }

@@ -19,6 +19,7 @@ FileListModel::FileListModel(const DirEntryStore &entries, const NameStore &name
 SortKey FileListModel::sortKeyFor(int column) {
     switch (column) {
     case NameColumn: return SortKey::Name;
+    case FolderColumn: return SortKey::Folder;
     case SizeColumn: return SortKey::Size;
     case ModifiedColumn: return SortKey::Modified;
     case LinksColumn: return SortKey::Links;
@@ -32,6 +33,7 @@ SortKey FileListModel::sortKeyFor(int column) {
 int FileListModel::columnFor(SortKey key) {
     switch (key) {
     case SortKey::Name: return NameColumn;
+    case SortKey::Folder: return FolderColumn;
     case SortKey::Modified: return ModifiedColumn;
     case SortKey::Links: return LinksColumn;
     case SortKey::Owner: return OwnerColumn;
@@ -195,7 +197,7 @@ QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int
     }
     if (role == Qt::ToolTipRole) {
         switch (section) {
-        case FolderColumn: return tr("Parent folder relative to the listed folder");
+        case FolderColumn: return tr("Parent folder relative to the listed folder; sorts in folder tree order, then by name");
         case SizeColumn: return tr("Size on disk");
         case ModifiedColumn: return tr("Later of modification and creation time");
         case LinksColumn: return tr("Hard links");

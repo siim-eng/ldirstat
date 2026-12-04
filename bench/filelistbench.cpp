@@ -18,8 +18,10 @@
 //   --only LIST       comma-separated sections: index, filter, strip, sort, latency. "strip" times only
 //                     selectStrip (needs --rank); "filter" with --rank also times selectStrip, as before.
 //   --checks MODE     on, off or both (default): time only the run with or without cancel checks.
-//   --sort-keys LIST  comma-separated subset of size, mtime, links, name, owner, group, perms
-//                     (default: size, mtime, links, name).
+//   --sort-keys LIST  comma-separated subset of size, mtime, links, name, owner, group, perms, folder
+//                     (default: size, mtime, links, name). "folder" also times the Folder sort after a
+//                     Size sort and on the matches of each sparse query (--query; default 'adq',
+//                     about 1 % of the default tree's files in some 19 K folders).
 //   --no-std-sort     skip the serial std::sort reference timings in the sort section.
 //
 // Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only LIST] [--rank] [--query TEXT]...
@@ -259,9 +261,10 @@ void generate(Synthetic &tree, const Options &options) {
     }
 }
 
-// Edge shapes for cancel latency: a chain of `levels` directories with one file each, or one directory
-// holding `files` files. Names are short random letters plus an extension.
-void generateShape(Synthetic &tree, uint32_t levels, uint32_t flatFiles) {
+// Edge shapes for cancel latency: a chain of `levels` directories with one file each, one directory
+// holding `flatFiles` files, or one directory holding `wideDirs` empty subdirectories. Names are short
+// random letters, plus an extension for files.
+void generateShape(Synthetic &tree, uint32_t levels, uint32_t flatFiles, uint32_t wideDirs = 0) {
     std::mt19937_64 rng(1);
     auto entryCursor = tree.entries.allocateAppendCursor();
     auto nameCursor = tree.names.allocateAppendCursor();
@@ -316,6 +319,13 @@ void generateShape(Synthetic &tree, uint32_t levels, uint32_t flatFiles) {
         previous = file;
     }
     if (flatFiles > 0) tree.entries[tree.root].fileCount = flatFiles;
+    previous = kNoEntry;
+    for (uint32_t d = 0; d < wideDirs; ++d) {
+        const EntryRef sub = add(tree.root, EntryType::Directory, false);
+        link(tree.root, previous, sub);
+        previous = sub;
+    }
+    if (wideDirs > 0) tree.entries[tree.root].dirCount = wideDirs;
 }
 
 // Runs fn(cancel) reps times with checks off and on, interleaved (or only one of them, see --checks).
@@ -369,6 +379,7 @@ const char *keyName(SortKey key) {
     case SortKey::Owner: return "owner";
     case SortKey::Group: return "group";
     case SortKey::Permissions: return "perms";
+    case SortKey::Folder: return "folder";
     }
     return "?";
 }
@@ -410,9 +421,13 @@ double baselineSort(const Synthetic &tree,
             k = entry.mode == 0 ? 010000u : (descending ? 07777u - bits : bits);
             break;
         }
-        case SortKey::Name: {
+        case SortKey::Name:
+        case SortKey::Folder: {
+            // Name: 8 folded name bytes. Folder: the folder rank, then 4 folded name bytes.
             const std::string_view name = tree.names.getUnlocked(entry.name);
-            for (size_t b = 0; b < 8; ++b)
+            const size_t bytes = key == SortKey::Name ? 8 : 4;
+            if (key == SortKey::Folder) k = index.dirRank(index.dirOfFile(rows[i]));
+            for (size_t b = 0; b < bytes; ++b)
                 k = k << 8 | (b < name.size() ? static_cast<uint8_t>(foldAscii(name[b])) : 0u);
             if (descending) k = ~k;
             break;
@@ -421,13 +436,14 @@ double baselineSort(const Synthetic &tree,
         }
         items[i] = {k, rows[i], ref};
     }
-    if (key == SortKey::Name) {
+    if (key == SortKey::Name || key == SortKey::Folder) {
+        const size_t tailFrom = key == SortKey::Name ? 8 : 4;
         std::sort(items.begin(), items.end(), [&](const PairItem &a, const PairItem &b) {
             if (a.key != b.key) return a.key < b.key;
             const std::string_view na = tree.names.getUnlocked(tree.entries[a.ref].name);
             const std::string_view nb = tree.names.getUnlocked(tree.entries[b.ref].name);
             const size_t common = std::min(na.size(), nb.size());
-            for (size_t i = std::min<size_t>(common, 8); i < common; ++i) {
+            for (size_t i = std::min(common, tailFrom); i < common; ++i) {
                 const auto ca = static_cast<uint8_t>(foldAscii(na[i]));
                 const auto cb = static_cast<uint8_t>(foldAscii(nb[i]));
                 if (ca != cb) return descending ? ca > cb : ca < cb;
@@ -509,6 +525,8 @@ int main(int argc, char **argv) {
                     options.sortKeys.push_back(SortKey::Group);
                 else if (name == "perms")
                     options.sortKeys.push_back(SortKey::Permissions);
+                else if (name == "folder")
+                    options.sortKeys.push_back(SortKey::Folder);
                 else {
                     std::fprintf(stderr, "--sort-keys: unknown key '%s'\n", name.c_str());
                     return 2;
@@ -520,7 +538,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
                          "index,filter,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
-                         "[--sort-keys size,mtime,links,name,owner,group,perms] [--no-std-sort]\n");
+                         "[--sort-keys size,mtime,links,name,owner,group,perms,folder] [--no-std-sort]\n");
             return 2;
         }
     }
@@ -548,10 +566,10 @@ int main(int argc, char **argv) {
 
     if (options.runs("index"))
         measureOffOn("FileIndex::build", options, [&](CancelTicket cancel) {
-            auto index = FileIndex::build(tree.entries, tree.root, 1, cancel);
+            auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, cancel);
             if (!index) std::abort();
         });
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     std::printf("index: %u dirs, %u files, memoryBytes %.1f MB (%.2f B per entry)\n\n",
                 index->dirCount(),
                 index->fileCount(),
@@ -656,6 +674,45 @@ int main(int argc, char **argv) {
                 sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, cancel));
             });
     }
+    if (options.runs("sort") && options.sorts(SortKey::Folder)) {
+        // The window lists by Size first, so a click on Folder re-sorts rows that are out of preorder.
+        std::vector<uint32_t> bySize = all;
+        sortFileRows(bySize, request(nullptr, options.threads, {SortKey::Size, true}, {}));
+        for (const int threads : {1, options.threads}) {
+            char title[128];
+            std::snprintf(title, sizeof(title), "sortFileRows folder asc threads=%d (size-sorted input)", threads);
+            std::vector<uint32_t> rows;
+            measureOffOn(title, options, [&](CancelTicket cancel) {
+                rows = bySize;
+                if (sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel)).cancelled) std::abort();
+            });
+        }
+        // Filter matches arrive in preorder with gaps of many directories.
+        for (const std::string &text : options.queries.empty() ? std::vector<std::string>{"adq"} : options.queries) {
+            const ParsedQuery parsed = parseFileQuery(text);
+            const std::vector<uint32_t> matches =
+                runFileQuery(request(&parsed.query, options.threads, {SortKey::None, false}, {})).rows;
+            size_t folders = 0;
+            for (size_t i = 0; i < matches.size(); ++i)
+                folders += i == 0 || index->dirOfFile(matches[i]) != index->dirOfFile(matches[i - 1]);
+            for (const int threads : {1, options.threads}) {
+                char title[160];
+                std::snprintf(title,
+                              sizeof(title),
+                              "sortFileRows folder asc threads=%d (matches of '%s': %zu rows = %.2f %% in %zu folders)",
+                              threads,
+                              text.c_str(),
+                              matches.size(),
+                              100.0 * double(matches.size()) / double(std::max<size_t>(all.size(), 1)),
+                              folders);
+                std::vector<uint32_t> rows;
+                measureOffOn(title, options, [&](CancelTicket cancel) {
+                    rows = matches;
+                    if (sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel)).cancelled) std::abort();
+                });
+            }
+        }
+    }
     std::printf("\n");
 
     if (options.runs("latency")) {
@@ -728,7 +785,7 @@ int main(int argc, char **argv) {
             const Stats s = statsOf(samples);
             std::printf("stale start %s: median %.4f  max %.4f ms\n", label, s.median, s.max);
         };
-        staleMs("FileIndex::build", [&] { return FileIndex::build(tree.entries, tree.root, 1, stale) == nullptr; });
+        staleMs("FileIndex::build", [&] { return FileIndex::build(tree.entries, tree.names, tree.root, 1, stale) == nullptr; });
         staleMs("query '' + sort name threads=N",
                 [&] { return runFileQuery(request(nullptr, options.threads, {SortKey::Name, false}, stale)).cancelled; });
         std::vector<uint32_t> rows = all;
@@ -762,18 +819,28 @@ int main(int argc, char **argv) {
                         latencies.size(),
                         samples);
         };
-        latencyOf("FileIndex::build (main tree)",
-                  [&](CancelTicket cancel) { return FileIndex::build(tree.entries, tree.root, 1, cancel) == nullptr; });
+        latencyOf("FileIndex::build (main tree)", [&](CancelTicket cancel) {
+            return FileIndex::build(tree.entries, tree.names, tree.root, 1, cancel) == nullptr;
+        });
         {
             auto chain = std::make_unique<Synthetic>();
             generateShape(*chain, 1'000'000, 0);
-            latencyOf("FileIndex::build (chain of 1 M directories)",
-                      [&](CancelTicket cancel) { return FileIndex::build(chain->entries, chain->root, 1, cancel) == nullptr; });
+            latencyOf("FileIndex::build (chain of 1 M directories)", [&](CancelTicket cancel) {
+                return FileIndex::build(chain->entries, chain->names, chain->root, 1, cancel) == nullptr;
+            });
+        }
+        {
+            // The folder rank pass sorts the names of all 1 M siblings at once.
+            auto wide = std::make_unique<Synthetic>();
+            generateShape(*wide, 0, 0, 1'000'000);
+            latencyOf("FileIndex::build (one directory with 1 M subdirectories)", [&](CancelTicket cancel) {
+                return FileIndex::build(wide->entries, wide->names, wide->root, 1, cancel) == nullptr;
+            });
         }
         {
             auto flat = std::make_unique<Synthetic>();
             generateShape(*flat, 0, 5'000'000);
-            const auto flatIndex = FileIndex::build(flat->entries, flat->root, 1);
+            const auto flatIndex = FileIndex::build(flat->entries, flat->names, flat->root, 1);
             const ParsedQuery dat = parseFileQuery(".dat"); // matches every file
             for (const int threads : {1, options.threads}) {
                 char label[96];

@@ -66,7 +66,7 @@ void FileListHub::ensureIndex() {
     const EntryRef scanRoot = scanRoot_;
     auto built = std::make_shared<std::unique_ptr<FileIndex>>();
     runJob(this, [this, built, scanRoot, generation, ticket]() {
-        *built = FileIndex::build(entries_, scanRoot, generation, CancelTicket{&indexCancel_, ticket});
+        *built = FileIndex::build(entries_, names_, scanRoot, generation, CancelTicket{&indexCancel_, ticket});
     }, [this, built, ticket]() {
         indexBuilding_ = false;
         if (indexCancel_.load() != ticket) return;

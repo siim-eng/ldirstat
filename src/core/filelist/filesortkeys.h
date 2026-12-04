@@ -50,10 +50,28 @@ inline uint64_t foldedPrefixKey(std::string_view name) {
     return key;
 }
 
-// Compares folded names whose 8-byte prefix keys are equal.
-inline int compareFoldedTail(std::string_view a, std::string_view b) {
+// The first 4 folded bytes of a name, big-endian, zero padded.
+inline uint32_t foldedPrefix4(std::string_view name) {
+    uint32_t key = 0;
+    for (size_t i = 0; i < 4; ++i)
+        key = key << 8u | (i < name.size() ? static_cast<uint8_t>(foldAscii(name[i])) : 0u);
+    return key;
+}
+
+// Where the name compare continues after a key tie: the Name key holds 8 name bytes, the Folder key 4.
+inline constexpr size_t kNameTailFrom = 8;
+inline constexpr size_t kFolderTailFrom = 4;
+
+// Folder key: the folder rank of the file's directory, then the first 4 folded bytes of its name.
+template<bool kDescending> uint64_t folderKey(uint32_t rank, std::string_view name) {
+    const uint64_t key = uint64_t(rank) << 32u | foldedPrefix4(name);
+    return kDescending ? ~key : key;
+}
+
+// Compares folded names whose prefix keys of `from` bytes are equal.
+inline int compareFoldedTail(std::string_view a, std::string_view b, size_t from) {
     const size_t common = std::min(a.size(), b.size());
-    for (size_t i = std::min<size_t>(common, 8); i < common; ++i) {
+    for (size_t i = std::min(common, from); i < common; ++i) {
         const auto ca = static_cast<uint8_t>(foldAscii(a[i]));
         const auto cb = static_cast<uint8_t>(foldAscii(b[i]));
         if (ca != cb) return ca < cb ? -1 : 1;

@@ -24,9 +24,13 @@ enum class SortKey : uint8_t {
     Owner,       // uid, by number
     Group,       // gid, by number
     Permissions, // mode & 07777 (permission, setuid/setgid and sticky bits)
+    // Folder rank of the file's directory (FileIndex::dirRank: folder tree order, siblings by folded name),
+    // then the folded file name like Name. Files directly in the listed folder come first ascending.
+    Folder,
 };
 
-// Ties are always broken by ascending row (preorder), so every order is deterministic.
+// Ties are always broken by ascending row (preorder), so every order is deterministic. Descending reverses
+// the key (for Folder: the rank and the name) but never the row tie-break.
 struct SortSpec {
     SortKey key = SortKey::Size;
     bool descending = true;

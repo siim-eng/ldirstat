@@ -37,7 +37,7 @@ public:
 
     FileListModel(const DirEntryStore &entries, const NameStore &names, QObject *parent = nullptr);
 
-    // Header click to core order and back. Folder has no core sort key (None); None maps to Size.
+    // Header click to core order and back. None maps to Size.
     static SortKey sortKeyFor(int column);
     static int columnFor(SortKey key);
 

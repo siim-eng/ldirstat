@@ -35,7 +35,7 @@ constexpr int kDebounceMs = 150;
 constexpr int kBusyDelayMs = 200;
 constexpr uint32_t kSumCheckInterval = 65536;
 
-// First click on a header: size, date and links largest / newest first; name, owner, group and
+// First click on a header: size, date and links largest / newest first; name, folder, owner, group and
 // permissions ascending.
 bool defaultDescending(SortKey key) {
     return key == SortKey::Size || key == SortKey::Modified || key == SortKey::Links;

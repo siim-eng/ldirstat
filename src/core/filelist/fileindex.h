@@ -9,6 +9,7 @@
 
 #include "cancelticket.h"
 #include "direntrystore.h"
+#include "namestore.h"
 
 namespace ldirstat {
 
@@ -26,8 +27,12 @@ enum class ListMode : uint8_t {
 //   - the files of a subtree are [dir.fileBegin, dir.fileEnd),
 //   - the direct files of a directory are [dir.fileBegin, dir.directFileEnd), and directFileEnd is the
 //     fileBegin of the next directory in preorder.
-// Rows hold EntryRefs only (4 B per file, 24 + 8 B per directory). Size, mtime, links and names are read
+// Rows hold EntryRefs only (4 B per file, 24 + 8 + 4 B per directory). Size, mtime, links and names are read
 // through them from the DirEntryStore and NameStore.
+//
+// Each directory also has a folder rank: its position in folder tree order, where sibling directories
+// follow by ASCII-folded name (folded-equal siblings by directory index) and every directory comes before
+// its subdirectories. The root has rank 0. The Folder sort orders files by the rank of their directory.
 //
 // Lifetime: build only after a scan or continued scan has finished, never while a scanner writes to the
 // stores. Any later mutation (DirEntryStore::remove(), Scanner::continueScan(), clear(), a rescan) makes
@@ -54,9 +59,11 @@ public:
         bool empty() const { return begin == end; }
     };
 
-    // One DFS from scanRoot, O(D + F), single-threaded. Reads only type and child links of entries.
+    // One DFS from scanRoot, O(D + F), then an O(D log D) name sort of the directories for the folder
+    // ranks, single-threaded. Reads type and child links of every entry and the names of the directories.
     // Returns null when scanRoot is not a directory or when `cancel` fires partway.
     static std::unique_ptr<FileIndex> build(const DirEntryStore &entries,
+                                            const NameStore &names,
                                             EntryRef scanRoot,
                                             uint64_t generation,
                                             CancelTicket cancel = {});
@@ -75,6 +82,14 @@ public:
     // The files of the directory range [a, b) are [fileBeginOf(a), fileBeginOf(b)).
     uint32_t fileBeginOf(uint32_t dirIdx) const { return dirIdx < dirs_.size() ? dirs_[dirIdx].fileBegin : fileCount(); }
 
+    // Position of directory dirIdx in folder tree order (see above); the root is 0.
+    uint32_t dirRank(uint32_t dirIdx) const { return dirRank_[dirIdx]; }
+
+    // The directory that directly holds file row fileRow, O(log D): the first directory whose
+    // directFileEnd is past the row. directFileEnd never decreases in preorder, also across empty
+    // directories.
+    uint32_t dirOfFile(uint32_t fileRow) const;
+
     // O(log D). Accepts Directory and MountPoint refs inside the indexed tree.
     std::optional<uint32_t> dirIndexOf(EntryRef dir) const;
 
@@ -88,13 +103,17 @@ private:
 
     template<bool kCancellable>
     static std::unique_ptr<FileIndex> buildImpl(const DirEntryStore &entries,
+                                                const NameStore &names,
                                                 EntryRef scanRoot,
                                                 uint64_t generation,
                                                 CancelTicket cancel);
 
+    template<bool kCancellable> bool computeDirRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel);
+
     std::vector<EntryRef> files_;
     std::vector<DirRow> dirs_;
     std::vector<uint64_t> dirLookup_; // dir ref << 32 | dir index, sorted
+    std::vector<uint32_t> dirRank_;   // folder rank per directory index
     uint64_t generation_ = 0;
 };
 

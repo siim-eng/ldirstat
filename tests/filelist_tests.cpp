@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -154,8 +155,52 @@ int compareFolded(std::string_view a, std::string_view b) {
     return fa.compare(fb) < 0 ? -1 : (fa == fb ? 0 : 1);
 }
 
+// Folder tree order by paths, compared one component at a time from below the index root: folded names,
+// folded-equal folders by directory index, a folder before its subfolders. Returns the position of each
+// directory index in that order. Independent of FileIndex::dirRank and of the rank pass.
+std::vector<uint32_t> referenceDirRanks(const Tree &tree, const FileIndex &index) {
+    const uint32_t count = index.dirCount();
+    std::vector<uint32_t> depth(count, 0);
+    std::vector<uint32_t> parent(count, FileIndex::kNoDir);
+    std::vector<std::string> name(count);
+    for (uint32_t d = 1; d < count; ++d) {
+        const std::optional<uint32_t> p = index.dirIndexOf(tree.entries[index.dirRef(d)].parent);
+        REQUIRE(p.has_value());
+        parent[d] = *p;
+        depth[d] = depth[*p] + 1; // a parent precedes its children in preorder
+        name[d] = folded(tree.nameOf(index.dirRef(d)));
+    }
+    auto comparePaths = [&](uint32_t a, uint32_t b) {
+        uint32_t x = a;
+        uint32_t y = b;
+        while (depth[x] > depth[y])
+            x = parent[x];
+        while (depth[y] > depth[x])
+            y = parent[y];
+        if (x == y) return depth[a] < depth[b] ? -1 : (depth[a] == depth[b] ? 0 : 1); // an ancestor first
+        while (parent[x] != parent[y]) {
+            x = parent[x];
+            y = parent[y];
+        }
+        // x and y are the first differing components, siblings.
+        if (name[x] != name[y]) return name[x] < name[y] ? -1 : 1;
+        return x < y ? -1 : 1;
+    };
+    std::vector<uint32_t> order(count);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return comparePaths(a, b) < 0; });
+    std::vector<uint32_t> ranks(count);
+    for (uint32_t i = 0; i < count; ++i)
+        ranks[order[i]] = i;
+    return ranks;
+}
+
 // Brute force sort with full folded name compares and the documented key mapping.
 std::vector<uint32_t> referenceSort(const Tree &tree, const FileIndex &index, std::vector<uint32_t> rows, SortSpec spec) {
+    const std::vector<uint32_t> dirRanks = spec.key == SortKey::Folder ? referenceDirRanks(tree, index) : std::vector<uint32_t>{};
+    auto folderRankOf = [&](uint32_t row) {
+        return dirRanks[*index.dirIndexOf(tree.entries[index.fileRef(row)].parent)];
+    };
     auto keyLess = [&](uint32_t ra, uint32_t rb) -> int {
         const DirEntry &a = tree.entries[index.fileRef(ra)];
         const DirEntry &b = tree.entries[index.fileRef(rb)];
@@ -175,6 +220,12 @@ std::vector<uint32_t> referenceSort(const Tree &tree, const FileIndex &index, st
         }
         case SortKey::Name: {
             const int c = compareFolded(tree.names.get(a.name), tree.names.get(b.name));
+            return spec.descending ? -c : c;
+        }
+        case SortKey::Folder: {
+            const uint32_t fa = folderRankOf(ra);
+            const uint32_t fb = folderRankOf(rb);
+            const int c = fa != fb ? cmp(fa, fb) : compareFolded(tree.names.get(a.name), tree.names.get(b.name));
             return spec.descending ? -c : c;
         }
         case SortKey::Owner:
@@ -272,6 +323,30 @@ struct RandomTree : Tree {
     }
 };
 
+// Folder order traps. Root children in this order: Root.txt, a-c/, Foo/, foo/, a/, after.txt.
+// Directory indices: root 0, a-c 1, Foo 2, foo 3, a 4, a/b 5. Folder tree order: root, a, a/b, a-c, Foo, foo.
+//   - a/b sorts before a-c, although whole paths compare '/' (0x2F) after '-' (0x2D).
+//   - Foo and foo fold equal: Foo has the lower directory index, so Foo/z precedes foo/a.
+//   - a/dup and a/DUP fold equal: row order decides in both directions.
+struct FolderTree : Tree {
+    EntryRef aDir, bDir;
+
+    FolderTree()
+        : Tree("/folders") {
+        file(root, "Root.txt");
+        file(dir(root, "a-c"), "c1");
+        file(dir(root, "Foo"), "z");
+        file(dir(root, "foo"), "a");
+        aDir = dir(root, "a");
+        file(aDir, "a1");
+        file(aDir, "dup");
+        file(aDir, "DUP");
+        bDir = dir(aDir, "b");
+        file(bDir, "b1");
+        file(root, "after.txt");
+    }
+};
+
 std::vector<EntryRef> nonDirChildren(const Tree &tree, EntryRef dir) {
     std::vector<EntryRef> out;
     for (EntryRef c = tree.entries[dir].firstChild; c.valid(); c = tree.entries[c].nextSibling)
@@ -334,7 +409,7 @@ int processThreadCount() {
 
 TEST_CASE("NameStore::getUnlocked returns the same bytes as get") {
     RandomTree tree(200, 5000, 7);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     auto check = [&](EntryRef ref) {
         const NameRef name = tree.entries[ref].name;
@@ -351,7 +426,7 @@ TEST_CASE("NameStore::getUnlocked returns the same bytes as get") {
 
 TEST_CASE("index: subtree ranges, dirEnd, parents and dirIndexOf on a small tree") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 42);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 42);
     REQUIRE(index);
     CHECK(index->generation() == 42);
     CHECK(index->dirCount() == 6); // root, docs, research, src, core, mnt
@@ -378,13 +453,13 @@ TEST_CASE("index: subtree ranges, dirEnd, parents and dirIndexOf on a small tree
     CHECK(index->rowsUnder(999, ListMode::Files).empty());
     CHECK(index->memoryBytes() > 0);
 
-    CHECK(FileIndex::build(tree.entries, index->fileRef(0), 1) == nullptr);
-    CHECK(FileIndex::build(tree.entries, kNoEntry, 1) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, index->fileRef(0), 1) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, kNoEntry, 1) == nullptr);
 }
 
 TEST_CASE("index: ranges on a random deep tree, including a nested root") {
     RandomTree tree(3000, 40000, 11);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     CHECK(index->dirCount() == 3000);
     CHECK(index->fileCount() == 40000);
@@ -392,12 +467,91 @@ TEST_CASE("index: ranges on a random deep tree, including a nested root") {
 
     // An index built from a nested directory covers exactly that subtree.
     const EntryRef nested = index->dirRef(index->dirCount() / 3);
-    const auto sub = FileIndex::build(tree.entries, nested, 2);
+    const auto sub = FileIndex::build(tree.entries, tree.names, nested, 2);
     REQUIRE(sub);
     const FileIndex::DirRow &row = index->dir(index->dirCount() / 3);
     CHECK(sub->dirCount() == row.dirEnd - index->dirCount() / 3);
     CHECK(sub->fileCount() == row.fileEnd - row.fileBegin);
     checkIndexAgainstTree(tree, *sub);
+}
+
+TEST_CASE("index: folder ranks and dirOfFile on a small tree") {
+    FolderTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    REQUIRE(index->dirCount() == 6);
+    checkIndexAgainstTree(tree, *index);
+    // root, a-c, Foo, foo, a, a/b in preorder; root, a, a/b, a-c, Foo, foo in folder tree order.
+    std::vector<uint32_t> ranks;
+    for (uint32_t d = 0; d < index->dirCount(); ++d)
+        ranks.push_back(index->dirRank(d));
+    CHECK(ranks == std::vector<uint32_t>{0, 3, 4, 5, 1, 2});
+    CHECK(ranks == referenceDirRanks(tree, *index));
+    for (uint32_t row = 0; row < index->fileCount(); ++row)
+        CHECK(index->dirOfFile(row) == *index->dirIndexOf(tree.entries[index->fileRef(row)].parent));
+
+    // An index built from a nested directory ranks its own subtree from 0.
+    const auto sub = FileIndex::build(tree.entries, tree.names, tree.aDir, 2);
+    REQUIRE(sub);
+    CHECK(sub->dirRank(0) == 0);
+    CHECK(sub->dirRank(1) == 1);
+}
+
+TEST_CASE("index: folder ranks compare names past 8 bytes and skip empty directories") {
+    Tree tree("/r");
+    const EntryRef b = tree.dir(tree.root, "prefix00-b");
+    tree.file(b, "in-b");
+    tree.dir(tree.root, "empty1");
+    const EntryRef a = tree.dir(tree.root, "PREFIX00-a");
+    tree.dir(a, "empty2");
+    tree.dir(tree.dir(a, "empty3"), "empty4");
+    tree.file(a, "in-a");
+    tree.dir(tree.root, "prefix00");
+    tree.file(tree.root, "top");
+    tree.dir(tree.root, "zz-empty");
+    tree.dir(tree.root, "zz-empty-too"); // the last directories in preorder are empty
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    checkIndexAgainstTree(tree, *index);
+    const std::vector<uint32_t> expected = referenceDirRanks(tree, *index);
+    for (uint32_t d = 0; d < index->dirCount(); ++d)
+        CHECK(index->dirRank(d) == expected[d]);
+    // empty1 < prefix00 < PREFIX00-a (and its subtree) < prefix00-b < zz-empty < zz-empty-too.
+    CHECK(index->dirRank(*index->dirIndexOf(tree.root)) == 0);
+    CHECK(index->dirRank(*index->dirIndexOf(a)) == 3);
+    CHECK(index->dirRank(*index->dirIndexOf(b)) == 7);
+    for (uint32_t row = 0; row < index->fileCount(); ++row)
+        CHECK(index->dirOfFile(row) == *index->dirIndexOf(tree.entries[index->fileRef(row)].parent));
+}
+
+TEST_CASE("index: folder ranks and dirOfFile on a random deep tree, including a nested root") {
+    RandomTree tree(3000, 40000, 11);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const EntryRef nested = index->dirRef(index->dirCount() / 3);
+    const auto sub = FileIndex::build(tree.entries, tree.names, nested, 2);
+    REQUIRE(sub);
+    for (const FileIndex *idx : {index.get(), sub.get()}) {
+        const std::vector<uint32_t> expected = referenceDirRanks(tree, *idx);
+        for (uint32_t d = 0; d < idx->dirCount(); ++d)
+            REQUIRE(idx->dirRank(d) == expected[d]);
+        for (uint32_t row = 0; row < idx->fileCount(); ++row)
+            REQUIRE(idx->dirOfFile(row) == *idx->dirIndexOf(tree.entries[idx->fileRef(row)].parent));
+    }
+}
+
+TEST_CASE("index: memoryBytes counts the folder ranks") {
+    // With the directory count propagated, the directory rows and the lookup are reserved exactly; the
+    // file rows keep at most 1024 spare rows (4 KiB), less than the 4 B of rank per directory here.
+    constexpr uint32_t kDirs = 5000;
+    Tree tree("/r");
+    for (uint32_t i = 1; i < kDirs; ++i)
+        tree.dir(tree.root, "d" + std::to_string(i));
+    tree.entries[tree.root].dirCount = kDirs - 1;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    REQUIRE(index->dirCount() == kDirs);
+    CHECK(index->memoryBytes() >= sizeof(FileIndex) + size_t(kDirs) * (sizeof(FileIndex::DirRow) + 8 + sizeof(uint32_t)));
 }
 
 TEST_CASE("query parser: tokens, folding, duplicates and the term cap") {
@@ -426,7 +580,7 @@ TEST_CASE("query parser: tokens, folding, duplicates and the term cap") {
 
 TEST_CASE("filter: text term semantics relative to the root") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     const uint32_t root = 0;
 
@@ -485,7 +639,7 @@ TEST_CASE("filter: text term semantics relative to the root") {
 
 TEST_CASE("filter: invalid requests are rejected") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     request.mode = ListMode::Directories;
     CHECK(runFileQuery(request).invalid);
@@ -502,7 +656,7 @@ TEST_CASE("filter: invalid requests are rejected") {
 
 TEST_CASE("filter: matches brute force and is identical with 1 and N threads") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
 
     const std::vector<uint32_t> roots{0, index->dirCount() / 5, index->dirCount() / 2};
@@ -536,7 +690,7 @@ TEST_CASE("sort: owner, group and permissions by number, unknown last in both di
     add("c", 0, 100, S_IFREG | 04755);
     add("d", 65534, 5, S_IFLNK | 0777); // type bits are ignored
     add("e", 1000, 5, S_IFREG | 0600);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     std::vector<uint32_t> all(index->fileCount());
     std::iota(all.begin(), all.end(), 0u);
@@ -562,7 +716,7 @@ TEST_CASE("sort: owner, group and permissions by number, unknown last in both di
 
 TEST_CASE("sort: every key in both directions on the small tree") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     std::vector<uint32_t> all(index->fileCount());
     std::iota(all.begin(), all.end(), 0u);
     auto names = [&](const std::vector<uint32_t> &rows) {
@@ -665,7 +819,7 @@ TEST_CASE("sort: name ties beyond the 8-byte prefix and equal names") {
     tree.file(tree.root, "Prefix00-a"); // folds equal to row 1: row order decides
     tree.file(tree.root, "prefix0");
     tree.file(tree.root, "prefix00-a-longer");
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     std::vector<uint32_t> rows{0, 1, 2, 3, 4, 5};
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     request.sort = {SortKey::Name, false};
@@ -676,11 +830,108 @@ TEST_CASE("sort: name ties beyond the 8-byte prefix and equal names") {
     CHECK(rows == std::vector<uint32_t>{0, 5, 1, 3, 2, 4});
 }
 
+TEST_CASE("sort: Folder in both directions on the small tree and from a nested root") {
+    FolderTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    auto sorted = [&](uint32_t rootDir, bool descending) {
+        const FileIndex::RowRange range = index->rowsUnder(rootDir, ListMode::Files);
+        std::vector<uint32_t> rows(range.size());
+        std::iota(rows.rbegin(), rows.rend(), range.begin); // input order must not matter
+        QueryRequest request = makeRequest(tree, *index, rootDir, nullptr, 1);
+        request.sort = {SortKey::Folder, descending};
+        REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+        REQUIRE(rows == referenceSort(tree, *index, rows, request.sort));
+        // The query runner applies the sort spec too.
+        REQUIRE(runFileQuery(request).rows == rows);
+        std::vector<std::string> out;
+        for (const uint32_t row : rows)
+            out.push_back(tree.relativePath(index->fileRef(row), index->dirRef(rootDir)));
+        return out;
+    };
+    using V = std::vector<std::string>;
+    // Root files first, a/b before a-c, Foo/z before foo/a; dup and DUP keep row order in both directions.
+    CHECK(sorted(0, false) == V{"after.txt", "Root.txt", "a/a1", "a/dup", "a/DUP", "a/b/b1", "a-c/c1", "Foo/z", "foo/a"});
+    CHECK(sorted(0, true) == V{"foo/a", "Foo/z", "a-c/c1", "a/b/b1", "a/dup", "a/DUP", "a/a1", "Root.txt", "after.txt"});
+    const uint32_t a = *index->dirIndexOf(tree.aDir);
+    CHECK(sorted(a, false) == V{"a1", "dup", "DUP", "b/b1"});
+    CHECK(sorted(a, true) == V{"b/b1", "dup", "DUP", "a1"});
+}
+
+TEST_CASE("sort: Folder names that agree on the first 4 folded bytes") {
+    Tree tree("/r");
+    tree.file(tree.root, "abcdX");
+    tree.file(tree.root, "ABCDa");
+    tree.file(tree.root, "abcd");
+    tree.file(tree.root, "abc");
+    tree.file(tree.root, "abcdY");
+    tree.file(tree.root, "ABCDY"); // folds equal to row 4: row order decides
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    std::vector<uint32_t> rows{0, 1, 2, 3, 4, 5};
+    QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
+    request.sort = {SortKey::Folder, false};
+    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    CHECK(rows == std::vector<uint32_t>{3, 2, 1, 0, 4, 5});
+    request.sort = {SortKey::Folder, true};
+    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    CHECK(rows == std::vector<uint32_t>{4, 5, 0, 1, 2, 3});
+}
+
+TEST_CASE("sort: Folder matches a path-order reference on preorder input, after a Size sort and on sparse hits") {
+    RandomTree tree(20000, 300000, 4);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const ParsedQuery sparse = parseFileQuery("zq");
+    uint32_t nested = 1; // the largest subtree below the root
+    for (uint32_t d = 1; d < index->dirCount(); ++d)
+        if (index->rowsUnder(d, ListMode::Files).size() > index->rowsUnder(nested, ListMode::Files).size()) nested = d;
+    REQUIRE(index->rowsUnder(nested, ListMode::Files).size() < index->fileCount());
+    for (const uint32_t rootDir : {0u, nested}) {
+        const FileIndex::RowRange range = index->rowsUnder(rootDir, ListMode::Files);
+        std::vector<uint32_t> preorder(range.size());
+        std::iota(preorder.begin(), preorder.end(), range.begin);
+        const std::vector<uint32_t> hits = referenceFilter(tree, *index, rootDir, sparse.query);
+        CAPTURE(rootDir);
+        CAPTURE(preorder.size());
+        CAPTURE(hits.size());
+        REQUIRE(preorder.size() > 40000); // several sort blocks
+        REQUIRE(hits.size() * 4 < preorder.size());
+        REQUIRE(hits.size() > 100);
+        for (const bool descending : {false, true}) {
+            CAPTURE(descending);
+            const SortSpec folder{SortKey::Folder, descending};
+            const std::vector<uint32_t> expected = referenceSort(tree, *index, preorder, folder);
+            const std::vector<uint32_t> expectedHits = referenceSort(tree, *index, hits, folder);
+            for (const int threads : {1, 8}) {
+                CAPTURE(threads);
+                QueryRequest request = makeRequest(tree, *index, rootDir, nullptr, threads);
+                request.sort = folder;
+                std::vector<uint32_t> rows = preorder;
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(rows == expected);
+
+                // The window's default order is Size: re-sorting from it sees rows out of preorder.
+                rows = preorder;
+                request.sort = {SortKey::Size, true};
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                request.sort = folder;
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(rows == expected);
+
+                // Filter hits arrive in preorder with gaps of many directories.
+                request.query = &sparse.query;
+                REQUIRE(runFileQuery(request).rows == expectedHits);
+            }
+        }
+    }
+}
+
 TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and N threads") {
     for (const bool wide : {false, true}) {
         CAPTURE(wide);
         RandomTree tree(20000, 300000, wide ? 5 : 4, wide);
-        const auto index = FileIndex::build(tree.entries, tree.root, 1);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
         REQUIRE(index);
         const ParsedQuery parsed = parseFileQuery("a");
         const std::vector<uint32_t> filtered = referenceFilter(tree, *index, 0, parsed.query);
@@ -692,6 +943,7 @@ TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and
                                   SortKey::Owner,
                                   SortKey::Group,
                                   SortKey::Permissions,
+                                  SortKey::Folder,
                                   SortKey::None}) {
             if (wide && key != SortKey::Size) continue;
             for (const bool descending : {false, true}) {
@@ -722,16 +974,16 @@ TEST_CASE("cancellation: a ticket bumped before the start stops every phase at o
     const CancelTicket stale{&current, 0};
     const CancelTicket live{&current, 1};
 
-    CHECK(FileIndex::build(tree.entries, tree.root, 1, stale) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, tree.root, 1, stale) == nullptr);
     RepoTree small; // fewer directories than one check interval
-    CHECK(FileIndex::build(small.entries, small.root, 1, stale) == nullptr);
-    CHECK(FileIndex::build(small.entries, small.root, 1, live) != nullptr);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1, live);
+    CHECK(FileIndex::build(small.entries, small.names, small.root, 1, stale) == nullptr);
+    CHECK(FileIndex::build(small.entries, small.names, small.root, 1, live) != nullptr);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, live);
     REQUIRE(index);
     checkIndexAgainstTree(tree, *index);
 
     const ParsedQuery parsed = parseFileQuery("a");
-    for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name}) {
+    for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name, SortKey::Folder}) {
         QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 4);
         request.sort = {key, true};
         request.cancel = stale;
@@ -760,7 +1012,7 @@ TEST_CASE("cancellation: a ticket bumped before the start stops every phase at o
 
 TEST_CASE("cancellation: a stale ticket wins on jobs smaller than one check interval") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     const uint32_t core = *index->dirIndexOf(tree.core); // two files
     const uint32_t mnt = *index->dirIndexOf(tree.mnt);   // no files
@@ -771,7 +1023,7 @@ TEST_CASE("cancellation: a stale ticket wins on jobs smaller than one check inte
     const ParsedQuery none = parseFileQuery("nothing-matches");
     for (const FileQuery *query : {&fileindex.query, static_cast<const FileQuery *>(nullptr), &none.query}) {
         for (const uint32_t rootDir : {core, mnt}) {
-            for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name}) {
+            for (const SortKey key : {SortKey::None, SortKey::Size, SortKey::Name, SortKey::Folder}) {
                 QueryRequest request = makeRequest(tree, *index, rootDir, query, 4);
                 request.sort = {key, false};
                 REQUIRE_FALSE(runFileQuery(request).cancelled);
@@ -797,7 +1049,7 @@ TEST_CASE("cancellation: a stale ticket wins on jobs smaller than one check inte
 
 TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a large sort") {
     RandomTree tree(60000, 1200000, 13);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     const ParsedQuery parsed = parseFileQuery("a b c d e f g h");
     std::vector<uint32_t> all(index->fileCount());
@@ -839,7 +1091,7 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
     }
 
     SUBCASE("sort") {
-        for (const SortKey key : {SortKey::Name, SortKey::Size}) {
+        for (const SortKey key : {SortKey::Name, SortKey::Size, SortKey::Folder}) {
             for (const int threads : {1, 4}) {
                 QueryRequest request = makeRequest(tree, *index, 0, nullptr, threads);
                 request.sort = {key, false};
@@ -867,6 +1119,52 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
                 CHECK(processThreadCount() == threadsBefore);
             }
         }
+    }
+}
+
+TEST_CASE("cancellation: a ticket bumped during the folder rank pass stops a wide, shallow build") {
+    // One directory with 300 K subdirectories: the rank pass sorts all their names and dominates the build.
+    constexpr uint32_t kDirs = 300'000;
+    Tree tree("/wide");
+    std::mt19937_64 rng(21);
+    for (uint32_t i = 0; i < kDirs; ++i)
+        tree.dir(tree.root, randomName(rng));
+    tree.entries[tree.root].dirCount = kDirs;
+    using Clock = std::chrono::steady_clock;
+    using Micros = std::chrono::microseconds;
+
+    std::atomic<uint64_t> never{0};
+    auto fullTime = Micros::max();
+    for (int rep = 0; rep < 2; ++rep) {
+        const auto start = Clock::now();
+        REQUIRE(FileIndex::build(tree.entries, tree.names, tree.root, 1, CancelTicket{&never, 0}));
+        fullTime = std::min(fullTime, std::chrono::duration_cast<Micros>(Clock::now() - start));
+    }
+    MESSAGE("wide build full run " << fullTime.count() << " us");
+    REQUIRE(fullTime.count() > 2000);
+
+    // Bumps at 50 % .. 80 % land in the rank pass. An unpolled stretch there would leave at least the
+    // remaining 20 % of the run, twice the bound.
+    const Micros bound = fullTime / 10 + Micros(5000);
+    for (const int percent : {50, 65, 80}) {
+        CAPTURE(percent);
+        std::atomic<uint64_t> current{0};
+        std::unique_ptr<FileIndex> built;
+        Clock::time_point bumpedAt;
+        Clock::time_point finishedAt;
+        {
+            std::jthread job([&] {
+                built = FileIndex::build(tree.entries, tree.names, tree.root, 1, CancelTicket{&current, 0});
+                finishedAt = Clock::now();
+            });
+            std::this_thread::sleep_for(fullTime * percent / 100);
+            bumpedAt = Clock::now();
+            current.fetch_add(1, std::memory_order_relaxed);
+        }
+        CHECK(built == nullptr);
+        const auto latency = std::chrono::duration_cast<Micros>(finishedAt - bumpedAt);
+        MESSAGE("bumped at " << percent << " %: returned after " << latency.count() << " us");
+        CHECK(latency < bound);
     }
 }
 
@@ -1002,7 +1300,7 @@ std::vector<std::string> pathsOf(const Tree &tree, const FileIndex &index, const
 namespace {
 
 void checkRankingAgainstBruteForce(const Tree &tree, const std::vector<std::string> &queries) {
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     for (const uint32_t rootDir : {0u, index->dirCount() / 3}) {
         for (const std::string &text : queries) {
@@ -1077,7 +1375,7 @@ TEST_CASE("ranking: classifyFileRow and the runner's tiers match a brute-force c
 
 TEST_CASE("ranking: match classes and tiers on a projects tree") {
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     auto tier = [&](std::string_view query, std::string_view relPath) {
         const ParsedQuery parsed = parseFileQuery(query);
@@ -1148,7 +1446,7 @@ TEST_CASE("ranking: match classes and tiers on a projects tree") {
 
 TEST_CASE("ranking: off returns today's rows and no ranking; on matches the same rows in every order") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
 
     for (const std::string text : {"", "a", "zq", "common-prefix", "/C", "a/b", "x y", ".1 -", "c/", "nomatchhere"}) {
@@ -1195,7 +1493,7 @@ TEST_CASE("ranking: off returns today's rows and no ranking; on matches the same
 
 TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key in both directions") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
 
     for (const std::string text : {"a", "a b", ".1", "x/"}) {
@@ -1210,7 +1508,8 @@ TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key i
                                   SortKey::Links,
                                   SortKey::Owner,
                                   SortKey::Group,
-                                  SortKey::Permissions}) {
+                                  SortKey::Permissions,
+                                  SortKey::Folder}) {
             for (const bool descending : {false, true}) {
                 CAPTURE(static_cast<int>(key));
                 CAPTURE(descending);
@@ -1240,7 +1539,7 @@ TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key i
 
     // The projects tree: the files named exactly LDirStat lead, then the column decides.
     ProjectsTree projects;
-    const auto projectsIndex = FileIndex::build(projects.entries, projects.root, 1);
+    const auto projectsIndex = FileIndex::build(projects.entries, projects.names, projects.root, 1);
     REQUIRE(projectsIndex);
     const ParsedQuery ldirstat = parseFileQuery("ldirstat");
     const QueryResult result = rankedQuery(projects, *projectsIndex, 0, ldirstat.query, 1);
@@ -1272,6 +1571,30 @@ TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key i
                "ldirstat/dist/LDirStat-0.6.2-x86_64.AppImage"});
 }
 
+TEST_CASE("strip: Folder order compares names from byte 4 and keeps the row tie-break") {
+    Tree tree("/r");
+    const EntryRef sub = tree.dir(tree.root, "sub");
+    tree.file(sub, "abcdX");
+    tree.file(sub, "ABCDa");
+    tree.file(sub, "abcdY");
+    tree.file(sub, "ABCDY");          // folds equal to abcdY
+    tree.file(tree.root, "abcd-top"); // the root folder ranks first
+    tree.file(tree.dir(tree.root, "other"), "abcd");
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const ParsedQuery parsed = parseFileQuery("abcd");
+    const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 1);
+    auto strip = [&](bool descending) {
+        QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 1);
+        request.sort = {SortKey::Folder, descending};
+        return pathsOf(tree, *index, selectStrip(result.ranking, request, 12));
+    };
+    using V = std::vector<std::string>;
+    // other/abcd is the only exact name (tier NameIs), so it leads in both directions.
+    CHECK(strip(false) == V{"other/abcd", "abcd-top", "sub/ABCDa", "sub/abcdX", "sub/abcdY", "sub/ABCDY"});
+    CHECK(strip(true) == V{"other/abcd", "sub/abcdY", "sub/ABCDY", "sub/abcdX", "sub/ABCDa", "abcd-top"});
+}
+
 TEST_CASE("strip: shown only for mixed tiers that do not repeat the head of the main list") {
     MatchRanking ranking;
     const std::vector<uint32_t> main{7, 3, 9, 1};
@@ -1286,7 +1609,7 @@ TEST_CASE("strip: shown only for mixed tiers that do not repeat the head of the 
     CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{3, 7}));
 
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
     REQUIRE(index);
     auto visible = [&](std::string_view text, SortSpec sort) {
         const ParsedQuery parsed = parseFileQuery(text);
