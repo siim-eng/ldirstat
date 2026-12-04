@@ -35,22 +35,30 @@ enum class FileType : uint16_t {
     Unknown = 0,
     Executable,
     Cache,
+    Ext3gp,
     Ext7z,
     ExtA,
     ExtAac,
+    ExtAiff,
     ExtApk,
     ExtAppImage,
+    ExtArw,
     ExtAvi,
+    ExtAvif,
     ExtBak,
+    ExtBmp,
     ExtBz2,
     ExtC,
     ExtCPlusPlus,
+    ExtCab,
     ExtCc,
     ExtClass,
     ExtCommitMeta,
     ExtConf,
     ExtCp,
+    ExtCpio,
     ExtCpp,
+    ExtCr2,
     ExtCrdownload,
     ExtCs,
     ExtCss,
@@ -61,8 +69,11 @@ enum class FileType : uint16_t {
     ExtDeb,
     ExtDesktop,
     ExtDll,
+    ExtDng,
+    ExtDoc,
     ExtDocx,
     ExtDylib,
+    ExtEpub,
     ExtErr,
     ExtFile,
     ExtFlac,
@@ -73,6 +84,7 @@ enum class FileType : uint16_t {
     ExtGo,
     ExtGz,
     ExtH,
+    ExtHeic,
     ExtHh,
     ExtHp,
     ExtHpp,
@@ -91,36 +103,51 @@ enum class FileType : uint16_t {
     ExtJs,
     ExtJson,
     ExtJsx,
+    ExtJxl,
     ExtKo,
     ExtKt,
     ExtKts,
     ExtLog,
     ExtLz,
     ExtLz4,
+    ExtLzma,
+    ExtM2ts,
     ExtM4a,
+    ExtM4v,
     ExtMd,
     ExtMdb,
+    ExtMid,
     ExtMkv,
     ExtMm,
     ExtMov,
     ExtMp3,
     ExtMp4,
+    ExtMpeg,
+    ExtMpg,
     ExtMyd,
     ExtMyi,
+    ExtNef,
     ExtO,
     ExtObj,
+    ExtOdg,
     ExtOdp,
     ExtOds,
     ExtOdt,
+    ExtOga,
     ExtOgg,
+    ExtOgv,
     ExtOld,
+    ExtOpus,
     ExtOut,
     ExtPart,
     ExtPdf,
     ExtPid,
     ExtPl,
     ExtPng,
+    ExtPpt,
     ExtPptx,
+    ExtPs,
+    ExtPsd,
     ExtPyc,
     ExtPy,
     ExtQcow2,
@@ -143,14 +170,18 @@ enum class FileType : uint16_t {
     ExtTar,
     ExtTbz2,
     ExtTgz,
+    ExtTif,
     ExtTiff,
     ExtTmp,
     ExtToml,
     ExtTs,
     ExtTsx,
     ExtTxt,
+    ExtTxz,
+    ExtTzst,
     ExtUi,
     ExtVmdk,
+    ExtVob,
     ExtWasm,
     ExtWav,
     ExtWebm,
@@ -158,6 +189,8 @@ enum class FileType : uint16_t {
     ExtWma,
     ExtWmv,
     ExtWoff2,
+    ExtXcf,
+    ExtXls,
     ExtXlsx,
     ExtXlsm,
     ExtXml,
@@ -296,22 +329,30 @@ private:
     // extension/name they encounter.
     // The hot-path extension matcher stays hand-written below to keep scanning fast.
     static constexpr auto kExtensionTypes = std::to_array<FileTypeSpec>({
+        {FileType::Ext3gp, "3gp", FileCategory::Video, "3GP video"},
         {FileType::Ext7z, "7z", FileCategory::Archive, "7-Zip archive"},
         {FileType::ExtA, "a", FileCategory::Library, "Static library"},
         {FileType::ExtAac, "aac", FileCategory::Music, "AAC audio"},
+        {FileType::ExtAiff, "aiff", FileCategory::Music, "AIFF audio"},
         {FileType::ExtApk, "apk", FileCategory::Package, "Android package"},
         {FileType::ExtAppImage, "appimage", FileCategory::Package, "AppImage package"},
+        {FileType::ExtArw, "arw", FileCategory::Image, "Sony raw photo"},
         {FileType::ExtAvi, "avi", FileCategory::Video, "AVI video"},
+        {FileType::ExtAvif, "avif", FileCategory::Image, "AVIF image"},
         {FileType::ExtBak, "bak", FileCategory::BackupTemp, "Backup file"},
+        {FileType::ExtBmp, "bmp", FileCategory::Image, "Bitmap image"},
         {FileType::ExtBz2, "bz2", FileCategory::Compressed, "Bzip2 compressed"},
         {FileType::ExtC, "c", FileCategory::Source, "C source"},
         {FileType::ExtCPlusPlus, "c++", FileCategory::Source, "C++ source"},
+        {FileType::ExtCab, "cab", FileCategory::Archive, "Cabinet archive"},
         {FileType::ExtCc, "cc", FileCategory::Source, "C++ source"},
         {FileType::ExtClass, "class", FileCategory::ObjectGenerated, "Java class"},
         {FileType::ExtCommitMeta, "commitmeta", FileCategory::ObjectGenerated, "Commit metadata"},
         {FileType::ExtConf, "conf", FileCategory::Document, "Configuration file"},
         {FileType::ExtCp, "cp", FileCategory::Source, "C++ source"},
+        {FileType::ExtCpio, "cpio", FileCategory::Archive, "CPIO archive"},
         {FileType::ExtCpp, "cpp", FileCategory::Source, "C++ source"},
+        {FileType::ExtCr2, "cr2", FileCategory::Image, "Canon raw photo"},
         {FileType::ExtCrdownload, "crdownload", FileCategory::BackupTemp, "Chrome partial download"},
         {FileType::ExtCs, "cs", FileCategory::Source, "C# source"},
         {FileType::ExtCss, "css", FileCategory::Source, "CSS stylesheet"},
@@ -322,9 +363,12 @@ private:
         {FileType::ExtDeb, "deb", FileCategory::Package, "Debian package"},
         {FileType::ExtDesktop, "desktop", FileCategory::Document, "Desktop entry"},
         {FileType::ExtDll, "dll", FileCategory::Library, "Dynamic-link library"},
+        {FileType::ExtDng, "dng", FileCategory::Image, "DNG raw photo"},
+        {FileType::ExtDoc, "doc", FileCategory::Document, "Legacy Word document"},
         {FileType::ExtDocx, "docx", FileCategory::Document, "Word document"},
         {FileType::ExtDylib, "dylib", FileCategory::Library, "macOS dynamic library"},
         {FileType::Executable, "elf", FileCategory::Executable, "ELF executable"},
+        {FileType::ExtEpub, "epub", FileCategory::Document, "EPUB e-book"},
         {FileType::ExtErr, "err", FileCategory::Log, "Error log"},
         {FileType::Executable, "exe", FileCategory::Executable, "Windows executable"},
         {FileType::ExtFile, "file", FileCategory::ObjectGenerated, "Generated file"},
@@ -336,6 +380,7 @@ private:
         {FileType::ExtGo, "go", FileCategory::Source, "Go source"},
         {FileType::ExtGz, "gz", FileCategory::Compressed, "Gzip compressed"},
         {FileType::ExtH, "h", FileCategory::Source, "C/C++ header"},
+        {FileType::ExtHeic, "heic", FileCategory::Image, "HEIC image"},
         {FileType::ExtHh, "hh", FileCategory::Source, "C++ header"},
         {FileType::ExtHp, "hp", FileCategory::Source, "C++ header"},
         {FileType::ExtHpp, "hpp", FileCategory::Source, "C++ header"},
@@ -354,36 +399,51 @@ private:
         {FileType::ExtJs, "js", FileCategory::Source, "JavaScript source"},
         {FileType::ExtJson, "json", FileCategory::Document, "JSON document"},
         {FileType::ExtJsx, "jsx", FileCategory::Source, "React JSX source"},
+        {FileType::ExtJxl, "jxl", FileCategory::Image, "JPEG XL image"},
         {FileType::ExtKo, "ko", FileCategory::ObjectGenerated, "Kernel module"},
         {FileType::ExtKt, "kt", FileCategory::Source, "Kotlin source"},
         {FileType::ExtKts, "kts", FileCategory::Source, "Kotlin script"},
         {FileType::ExtLog, "log", FileCategory::Log, "Log file"},
         {FileType::ExtLz, "lz", FileCategory::Compressed, "Lzip compressed"},
         {FileType::ExtLz4, "lz4", FileCategory::Compressed, "LZ4 compressed"},
+        {FileType::ExtLzma, "lzma", FileCategory::Compressed, "LZMA compressed"},
+        {FileType::ExtM2ts, "m2ts", FileCategory::Video, "MPEG-2 transport stream video"},
         {FileType::ExtM4a, "m4a", FileCategory::Music, "MPEG-4 audio"},
+        {FileType::ExtM4v, "m4v", FileCategory::Video, "MPEG-4 video"},
         {FileType::ExtMd, "md", FileCategory::Document, "Markdown document"},
         {FileType::ExtMdb, "mdb", FileCategory::Database, "Access database"},
+        {FileType::ExtMid, "mid", FileCategory::Music, "MIDI audio"},
         {FileType::ExtMkv, "mkv", FileCategory::Video, "Matroska video"},
         {FileType::ExtMm, "mm", FileCategory::Source, "Objective-C++ source"},
         {FileType::ExtMov, "mov", FileCategory::Video, "QuickTime video"},
         {FileType::ExtMp3, "mp3", FileCategory::Music, "MP3 audio"},
         {FileType::ExtMp4, "mp4", FileCategory::Video, "MPEG-4 video"},
+        {FileType::ExtMpeg, "mpeg", FileCategory::Video, "MPEG video"},
+        {FileType::ExtMpg, "mpg", FileCategory::Video, "MPEG video"},
         {FileType::ExtMyd, "myd", FileCategory::Database, "MyISAM data"},
         {FileType::ExtMyi, "myi", FileCategory::Database, "MyISAM index"},
+        {FileType::ExtNef, "nef", FileCategory::Image, "Nikon raw photo"},
         {FileType::ExtO, "o", FileCategory::ObjectGenerated, "Object file"},
         {FileType::ExtObj, "obj", FileCategory::ObjectGenerated, "Object file"},
+        {FileType::ExtOdg, "odg", FileCategory::Document, "ODG drawing"},
         {FileType::ExtOdp, "odp", FileCategory::Document, "ODP presentation"},
         {FileType::ExtOds, "ods", FileCategory::Document, "ODS spreadsheet"},
         {FileType::ExtOdt, "odt", FileCategory::Document, "ODT document"},
+        {FileType::ExtOga, "oga", FileCategory::Music, "Ogg audio"},
         {FileType::ExtOgg, "ogg", FileCategory::Music, "Ogg Vorbis audio"},
+        {FileType::ExtOgv, "ogv", FileCategory::Video, "Ogg video"},
         {FileType::ExtOld, "old", FileCategory::BackupTemp, "Old backup"},
+        {FileType::ExtOpus, "opus", FileCategory::Music, "Opus audio"},
         {FileType::ExtOut, "out", FileCategory::Log, "Output log"},
         {FileType::ExtPart, "part", FileCategory::BackupTemp, "Partial download"},
         {FileType::ExtPdf, "pdf", FileCategory::Document, "PDF document"},
         {FileType::ExtPid, "pid", FileCategory::Log, "Process ID file"},
         {FileType::ExtPl, "pl", FileCategory::Source, "Perl source"},
         {FileType::ExtPng, "png", FileCategory::Image, "PNG image"},
+        {FileType::ExtPpt, "ppt", FileCategory::Document, "Legacy PowerPoint presentation"},
         {FileType::ExtPptx, "pptx", FileCategory::Document, "PowerPoint presentation"},
+        {FileType::ExtPs, "ps", FileCategory::Document, "PostScript document"},
+        {FileType::ExtPsd, "psd", FileCategory::Image, "Photoshop image"},
         {FileType::ExtPyc, "pyc", FileCategory::ObjectGenerated, "Python bytecode"},
         {FileType::ExtPy, "py", FileCategory::Source, "Python source"},
         {FileType::ExtQcow2, "qcow2", FileCategory::DiskImage, "QEMU disk image"},
@@ -406,14 +466,18 @@ private:
         {FileType::ExtTar, "tar", FileCategory::Archive, "Tar archive"},
         {FileType::ExtTbz2, "tbz2", FileCategory::Archive, "Tar+bzip2 archive"},
         {FileType::ExtTgz, "tgz", FileCategory::Archive, "Tar+gzip archive"},
+        {FileType::ExtTif, "tif", FileCategory::Image, "TIFF image"},
         {FileType::ExtTiff, "tiff", FileCategory::Image, "TIFF image"},
         {FileType::ExtTmp, "tmp", FileCategory::BackupTemp, "Temporary file"},
         {FileType::ExtToml, "toml", FileCategory::Document, "TOML document"},
         {FileType::ExtTs, "ts", FileCategory::Source, "TypeScript source"},
         {FileType::ExtTsx, "tsx", FileCategory::Source, "React TSX source"},
         {FileType::ExtTxt, "txt", FileCategory::Document, "Text file"},
+        {FileType::ExtTxz, "txz", FileCategory::Archive, "Tar+xz archive"},
+        {FileType::ExtTzst, "tzst", FileCategory::Archive, "Tar+zstd archive"},
         {FileType::ExtUi, "ui", FileCategory::Source, "Qt UI form"},
         {FileType::ExtVmdk, "vmdk", FileCategory::DiskImage, "VMware disk image"},
+        {FileType::ExtVob, "vob", FileCategory::Video, "DVD video"},
         {FileType::ExtWasm, "wasm", FileCategory::ObjectGenerated, "WebAssembly binary"},
         {FileType::ExtWav, "wav", FileCategory::Music, "WAV audio"},
         {FileType::ExtWebm, "webm", FileCategory::Video, "WebM video"},
@@ -421,6 +485,8 @@ private:
         {FileType::ExtWma, "wma", FileCategory::Music, "WMA audio"},
         {FileType::ExtWmv, "wmv", FileCategory::Video, "WMV video"},
         {FileType::ExtWoff2, "woff2", FileCategory::ObjectGenerated, "WOFF2 web font"},
+        {FileType::ExtXcf, "xcf", FileCategory::Image, "GIMP image"},
+        {FileType::ExtXls, "xls", FileCategory::Document, "Legacy Excel spreadsheet"},
         {FileType::ExtXlsx, "xlsx", FileCategory::Document, "Excel spreadsheet"},
         {FileType::ExtXlsm, "xlsm", FileCategory::Document, "Excel macro spreadsheet"},
         {FileType::ExtXml, "xml", FileCategory::Document, "XML document"},
@@ -670,6 +736,7 @@ private:
             break;
         case 'p':
             if (v == lit("pl")) return FileType::ExtPl;
+            if (v == lit("ps")) return FileType::ExtPs;
             if (v == lit("py")) return FileType::ExtPy;
             break;
         case 'r':
@@ -697,18 +764,25 @@ private:
 
     static inline FileType categorizeLen3(uint64_t v, char c0) {
         switch (c0) {
+        case '3':
+            if (v == lit("3gp")) return FileType::Ext3gp;
+            break;
         case 'a':
             if (v == lit("aac")) return FileType::ExtAac;
             if (v == lit("apk")) return FileType::ExtApk;
+            if (v == lit("arw")) return FileType::ExtArw;
             if (v == lit("avi")) return FileType::ExtAvi;
             break;
         case 'b':
             if (v == lit("bak")) return FileType::ExtBak;
+            if (v == lit("bmp")) return FileType::ExtBmp;
             if (v == lit("bz2")) return FileType::ExtBz2;
             break;
         case 'c':
             if (v == lit("c++")) return FileType::ExtCPlusPlus;
+            if (v == lit("cab")) return FileType::ExtCab;
             if (v == lit("cpp")) return FileType::ExtCpp;
+            if (v == lit("cr2")) return FileType::ExtCr2;
             if (v == lit("css")) return FileType::ExtCss;
             if (v == lit("csv")) return FileType::ExtCsv;
             if (v == lit("cxx")) return FileType::ExtCxx;
@@ -717,6 +791,8 @@ private:
             if (v == lit("db3")) return FileType::ExtDb3;
             if (v == lit("deb")) return FileType::ExtDeb;
             if (v == lit("dll")) return FileType::ExtDll;
+            if (v == lit("dng")) return FileType::ExtDng;
+            if (v == lit("doc")) return FileType::ExtDoc;
             break;
         case 'e':
             if (v == lit("elf")) return FileType::Executable;
@@ -743,6 +819,7 @@ private:
         case 'j':
             if (v == lit("jpg")) return FileType::ExtJpg;
             if (v == lit("jsx")) return FileType::ExtJsx;
+            if (v == lit("jxl")) return FileType::ExtJxl;
             break;
         case 'k':
             if (v == lit("kts")) return FileType::ExtKts;
@@ -753,20 +830,29 @@ private:
             break;
         case 'm':
             if (v == lit("m4a")) return FileType::ExtM4a;
+            if (v == lit("m4v")) return FileType::ExtM4v;
             if (v == lit("mdb")) return FileType::ExtMdb;
+            if (v == lit("mid")) return FileType::ExtMid;
             if (v == lit("mkv")) return FileType::ExtMkv;
             if (v == lit("mov")) return FileType::ExtMov;
             if (v == lit("mp3")) return FileType::ExtMp3;
             if (v == lit("mp4")) return FileType::ExtMp4;
+            if (v == lit("mpg")) return FileType::ExtMpg;
             if (v == lit("myd")) return FileType::ExtMyd;
             if (v == lit("myi")) return FileType::ExtMyi;
             break;
+        case 'n':
+            if (v == lit("nef")) return FileType::ExtNef;
+            break;
         case 'o':
             if (v == lit("obj")) return FileType::ExtObj;
+            if (v == lit("odg")) return FileType::ExtOdg;
             if (v == lit("odp")) return FileType::ExtOdp;
             if (v == lit("ods")) return FileType::ExtOds;
             if (v == lit("odt")) return FileType::ExtOdt;
+            if (v == lit("oga")) return FileType::ExtOga;
             if (v == lit("ogg")) return FileType::ExtOgg;
+            if (v == lit("ogv")) return FileType::ExtOgv;
             if (v == lit("old")) return FileType::ExtOld;
             if (v == lit("out")) return FileType::ExtOut;
             break;
@@ -774,6 +860,8 @@ private:
             if (v == lit("pdf")) return FileType::ExtPdf;
             if (v == lit("pid")) return FileType::ExtPid;
             if (v == lit("png")) return FileType::ExtPng;
+            if (v == lit("ppt")) return FileType::ExtPpt;
+            if (v == lit("psd")) return FileType::ExtPsd;
             if (v == lit("pyc")) return FileType::ExtPyc;
             break;
         case 'r':
@@ -789,9 +877,14 @@ private:
         case 't':
             if (v == lit("tar")) return FileType::ExtTar;
             if (v == lit("tgz")) return FileType::ExtTgz;
+            if (v == lit("tif")) return FileType::ExtTif;
             if (v == lit("tmp")) return FileType::ExtTmp;
             if (v == lit("tsx")) return FileType::ExtTsx;
             if (v == lit("txt")) return FileType::ExtTxt;
+            if (v == lit("txz")) return FileType::ExtTxz;
+            break;
+        case 'v':
+            if (v == lit("vob")) return FileType::ExtVob;
             break;
         case 'w':
             if (v == lit("wav")) return FileType::ExtWav;
@@ -799,6 +892,8 @@ private:
             if (v == lit("wmv")) return FileType::ExtWmv;
             break;
         case 'x':
+            if (v == lit("xcf")) return FileType::ExtXcf;
+            if (v == lit("xls")) return FileType::ExtXls;
             if (v == lit("xml")) return FileType::ExtXml;
             break;
         case 'y':
@@ -816,23 +911,42 @@ private:
 
     static inline FileType categorizeLen4(uint64_t v, char c0) {
         switch (c0) {
+        case 'a':
+            if (v == lit("aiff")) return FileType::ExtAiff;
+            if (v == lit("avif")) return FileType::ExtAvif;
+            break;
         case 'c':
             if (v == lit("conf")) return FileType::ExtConf;
+            if (v == lit("cpio")) return FileType::ExtCpio;
             break;
         case 'd':
             if (v == lit("docx")) return FileType::ExtDocx;
+            break;
+        case 'e':
+            if (v == lit("epub")) return FileType::ExtEpub;
             break;
         case 'f':
             if (v == lit("file")) return FileType::ExtFile;
             if (v == lit("flac")) return FileType::ExtFlac;
             break;
         case 'h':
+            if (v == lit("heic")) return FileType::ExtHeic;
             if (v == lit("html")) return FileType::ExtHtml;
             break;
         case 'j':
             if (v == lit("java")) return FileType::ExtJava;
             if (v == lit("jpeg")) return FileType::ExtJpeg;
             if (v == lit("json")) return FileType::ExtJson;
+            break;
+        case 'l':
+            if (v == lit("lzma")) return FileType::ExtLzma;
+            break;
+        case 'm':
+            if (v == lit("m2ts")) return FileType::ExtM2ts;
+            if (v == lit("mpeg")) return FileType::ExtMpeg;
+            break;
+        case 'o':
+            if (v == lit("opus")) return FileType::ExtOpus;
             break;
         case 'p':
             if (v == lit("part")) return FileType::ExtPart;
@@ -846,6 +960,7 @@ private:
             if (v == lit("tbz2")) return FileType::ExtTbz2;
             if (v == lit("tiff")) return FileType::ExtTiff;
             if (v == lit("toml")) return FileType::ExtToml;
+            if (v == lit("tzst")) return FileType::ExtTzst;
             break;
         case 'v':
             if (v == lit("vmdk")) return FileType::ExtVmdk;
