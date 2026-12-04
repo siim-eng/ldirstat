@@ -16,6 +16,8 @@ public:
     explicit WelcomeWidget(QWidget *parent = nullptr);
 
     void populate(const FileSystems &fileSystems);
+    // Rereads the Recent Directories list from the app settings; the section is hidden while it is empty.
+    void refreshRecentDirectories();
     void setBusy(bool busy, const QString &status = {});
 
 signals:
@@ -24,6 +26,11 @@ signals:
     void openDirectoryRequested();
 
 private:
+    void openRecentDirectory(const QString &path);
+    void showRecentDirectoryMenu(const QString &path, const QPoint &globalPos);
+
+    QWidget *recentSection_ = nullptr;
+    QGridLayout *recentLayout_ = nullptr;
     QGridLayout *fsLayout_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     bool busy_ = false;

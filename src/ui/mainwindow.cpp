@@ -1,10 +1,12 @@
 #include "mainwindow.h"
+#include "appsettings.h"
 #include "mainwindowbuilder.h"
 
 #include "dirlistview.h"
 #include "entrytooltip.h"
 #include "filelist/filelisthub.h"
 #include "graphwidget.h"
+#include "recentdirectories.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
 
@@ -70,7 +72,7 @@ MainWindow::MainWindow(QWidget *parent)
     fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
     connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
-    refreshWelcomeVolumes();
+    refreshWelcomeScreen();
     updateBreadcrumbPath();
 
     connect(this, &MainWindow::scanComplete, this, &MainWindow::onScanFinished, Qt::QueuedConnection);
@@ -515,9 +517,10 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
-void MainWindow::refreshWelcomeVolumes() {
+void MainWindow::refreshWelcomeScreen() {
     fileSystems_.refresh();
     welcomeWidget_->populate(fileSystems_);
+    welcomeWidget_->refreshRecentDirectories();
 }
 
 void MainWindow::setMountInProgress(bool inProgress, const QString &status) {
@@ -568,7 +571,7 @@ void MainWindow::onOverview() {
         if (currentRoot_.valid()) graphFocusDir_ = currentRoot_;
         setCurrentEntry(kNoEntry);
         syncGraphSelection();
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         viewStack_->setCurrentIndex(0);
         overviewAction_->setText(tr("Back"));
         rescanAction_->setVisible(false);
@@ -659,7 +662,7 @@ void MainWindow::mountAndScan(const QString &devicePath) {
         if (process != mountProcess_) return;
 
         mountProcess_ = nullptr;
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         setMountInProgress(false);
         process->deleteLater();
 
@@ -771,7 +774,7 @@ void MainWindow::onScanFinished(EntryRef root) {
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
         if (!currentRoot_.valid()) {
@@ -791,7 +794,7 @@ void MainWindow::onScanFinished(EntryRef root) {
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         toolbar_->setVisible(false);
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
@@ -813,6 +816,12 @@ void MainWindow::onScanFinished(EntryRef root) {
     currentRoot_ = root;
     setCurrentEntry(kNoEntry);
     graphFocusDir_ = root;
+
+    // Only a scan that shows a result counts: a failed or stopped one leaves the list as it was.
+    AppSettings settings;
+    addRecentDirectory(settings, lastScanPath_);
+    // Overview may be open while the scan finishes, and it would keep showing the list from before.
+    welcomeWidget_->refreshRecentDirectories();
 
     dirListView_->setRoot(entryStore_, nameStore_, root);
     graphWidget_->setStores(&entryStore_, &nameStore_);

@@ -198,6 +198,11 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     // Stat root to get its device.
     struct stat rootSt{};
     if (stat(rootPath.c_str(), &rootSt) != 0) return kNoEntry;
+    // A root the workers can't open (no read permission, or not a directory) would come back as a valid,
+    // empty tree, indistinguishable from an empty directory. Fail the scan instead, like continueScan().
+    const int rootFd = open(rootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFd < 0) return kNoEntry;
+    close(rootFd);
     rootDev_ = rootSt.st_dev;
 
     // Create root entry.

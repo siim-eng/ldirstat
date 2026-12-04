@@ -10,6 +10,14 @@ When you open LDirStat, the welcome screen gives you a few quick ways to begin:
 - **Open Root** scans the main filesystem starting at `/`
 - **Open Other Directory...** lets you choose any folder
 
+**Recent Directories** shows the last 8 directories you scanned, newest first. Scanning a directory again moves it to the top, so each directory is listed once. A scan that you stop, or that fails, is not added. Your home folder and `/` are not listed, because **Open Home** and **Open Root** are always there.
+
+- Click an entry to scan that directory again
+- Right-click an entry to remove it, or to clear the whole list
+- If a directory can't be found, for example because its drive is unplugged, LDirStat asks whether to remove it from the list
+
+The list is saved in `~/.config/LDirStat/LDirStat.conf`.
+
 Below that is a list of available filesystems and devices.
 
 - Click a mounted filesystem to scan it

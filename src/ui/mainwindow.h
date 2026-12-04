@@ -83,7 +83,7 @@ private:
         ContinueMountPoint,
     };
 
-    void refreshWelcomeVolumes();
+    void refreshWelcomeScreen();
     void setMountInProgress(bool inProgress, const QString &status = {});
     bool isGraphPageVisible() const;
     bool shouldForwardDirListArrowKey(QObject *watched, QEvent *event) const;

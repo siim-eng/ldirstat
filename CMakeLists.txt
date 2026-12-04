@@ -69,6 +69,7 @@ add_library(ldirstat_ui STATIC
     src/ui/modifiedtimehistogramdialog.cpp
     src/ui/packedtreemapwidget.cpp
     src/ui/rangeslider.cpp
+    src/ui/recentdirectories.cpp
     src/ui/scanprogresswidget.cpp
     src/ui/welcomewidget.cpp
 )
@@ -202,4 +203,9 @@ if(BUILD_TESTING)
     target_include_directories(filelist_tests PRIVATE third_party)
     target_link_libraries(filelist_tests PRIVATE ldirstat_core)
     add_test(NAME filelist_tests COMMAND filelist_tests)
+
+    add_executable(recentdirectories_tests tests/recentdirectories_tests.cpp)
+    target_include_directories(recentdirectories_tests PRIVATE third_party)
+    target_link_libraries(recentdirectories_tests PRIVATE ldirstat_ui)
+    add_test(NAME recentdirectories_tests COMMAND recentdirectories_tests)
 endif()
