@@ -40,20 +40,6 @@ QString formatCategorySize(uint64_t bytes) {
     return formatUnit(gb, "GB");
 }
 
-QString formatTypeLabel(FileType type) {
-    const char *displayName = FileCategorizer::displayNameForType(type);
-    if (!displayName) return QObject::tr("Unknown");
-
-    const std::string_view extension = FileCategorizer::extensionForType(type);
-    if (extension.empty()) {
-        if (type == FileType::VersionedSharedLibrary) return QObject::tr("%1 (.so.*)").arg(QLatin1String(displayName));
-        return QObject::tr(displayName);
-    }
-
-    const QString extensionText = QString::fromUtf8(extension.data(), static_cast<int>(extension.size()));
-    return QObject::tr(displayName) + QStringLiteral(" (.%1)").arg(extensionText);
-}
-
 QWidget *createColorSwatchWidget(const QColor &color, const QString &toolTip, QWidget *parent) {
     auto *container = new QWidget(parent);
     auto *layout = new QHBoxLayout(container);
@@ -153,12 +139,12 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
                   [](const FileCategoryCounter::TypeItem &lhs, const FileCategoryCounter::TypeItem &rhs) {
             if (lhs.totalSize != rhs.totalSize) return lhs.totalSize > rhs.totalSize;
 
-            return formatTypeLabel(lhs.type) < formatTypeLabel(rhs.type);
+            return formatFileTypeLabel(lhs.type) < formatFileTypeLabel(rhs.type);
         });
 
         for (const FileCategoryCounter::TypeItem &typeItem : childItems) {
             auto *typeRow = new QTreeWidgetItem(categoryItem);
-            populateStatsRow(typeRow, formatTypeLabel(typeItem.type), typeItem.count, typeItem.totalSize);
+            populateStatsRow(typeRow, formatFileTypeLabel(typeItem.type), typeItem.count, typeItem.totalSize);
         }
     }
 

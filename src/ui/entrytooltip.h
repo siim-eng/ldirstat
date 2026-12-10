@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QHash>
+#include <QObject>
 #include <QString>
 #include <QTimeZone>
 
@@ -47,6 +48,21 @@ inline QString formatSizePrecise(uint64_t bytes) {
 inline QString formatModifiedMinutes(uint32_t packedMinutes) {
     const qint64 seconds = static_cast<qint64>(packedMinutes) * 60;
     return QDateTime::fromSecsSinceEpoch(seconds, QTimeZone::systemTimeZone()).toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+}
+
+// "MPEG-4 video (.mp4)", "Versioned shared library (.so.*)", "Executable".
+inline QString formatFileTypeLabel(FileType type) {
+    const char *displayName = FileCategorizer::displayNameForType(type);
+    if (!displayName) return QObject::tr("Unknown");
+
+    const std::string_view extension = FileCategorizer::extensionForType(type);
+    if (extension.empty()) {
+        if (type == FileType::VersionedSharedLibrary) return QObject::tr("%1 (.so.*)").arg(QLatin1String(displayName));
+        return QObject::tr(displayName);
+    }
+
+    const QString extensionText = QString::fromUtf8(extension.data(), static_cast<int>(extension.size()));
+    return QObject::tr(displayName) + QStringLiteral(" (.%1)").arg(extensionText);
 }
 
 // ls-style permission bits, e.g. "rwxr-x---", with setuid/setgid/sticky as s/S and t/T.

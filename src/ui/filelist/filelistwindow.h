@@ -5,27 +5,33 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "direntry.h"
 #include "filelist/fileindex.h"
 #include "filelist/filequery.h"
 #include "filelist/filequeryrunner.h"
+#include "filelistfilters.h"
 #include "filelistsnapshot.h"
 
 class QAction;
 class QCheckBox;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QProgressBar;
 class QTableView;
 class QTimer;
+class QToolButton;
 
 namespace ldirstat {
 
 class FileListHub;
 class FileListModel;
+class FileTypePicker;
 
-// Non-modal "File List" window: every file under one directory, with a search field and sortable columns.
+// Non-modal "File List" window: every file under one directory, with a search field, Type and Modified filters
+// and sortable columns. The filters are typed values next to the path text, never words in the search field.
 // Filtering and sorting run on the hub's workers; only the result of the newest job is published, as one
 // FileListSnapshot (rows, "Best name matches" strip, highlight query and sort indicator together).
 // A top-level window without a parent; Ctrl+F focuses the search field, Escape closes the window.
@@ -56,6 +62,15 @@ private:
     void showContextMenu(QPoint pos);
     // force: run even when the parsed query equals the last applied one.
     void applyQuery(bool force);
+    // Each applies at once, together with pending search text.
+    void setTypeFilter(TypeFilter filter);
+    void setModifiedFilter(ModifiedPreset preset, std::optional<ModifiedTimeRange> range);
+    void buildTypeMenu();
+    void buildModifiedMenu();
+    // Before the Type menu opens: counts the files under the root on first use (as File Category Statistics).
+    void prepareTypeMenu();
+    void editModifiedRange();
+    void updateFilterButtons();
     void startFilter();
     void startSort();
     // A request for the window's index, root and latest sort, cancelled by `ticket`.
@@ -75,6 +90,11 @@ private:
     QLabel *rootLabel_ = nullptr;
     FileListModel *model_ = nullptr;
     QLineEdit *searchEdit_ = nullptr;
+    QToolButton *typeButton_ = nullptr;
+    QMenu *typeMenu_ = nullptr;
+    FileTypePicker *typePicker_ = nullptr;
+    QToolButton *modifiedButton_ = nullptr;
+    QMenu *modifiedMenu_ = nullptr;
     QCheckBox *rankCheck_ = nullptr; // "Best name matches": QueryRequest::rankMatches
     QLabel *diagnosticLabel_ = nullptr;
     QTableView *table_ = nullptr;
@@ -93,7 +113,10 @@ private:
     // A finished filter whose sort spec went stale while it ran: sorted again before it is published.
     std::shared_ptr<const FileListSnapshot> pendingSnapshot_;
     FileQuery query_; // the last applied query
-    SortSpec sort_;   // the latest requested order (Size descending); the header shows the published one
+    TypeFilter typeFilter_;
+    ModifiedPreset modifiedPreset_ = ModifiedPreset::Any; // how modifiedTime_ was picked, for its label
+    std::optional<ModifiedTimeRange> modifiedTime_;
+    SortSpec sort_; // the latest requested order (Size descending); the header shows the published one
     uint32_t totalFiles_ = 0;
 
     // Bumped by every new filter or sort, by cancelJobs() and on close. Jobs hold a pointer to it, so the

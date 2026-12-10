@@ -59,10 +59,13 @@ add_library(ldirstat_ui STATIC
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
     src/ui/filelist/filelistdelegate.cpp
+    src/ui/filelist/filelistfilters.cpp
     src/ui/filelist/filelisthub.cpp
     src/ui/filelist/filelistmodel.cpp
     src/ui/filelist/filelistsnapshot.cpp
     src/ui/filelist/filelistwindow.cpp
+    src/ui/filelist/filetypepicker.cpp
+    src/ui/filelist/modifiedrangedialog.cpp
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
@@ -208,4 +211,9 @@ if(BUILD_TESTING)
     target_include_directories(recentdirectories_tests PRIVATE third_party)
     target_link_libraries(recentdirectories_tests PRIVATE ldirstat_ui)
     add_test(NAME recentdirectories_tests COMMAND recentdirectories_tests)
+
+    add_executable(filelistfilters_tests tests/filelistfilters_tests.cpp)
+    target_include_directories(filelistfilters_tests PRIVATE third_party)
+    target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
+    add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
 endif()

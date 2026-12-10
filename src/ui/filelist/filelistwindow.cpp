@@ -4,9 +4,14 @@
 #include "filelistdelegate.h"
 #include "filelisthub.h"
 #include "filelistmodel.h"
+#include "filetypepicker.h"
+#include "modifiedrangedialog.h"
+#include "themecolors.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QCheckBox>
+#include <QDateTime>
 #include <QEvent>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -22,7 +27,9 @@
 #include <QSizePolicy>
 #include <QTableView>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
 #include <algorithm>
 #include <utility>
@@ -45,7 +52,8 @@ bool sameSort(SortSpec a, SortSpec b) {
     return a.key == b.key && a.descending == b.descending;
 }
 
-bool sameTerms(const FileQuery &a, const FileQuery &b) {
+bool sameQuery(const FileQuery &a, const FileQuery &b) {
+    if (a.typeFilter != b.typeFilter || a.modifiedTime != b.modifiedTime) return false;
     return std::equal(a.terms.begin(), a.terms.end(), b.terms.begin(), b.terms.end(), [](const QueryTerm &x, const QueryTerm &y) {
         return x.kind == y.kind && x.text == y.text;
     });
@@ -97,6 +105,17 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
     searchEdit_->setClearButtonEnabled(true);
     searchEdit_->setPlaceholderText(tr("Search paths (all words must match)"));
     searchLayout->addWidget(searchEdit_, 1);
+    typeButton_ = new QToolButton(this);
+    modifiedButton_ = new QToolButton(this);
+    for (QToolButton *button : {typeButton_, modifiedButton_}) {
+        button->setPopupMode(QToolButton::InstantPopup);
+        button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        button->setIconSize(QSize(12, 12));
+        searchLayout->addWidget(button);
+    }
+    buildTypeMenu();
+    buildModifiedMenu();
+    updateFilterButtons();
     rankCheck_ = new QCheckBox(tr("Best name matches"), this);
     rankCheck_->setChecked(true);
     rankCheck_->setToolTip(tr("Show the files whose names match best above the list"));
@@ -260,6 +279,11 @@ void FileListWindow::detachFromHub() {
     hub_ = nullptr;
     ready_ = false;
     debounceTimer_->stop();
+    // The Type menu counts files in the stores: no more of it once detached.
+    typeMenu_->hide();
+    modifiedMenu_->hide();
+    typeButton_->setEnabled(false);
+    modifiedButton_->setEnabled(false);
     stopBusy();
     model_->clear();
     index_.reset();
@@ -329,10 +353,152 @@ void FileListWindow::applyQuery(bool force) {
         diagnosticLabel_->setVisible(true);
     }
 
-    if (!force && queryApplied_ && sameTerms(parsed.query, query_)) return;
+    parsed.query.typeFilter = typeFilter_;
+    parsed.query.modifiedTime = modifiedTime_;
+
+    if (!force && queryApplied_ && sameQuery(parsed.query, query_)) return;
     query_ = std::move(parsed.query);
     queryApplied_ = true;
     startFilter();
+}
+
+void FileListWindow::setTypeFilter(TypeFilter filter) {
+    typeFilter_ = filter;
+    updateFilterButtons();
+    debounceTimer_->stop();
+    applyQuery(false);
+}
+
+void FileListWindow::setModifiedFilter(ModifiedPreset preset, std::optional<ModifiedTimeRange> range) {
+    modifiedPreset_ = range ? preset : ModifiedPreset::Any;
+    modifiedTime_ = range;
+    updateFilterButtons();
+    debounceTimer_->stop();
+    applyQuery(false);
+}
+
+void FileListWindow::buildTypeMenu() {
+    typeMenu_ = new QMenu(typeButton_);
+    typePicker_ = new FileTypePicker(nullptr);
+    auto *pickerAction = new QWidgetAction(typeMenu_);
+    pickerAction->setDefaultWidget(typePicker_); // owns the picker
+    typeMenu_->addAction(pickerAction);
+    typeButton_->setMenu(typeMenu_);
+
+    connect(typeMenu_, &QMenu::aboutToShow, this, &FileListWindow::prepareTypeMenu);
+    connect(typePicker_, &FileTypePicker::picked, this, [this](TypeFilter filter) {
+        typeMenu_->hide();
+        setTypeFilter(filter);
+    });
+    auto *clear = new QShortcut(QKeySequence(Qt::Key_Delete), typeButton_, this, [this]() { setTypeFilter(TypeFilter::none()); });
+    clear->setContext(Qt::WidgetShortcut);
+}
+
+void FileListWindow::prepareTypeMenu() {
+    if (!typePicker_->hasCounts() && hub_) {
+        FileCategoryCounter counter(hub_->entries());
+        counter.countTree(root_);
+        typePicker_->setCounts(counter.items(), counter.typeItems(), ThemeColors::fromPalette(palette()));
+    }
+    typePicker_->reset(typeFilter_);
+}
+
+void FileListWindow::buildModifiedMenu() {
+    modifiedMenu_ = new QMenu(modifiedButton_);
+    modifiedMenu_->setToolTipsVisible(true);
+    auto *group = new QActionGroup(modifiedMenu_);
+    const auto addPreset = [this, group](ModifiedPreset preset) {
+        QAction *action = modifiedMenu_->addAction(modifiedPresetLabel(preset));
+        action->setCheckable(true);
+        action->setData(static_cast<int>(preset));
+        group->addAction(action);
+        connect(action, &QAction::triggered, this, [this, preset]() {
+            if (preset != ModifiedPreset::Custom) {
+                setModifiedFilter(preset, modifiedPresetRange(preset, QDateTime::currentDateTime()));
+                return;
+            }
+            // After the menu has closed and the button is released.
+            QMetaObject::invokeMethod(this, &FileListWindow::editModifiedRange, Qt::QueuedConnection);
+        });
+    };
+    addPreset(ModifiedPreset::Any);
+    modifiedMenu_->addSeparator();
+    for (const ModifiedPreset preset :
+         {ModifiedPreset::Today, ModifiedPreset::Last7Days, ModifiedPreset::Last30Days, ModifiedPreset::Last12Months})
+        addPreset(preset);
+    modifiedMenu_->addSeparator();
+    for (const ModifiedPreset preset :
+         {ModifiedPreset::OlderThan1Year, ModifiedPreset::OlderThan2Years, ModifiedPreset::OlderThan5Years})
+        addPreset(preset);
+    modifiedMenu_->addSeparator();
+    addPreset(ModifiedPreset::Custom);
+    modifiedButton_->setMenu(modifiedMenu_);
+
+    // Checks the current choice; the tooltips show the range each preset would pick now.
+    connect(modifiedMenu_, &QMenu::aboutToShow, this, [this]() {
+        const QDateTime now = QDateTime::currentDateTime();
+        for (QAction *action : modifiedMenu_->actions()) {
+            if (action->isSeparator()) continue;
+            const auto preset = static_cast<ModifiedPreset>(action->data().toInt());
+            action->setChecked(preset == modifiedPreset_);
+            if (const std::optional<ModifiedTimeRange> range = modifiedPresetRange(preset, now))
+                action->setToolTip(describeModifiedRange(*range));
+            else if (preset == ModifiedPreset::Custom)
+                action->setToolTip(tr("Pick the first and the last minute"));
+            else
+                action->setToolTip(tr("No time filter"));
+        }
+    });
+    auto *clear = new QShortcut(QKeySequence(Qt::Key_Delete), modifiedButton_, this, [this]() {
+        setModifiedFilter(ModifiedPreset::Any, std::nullopt);
+    });
+    clear->setContext(Qt::WidgetShortcut);
+}
+
+void FileListWindow::editModifiedRange() {
+    if (!hub_) return;
+    ModifiedRangeDialog dialog(modifiedTime_, this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    setModifiedFilter(ModifiedPreset::Custom, dialog.range());
+}
+
+void FileListWindow::updateFilterButtons() {
+    const QColor border = palette().color(QPalette::Mid);
+    const ThemeColors colors = ThemeColors::fromPalette(palette());
+    const QString clearHint = tr("Delete clears the filter.");
+    switch (typeFilter_.kind) {
+    case TypeFilter::Kind::None:
+        typeButton_->setText(tr("Type: Any"));
+        typeButton_->setIcon({});
+        typeButton_->setToolTip(tr("Show only the regular files of one category or file type"));
+        break;
+    case TypeFilter::Kind::Category: {
+        const QString category = QString::fromUtf8(FileCategorizer::displayCategoryName(typeFilter_.category));
+        typeButton_->setText(tr("Type: %1").arg(category));
+        typeButton_->setIcon(colorSwatchIcon(colors.colorForFileCategory(typeFilter_.category), border, devicePixelRatioF()));
+        typeButton_->setToolTip(tr("Regular files of every type in the %1 category\n%2").arg(category, clearHint));
+        break;
+    }
+    case TypeFilter::Kind::FileType: {
+        const FileCategory categoryId = FileCategorizer::categoryForType(typeFilter_.fileType);
+        const QString category = QString::fromUtf8(FileCategorizer::displayCategoryName(categoryId));
+        const QString type = formatFileTypeLabel(typeFilter_.fileType);
+        typeButton_->setText(tr("Type: %1").arg(type));
+        typeButton_->setIcon(colorSwatchIcon(colors.colorForFileCategory(categoryId), border, devicePixelRatioF()));
+        typeButton_->setToolTip(tr("Regular files of type %1 (%2 category)\n%3").arg(type, category, clearHint));
+        break;
+    }
+    }
+
+    if (!modifiedTime_) {
+        modifiedButton_->setText(tr("Modified: %1").arg(modifiedPresetLabel(ModifiedPreset::Any)));
+        modifiedButton_->setToolTip(tr("Show only the regular files modified in a time range"));
+        return;
+    }
+    const QString label =
+        modifiedPreset_ == ModifiedPreset::Custom ? formatModifiedRange(*modifiedTime_) : modifiedPresetLabel(modifiedPreset_);
+    modifiedButton_->setText(tr("Modified: %1").arg(label));
+    modifiedButton_->setToolTip(tr("%1 (regular files only)\n%2").arg(describeModifiedRange(*modifiedTime_), clearHint));
 }
 
 void FileListWindow::startFilter() {
