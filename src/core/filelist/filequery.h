@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,7 +14,40 @@ constexpr char foldAscii(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-// One ANDed term of a query. New kinds (regex, size:, mtime:, ext:, ...) get their own Kind and fields.
+enum class FileCategory : uint16_t;
+enum class FileType : uint16_t;
+
+// Optional classification constraint: at most one FileCategory or one FileType per query.
+// Matches regular files only (DirEntry::isFile()), matching FileCategoryCounter totals.
+struct TypeFilter {
+    enum class Kind : uint8_t {
+        None,
+        Category,
+        FileType,
+    };
+
+    Kind kind = Kind::None;
+    FileCategory category{};
+    FileType fileType{};
+
+    static constexpr TypeFilter none() { return {}; }
+    static constexpr TypeFilter byCategory(FileCategory cat) { return {Kind::Category, cat, {}}; }
+    static constexpr TypeFilter byType(FileType type) { return {Kind::FileType, {}, type}; }
+
+    constexpr bool active() const { return kind != Kind::None; }
+    bool operator==(const TypeFilter &other) const = default;
+};
+
+// Closed inclusive range [minMinutes, maxMinutes] in Unix epoch minutes (DirEntry::modifiedMinutes()).
+// Matches regular files only; entries with unknown modified time (0) never match.
+struct ModifiedTimeRange {
+    uint32_t minMinutes = 0;
+    uint32_t maxMinutes = 0;
+
+    bool operator==(const ModifiedTimeRange &other) const = default;
+};
+
+// One ANDed path-text term of a query. Structured metadata constraints live directly on FileQuery.
 struct QueryTerm {
     enum class Kind : uint8_t {
         Text, // `text` is a substring of the folded path relative to the root, file name included
@@ -41,10 +75,14 @@ struct QueryDiagnostic {
 inline constexpr size_t kMaxTextTerms = 8;
 
 struct FileQuery {
-    std::vector<QueryTerm> terms; // all must match
+    std::vector<QueryTerm> terms;                  // all text terms must match
+    TypeFilter typeFilter;                         // optional category or file-type constraint
+    std::optional<ModifiedTimeRange> modifiedTime; // optional inclusive [minMinutes, maxMinutes] constraint
 
-    bool empty() const { return terms.empty(); }
-    // False: the runner can skip names and paths entirely.
+    bool hasText() const { return !terms.empty(); }
+    bool hasEntryFilter() const { return typeFilter.active() || modifiedTime.has_value(); }
+    bool empty() const { return !hasText() && !hasEntryFilter(); }
+    // False: the runner can skip NameStore and directory path construction entirely.
     bool needsNames() const;
 };
 

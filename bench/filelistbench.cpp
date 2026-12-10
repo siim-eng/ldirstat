@@ -14,9 +14,10 @@
 // count and times selectStrip on the result.
 //
 // Narrowing flags for quick before/after comparisons (bench/abcompare.sh, docs/agent-tooling.md); the
-// defaults run everything:
-//   --only LIST       comma-separated sections: index, filter, strip, sort, latency. "strip" times only
+// defaults run index, filter, sort and latency:
+//   --only LIST       comma-separated sections: index, filter, meta, strip, sort, latency. "strip" times only
 //                     selectStrip (needs --rank); "filter" with --rank also times selectStrip, as before.
+//                     "meta" (opt-in) times category, file-type, modified-time and combined filters.
 //   --checks MODE     on, off or both (default): time only the run with or without cancel checks.
 //   --sort-keys LIST  comma-separated subset of size, mtime, links, name, owner, group, perms, folder
 //                     (default: size, mtime, links, name). "folder" also times the Folder sort after a
@@ -48,6 +49,7 @@
 #include <sys/stat.h>
 
 #include "direntrystore.h"
+#include "filecategorizer.h"
 #include "filelist/fileindex.h"
 #include "filelist/filequery.h"
 #include "filelist/filequeryrunner.h"
@@ -76,6 +78,7 @@ struct Options {
     bool runs(std::string_view section) const {
         return only.empty() || std::find(only.begin(), only.end(), section) != only.end();
     }
+    bool runsExplicit(std::string_view section) const { return std::find(only.begin(), only.end(), section) != only.end(); }
     bool sorts(SortKey key) const { return std::find(sortKeys.begin(), sortKeys.end(), key) != sortKeys.end(); }
 };
 
@@ -239,8 +242,10 @@ void generate(Synthetic &tree, const Options &options) {
                 queue.push_back(sub);
             } else {
                 --filesLeft;
-                ref = addEntry(dirRef[d], EntryType::File, randomName(true));
+                const std::string_view fileName = randomName(true);
+                ref = addEntry(dirRef[d], EntryType::File, fileName);
                 DirEntry &entry = tree.entries[ref];
+                entry.fileType = FileCategorizer::categorize(fileName);
                 const auto blocks = static_cast<uint64_t>(lognormal(rng) / 4096.0) + 1;
                 entry.allocatedSize = blocks * 4096;
                 entry.apparentSize = entry.allocatedSize;
@@ -490,7 +495,7 @@ int main(int argc, char **argv) {
         else if (arg == "--only" && i + 1 < argc) {
             options.only = splitList(argv[++i]);
             for (const std::string &section : options.only) {
-                if (section != "index" && section != "filter" && section != "strip" && section != "sort"
+                if (section != "index" && section != "filter" && section != "meta" && section != "strip" && section != "sort"
                     && section != "latency") {
                     std::fprintf(stderr, "--only: unknown section '%s'\n", section.c_str());
                     return 2;
@@ -537,7 +542,7 @@ int main(int argc, char **argv) {
         else {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
-                         "index,filter,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
+                         "index,filter,meta,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
                          "[--sort-keys size,mtime,links,name,owner,group,perms,folder] [--no-std-sort]\n");
             return 2;
         }
@@ -629,6 +634,45 @@ int main(int argc, char **argv) {
         }
     }
     std::printf("\n");
+
+    if (options.runsExplicit("meta")) {
+        struct MetaCase {
+            const char *label = nullptr;
+            FileQuery query;
+        };
+        auto makeCase =
+            [](const char *label, std::string_view text, TypeFilter tf, std::optional<ModifiedTimeRange> mtime = std::nullopt) {
+            FileQuery q = parseFileQuery(text).query;
+            q.typeFilter = tf;
+            q.modifiedTime = mtime;
+            return MetaCase{label, std::move(q)};
+        };
+        const ModifiedTimeRange tenPercent{21'000'000, 21'900'000};
+        const std::vector<MetaCase> cases{
+            makeCase("category:document", "", TypeFilter::byCategory(FileCategory::Document)),
+            makeCase("type:iso", "", TypeFilter::byType(FileType::ExtIso)),
+            makeCase("mtime:10%", "", TypeFilter::none(), tenPercent),
+            makeCase("category:source + mtime:10%", "", TypeFilter::byCategory(FileCategory::Source), tenPercent),
+            makeCase("node_modules + category:source", "node_modules", TypeFilter::byCategory(FileCategory::Source)),
+            makeCase("a + mtime:10%", "a", TypeFilter::none(), tenPercent),
+        };
+        for (const MetaCase &mc : cases) {
+            for (const int threads : {1, options.threads}) {
+                size_t rows = 0;
+                MatchRanking ranking;
+                char title[128];
+                std::snprintf(title, sizeof(title), "meta '%s' threads=%d", mc.label, threads);
+                measureOffOn(title, options, [&](CancelTicket cancel) {
+                    QueryResult result = runFileQuery(request(&mc.query, threads, {SortKey::None, false}, cancel));
+                    rows = result.rows.size();
+                    ranking = std::move(result.ranking);
+                });
+                std::printf("  rows %zu\n", rows);
+                if (options.rank) std::printf("  name hits %zu\n", ranking.nameHits.size());
+            }
+        }
+        std::printf("\n");
+    }
 
     // Sorts over every file (the empty query), the worst case.
     std::vector<uint32_t> all(index->fileCount());

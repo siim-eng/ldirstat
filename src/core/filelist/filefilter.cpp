@@ -1,5 +1,6 @@
 #include "filefilter.h"
 
+#include "filecategorizer.h"
 #include "fileparallel.h"
 
 #include <algorithm>
@@ -16,12 +17,54 @@ constexpr uint32_t kChunksPerThread = 4;
 
 struct TextNeedles {
     std::array<std::string_view, kMaxTextTerms> needles{};
-    std::array<NameTerm, kMaxTextTerms> terms{}; // the same needles, for ranked queries
+    std::array<NameTerm, kMaxTextTerms> terms{}; // pre-parsed NameTerms for ranked queries
     uint32_t count = 0;
     uint32_t allMask = 0;
 };
 
-// Chunks cover consecutive directory ranges. Joining them in chunk order preserves preorder.
+constexpr bool hasTerm(uint32_t mask, uint32_t t) {
+    return (mask & (1u << t)) != 0;
+}
+
+// Per-entry metadata predicate. Regular files only when active, matching the statistics counters.
+struct EntryFilter {
+    TypeFilter typeFilter;
+    bool hasModifiedTime = false;
+    bool matchesNothing = false;
+    uint32_t minMinutes = 1;
+    uint32_t maxMinutes = 0;
+
+    static EntryFilter fromQuery(const FileQuery *query) {
+        EntryFilter filter;
+        if (query == nullptr) return filter;
+        filter.typeFilter = query->typeFilter;
+        if (query->modifiedTime.has_value()) {
+            filter.hasModifiedTime = true;
+            filter.minMinutes = std::max<uint32_t>(query->modifiedTime->minMinutes, 1u);
+            filter.maxMinutes = query->modifiedTime->maxMinutes;
+            filter.matchesNothing = filter.minMinutes > filter.maxMinutes;
+        }
+        return filter;
+    }
+
+    bool active() const { return typeFilter.active() || hasModifiedTime; }
+
+    bool matches(const DirEntry &entry) const {
+        if (!entry.isFile()) return false;
+        if (hasModifiedTime) {
+            const uint32_t minutes = entry.modifiedMinutes();
+            if (minutes < minMinutes || minutes > maxMinutes) return false;
+        }
+        switch (typeFilter.kind) {
+        case TypeFilter::Kind::None: return true;
+        case TypeFilter::Kind::Category: return FileCategorizer::categoryForType(entry.fileType) == typeFilter.category;
+        case TypeFilter::Kind::FileType: return entry.fileType == typeFilter.fileType;
+        }
+        return false;
+    }
+};
+
+// Chunks cover consecutive directory or file ranges. Joining them in chunk order preserves preorder.
 // Ranked queries also record name hits. The join counts folder-only matches from the remaining rows.
 struct ChunkMatches {
     std::vector<uint32_t> rows;
@@ -36,16 +79,34 @@ struct FilterJob {
     const NameStore &names;
     uint32_t rootDir = 0;
     TextNeedles text;
+    EntryFilter entryFilter;
 };
 
-// Walks directories in preorder. Each child inherits the terms found in the parent path,
-// so only newly appended bytes and matches crossing that boundary need a search.
-template<bool kCancellable, bool kRank> class FilterWorker {
+template<bool kCancellable>
+bool appendMatchingEntries(const FileIndex &index,
+                           const DirEntryStore &entries,
+                           const EntryFilter &filter,
+                           uint32_t begin,
+                           uint32_t end,
+                           std::vector<uint32_t> &out,
+                           CancelPoll<kCancellable> &poll) {
+    const std::span<const EntryRef> files = index.fileRefs();
+    return forEachPolledSlice<kCancellable>(begin, end, poll, [&](uint32_t sliceBegin, uint32_t sliceEnd) {
+        for (uint32_t f = sliceBegin; f < sliceEnd; ++f) {
+            if (filter.matches(entries[files[f]])) out.push_back(f);
+        }
+    });
+}
+
+// Walks directories in preorder when text terms exist. Each child inherits the terms found in the parent
+// path, so only newly appended bytes and matches crossing that boundary need a search.
+template<bool kCancellable, bool kRank> class PathFilterWorker {
 public:
-    FilterWorker(const FilterJob &job, CancelTicket cancel)
+    PathFilterWorker(const FilterJob &job, CancelTicket cancel)
         : job_(job),
           dirs_(job.index.dirRows()),
-          poll_(cancel) {
+          poll_(cancel),
+          filterEntries_(job.entryFilter.active()) {
         path_.resize(4096);
     }
 
@@ -74,7 +135,7 @@ private:
         uint32_t mask;    // bit t: term t occurs in that path; children inherit every set bit
     };
 
-    // A matching directory path qualifies every file below it. Ranking still needs each file's name.
+    // A matching directory path qualifies every file below it for text. Ranking still needs each file's name.
     static constexpr bool kEmitWholeSubtrees = !kRank;
 
     // Scan the root's files or rebuild ancestors. A fully matched ancestor lets an unranked chunk emit its rows in bulk.
@@ -123,15 +184,21 @@ private:
     // Emit the part of dir's subtree still in this chunk. next_ may already be inside the subtree.
     bool emitSubtree(uint32_t dir) {
         const uint32_t stop = std::min(dirs_[dir].dirEnd, chunkEnd_);
-        if (!appendRowRange(out_.rows, dirs_[next_].fileBegin, job_.index.fileBeginOf(stop), poll_)) return false;
+        const uint32_t fileBegin = dirs_[next_].fileBegin;
+        const uint32_t fileEnd = job_.index.fileBeginOf(stop);
+        const bool ok =
+            filterEntries_
+                ? appendMatchingEntries(job_.index, job_.entries, job_.entryFilter, fileBegin, fileEnd, out_.rows, poll_)
+                : appendRowRange(out_.rows, fileBegin, fileEnd, poll_);
+        if (!ok) return false;
         next_ = stop;
         return true;
     }
 
-    std::string_view nameOf(EntryRef ref) const { return job_.names.getUnlocked(job_.entries[ref].name); }
+    std::string_view nameOf(const DirEntry &entry) const { return job_.names.getUnlocked(entry.name); }
 
     // Writes "/" + fold(name) at pathLen ("/" is left out directly below the root). Returns the new length.
-    uint32_t appendName(uint32_t pathLen, std::string_view name) {
+    __attribute__((always_inline)) uint32_t appendName(uint32_t pathLen, std::string_view name) {
         const size_t needed = size_t(pathLen) + 1 + name.size();
         if (needed > path_.size()) path_.resize(std::max(needed, path_.size() * 2));
         char *out = path_.data() + pathLen;
@@ -141,28 +208,27 @@ private:
         return static_cast<uint32_t>(out - path_.data());
     }
 
-    // A new match can start up to (term length - 1) bytes before the appended text.
-    std::string_view window(uint32_t t, uint32_t pathLen, uint32_t newLen) const {
-        const auto back = static_cast<uint32_t>(job_.text.needles[t].size() - 1);
-        const uint32_t start = pathLen > back ? pathLen - back : 0;
-        return {path_.data() + start, newLen - start};
+    // Whether term t, absent from path_[0, oldLen), occurs in path_[0, newLen). A new occurrence must
+    // overlap the appended bytes, so it starts at most (needle length - 1) bytes before oldLen.
+    __attribute__((always_inline)) bool foundInAppended(uint32_t t, uint32_t oldLen, uint32_t newLen) const {
+        const std::string_view needle = job_.text.needles[t];
+        const auto back = static_cast<uint32_t>(needle.size() - 1);
+        const uint32_t start = oldLen > back ? oldLen - back : 0;
+        return std::string_view(path_.data() + start, newLen - start).find(needle) != std::string_view::npos;
     }
 
     Frame enterDir(uint32_t dirIdx, const Frame &parent) {
-        const uint32_t newLen = appendName(parent.pathLen, nameOf(job_.index.dirRef(dirIdx)));
+        const uint32_t newLen = appendName(parent.pathLen, nameOf(job_.entries[job_.index.dirRef(dirIdx)]));
         uint32_t mask = parent.mask;
         for (uint32_t t = 0; t < job_.text.count; ++t) {
-            const uint32_t bit = 1u << t;
-            if ((mask & bit) == 0 && window(t, parent.pathLen, newLen).find(job_.text.needles[t]) != std::string_view::npos)
-                mask |= bit;
+            if (!hasTerm(mask, t) && foundInAppended(t, parent.pathLen, newLen)) mask |= 1u << t;
         }
         return {dirIdx, newLen, mask};
     }
 
-    bool fileMatches(const Frame &dir, uint32_t newLen) const {
+    __attribute__((always_inline)) bool fileMatches(const Frame &dir, uint32_t newLen) const {
         for (uint32_t t = 0; t < job_.text.count; ++t) {
-            if ((dir.mask & (1u << t)) != 0) continue;
-            if (window(t, dir.pathLen, newLen).find(job_.text.needles[t]) == std::string_view::npos) return false;
+            if (!hasTerm(dir.mask, t) && !foundInAppended(t, dir.pathLen, newLen)) return false;
         }
         return true;
     }
@@ -173,7 +239,9 @@ private:
             const uint32_t sliceEnd = (!kCancellable || end - f <= kCancelCheckInterval) ? end : f + kCancelCheckInterval;
             if (poll_.charge(sliceEnd - f)) return false;
             for (; f < sliceEnd; ++f) {
-                const uint32_t newLen = appendName(dir.pathLen, nameOf(files[f]));
+                const DirEntry &entry = job_.entries[files[f]];
+                if (filterEntries_ && !job_.entryFilter.matches(entry)) continue;
+                const uint32_t newLen = appendName(dir.pathLen, nameOf(entry));
                 if constexpr (kRank)
                     classifyFile(dir, newLen, f);
                 else if (fileMatches(dir, newLen))
@@ -190,13 +258,14 @@ private:
         uint32_t inName = 0;
         uint32_t exact = 0;
         for (uint32_t t = 0; t < job_.text.count; ++t) {
-            const uint32_t bit = 1u << t;
-            const TermHit::Kind kind = nameHit(job_.text.terms[t], path, nameStart).kind;
-            if (kind == TermHit::Kind::Exact) exact |= bit;
-            if (kind != TermHit::Kind::None)
-                inName |= bit;
-            else if ((dir.mask & bit) == 0 && !endsOnSeparator(t, dir.pathLen, newLen))
-                return;
+            const NameTerm &term = job_.text.terms[t];
+            const TermHit::Kind kind = nameHit(term, path, nameStart).kind;
+            if (kind == TermHit::Kind::None) {
+                if (!hasTerm(dir.mask, t) && !(term.trailingSlash() && foundInAppended(t, dir.pathLen, newLen))) return;
+                continue;
+            }
+            inName |= 1u << t;
+            if (kind == TermHit::Kind::Exact) exact |= 1u << t;
         }
         out_.rows.push_back(f);
         if (inName == 0) return;
@@ -206,14 +275,10 @@ private:
         ++out_.tierCount[static_cast<size_t>(tier)];
     }
 
-    bool endsOnSeparator(uint32_t t, uint32_t pathLen, uint32_t newLen) const {
-        return job_.text.terms[t].trailingSlash()
-               && window(t, pathLen, newLen).find(job_.text.needles[t]) != std::string_view::npos;
-    }
-
     const FilterJob &job_;
     std::span<const FileIndex::DirRow> dirs_;
     CancelPoll<kCancellable> poll_;
+    bool filterEntries_ = false;
     std::vector<char> path_;
     std::vector<Frame> stack_;
     std::vector<uint32_t> ancestors_;
@@ -291,6 +356,34 @@ bool joinChunks(std::vector<ChunkMatches> &chunks,
     return true;
 }
 
+// Flat parallel scan over [fileBegin, fileEnd) for metadata-only queries: skips directory walking and NameStore.
+template<bool kCancellable>
+bool filterEntriesOnly(const FilterJob &job,
+                       int requestedThreads,
+                       CancelTicket cancel,
+                       std::vector<uint32_t> &rows,
+                       CancelPoll<kCancellable> &poll) {
+    const FileIndex::DirRow &root = job.index.dir(job.rootDir);
+    const uint32_t fileBegin = root.fileBegin;
+    const uint32_t totalFiles = root.fileEnd - fileBegin;
+    if (totalFiles == 0) return true;
+
+    const uint32_t threads = workerCount(requestedThreads, totalFiles);
+    const auto chunkCount = static_cast<uint32_t>(std::min<uint64_t>(totalFiles, threads == 1 ? 1u : threads * kChunksPerThread));
+    std::vector<ChunkMatches> chunks(chunkCount);
+    const bool filtered = runTasks<kCancellable>(threads, chunkCount, cancel, [&](size_t c, uint32_t) {
+        const uint32_t begin = fileBegin + static_cast<uint32_t>((uint64_t(totalFiles) * c) / chunkCount);
+        const uint32_t end = fileBegin + static_cast<uint32_t>((uint64_t(totalFiles) * (c + 1)) / chunkCount);
+        std::vector<uint32_t> localRows;
+        localRows.reserve(end - begin);
+        CancelPoll<kCancellable> workerPoll(cancel);
+        if (!appendMatchingEntries(job.index, job.entries, job.entryFilter, begin, end, localRows, workerPoll)) return false;
+        chunks[c].rows = std::move(localRows);
+        return true;
+    });
+    return filtered && concatChunks(chunks, &ChunkMatches::rows, rows, poll);
+}
+
 TextNeedles textNeedlesOf(const FileQuery *query) {
     TextNeedles text;
     if (query == nullptr) return text;
@@ -310,17 +403,26 @@ bool runFilter(const QueryRequest &request, std::vector<uint32_t> &rows, MatchRa
     const FileIndex::DirRow &root = index.dir(request.rootDir);
     CancelPoll<kCancellable> poll(request.cancel);
 
-    const FilterJob job{index, *request.entries, *request.names, request.rootDir, textNeedlesOf(request.query)};
+    const FilterJob job{index,
+                        *request.entries,
+                        *request.names,
+                        request.rootDir,
+                        textNeedlesOf(request.query),
+                        EntryFilter::fromQuery(request.query)};
+    if (job.entryFilter.matchesNothing) return !poll.cancelled();
     if (job.text.count == 0) {
-        rows.reserve(root.fileEnd - root.fileBegin);
-        return appendRowRange(rows, root.fileBegin, root.fileEnd, poll);
+        if (!job.entryFilter.active()) {
+            rows.reserve(root.fileEnd - root.fileBegin);
+            return appendRowRange(rows, root.fileBegin, root.fileEnd, poll);
+        }
+        return filterEntriesOnly<kCancellable>(job, request.threadCount, request.cancel, rows, poll);
     }
 
     const uint64_t work = uint64_t(root.dirEnd - request.rootDir) + (root.fileEnd - root.fileBegin);
     const uint32_t threads = workerCount(request.threadCount, work);
     const std::vector<uint32_t> bounds = chunkBounds(index, request.rootDir, threads == 1 ? 1 : threads * kChunksPerThread);
     std::vector<ChunkMatches> chunks(bounds.size() - 1);
-    using Worker = FilterWorker<kCancellable, kRank>;
+    using Worker = PathFilterWorker<kCancellable, kRank>;
     const bool filtered = runTasks<kCancellable>(threads, chunks.size(), request.cancel, [&](uint32_t) {
         return Worker(job, request.cancel);
     }, [&](size_t c, Worker &worker) { return worker.filterChunk(bounds[c], bounds[c + 1], chunks[c]); });

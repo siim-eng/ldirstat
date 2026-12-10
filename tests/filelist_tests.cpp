@@ -22,11 +22,13 @@
 #include <sys/stat.h>
 
 #include "direntrystore.h"
+#include "filecategorizer.h"
 #include "filelist/fileindex.h"
 #include "filelist/filematch.h"
 #include "filelist/filequery.h"
 #include "filelist/filequeryrunner.h"
 #include "filelist/filestrip.h"
+#include "modifiedtimehistogram.h"
 #include "namestore.h"
 
 namespace {
@@ -82,6 +84,7 @@ struct Tree {
         entry.apparentSize = size;
         entry.setModifiedMinutes(minutes);
         entry.hardLinks = links;
+        if (type == EntryType::File) entry.fileType = FileCategorizer::categorize(name);
         return ref;
     }
 
@@ -135,16 +138,40 @@ std::set<std::string> matchPaths(const Tree &tree,
     return paths;
 }
 
-// Brute force: every file under rootDir whose full folded relative path contains every token.
+bool referenceMatchesEntry(const DirEntry &entry, const FileQuery &query) {
+    if (!query.hasEntryFilter()) return true;
+    if (!entry.isFile()) return false;
+    if (query.modifiedTime.has_value()) {
+        const uint32_t m = entry.modifiedMinutes();
+        if (m == 0 || m < query.modifiedTime->minMinutes || m > query.modifiedTime->maxMinutes) return false;
+    }
+    switch (query.typeFilter.kind) {
+    case TypeFilter::Kind::None: break;
+    case TypeFilter::Kind::Category:
+        if (FileCategorizer::categoryForType(entry.fileType) != query.typeFilter.category) return false;
+        break;
+    case TypeFilter::Kind::FileType:
+        if (entry.fileType != query.typeFilter.fileType) return false;
+        break;
+    }
+    return true;
+}
+
+// Brute force: every file under rootDir matching the entry filter and containing every text token in its folded relative path.
 std::vector<uint32_t> referenceFilter(const Tree &tree, const FileIndex &index, uint32_t rootDir, const FileQuery &query) {
     std::vector<uint32_t> rows;
     const FileIndex::RowRange range = index.rowsUnder(rootDir, ListMode::Files);
     for (uint32_t row = range.begin; row < range.end; ++row) {
-        const std::string path = folded(tree.relativePath(index.fileRef(row), index.dirRef(rootDir)));
-        const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const QueryTerm &term) {
-            return path.find(term.text) != std::string::npos;
-        });
-        if (all) rows.push_back(row);
+        const EntryRef ref = index.fileRef(row);
+        if (!referenceMatchesEntry(tree.entries[ref], query)) continue;
+        if (!query.terms.empty()) {
+            const std::string path = folded(tree.relativePath(ref, index.dirRef(rootDir)));
+            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const QueryTerm &term) {
+                return path.find(term.text) != std::string::npos;
+            });
+            if (!all) continue;
+        }
+        rows.push_back(row);
     }
     return rows;
 }
@@ -1090,6 +1117,34 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
         }
     }
 
+    SUBCASE("metadata filter") {
+        FileQuery metaQuery;
+        metaQuery.typeFilter = TypeFilter::byCategory(FileCategory::Video);
+        metaQuery.modifiedTime = ModifiedTimeRange{1, 15'000'000};
+        for (const int threads : {1, 4}) {
+            QueryRequest request = makeRequest(tree, *index, 0, &metaQuery, threads);
+            auto fullTime = std::chrono::microseconds::max();
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto start = Clock::now();
+                REQUIRE_FALSE(runFileQuery(request).cancelled);
+                fullTime = std::min(fullTime, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start));
+            }
+            bool sawCancel = false;
+            for (int attempt = 0; attempt < 8 && !sawCancel; ++attempt) {
+                const QueryResult result = runBumped([&](CancelTicket ticket) {
+                    request.cancel = ticket;
+                    return runFileQuery(request);
+                }, std::max(std::chrono::microseconds(50), fullTime / (5 + attempt)));
+                if (result.cancelled) {
+                    CHECK(result.rows.empty());
+                    sawCancel = true;
+                }
+                CHECK(processThreadCount() == threadsBefore);
+            }
+            CHECK(sawCancel);
+        }
+    }
+
     SUBCASE("sort") {
         for (const SortKey key : {SortKey::Name, SortKey::Size, SortKey::Folder}) {
             for (const int threads : {1, 4}) {
@@ -1626,4 +1681,528 @@ TEST_CASE("strip: shown only for mixed tiers that do not repeat the head of the 
     CHECK_FALSE(visible(".appimage", bySize));          // one T0 row
     CHECK_FALSE(visible("lib", bySize));                // T1 libraries are also the largest rows
     CHECK(visible("lib", {SortKey::Size, false}));      // ld.so.conf (T3, 10 B) leads ascending
+}
+
+TEST_CASE("filter: type and category parity with FileCategoryCounter, Unknown excludes non-regular entries") {
+    Tree tree("/classified");
+    const EntryRef sub = tree.dir(tree.root, "sub");
+    const EntryRef emptySub = tree.dir(tree.root, "empty");
+
+    // Representative extensions covering every category, plus special scanner-assigned types.
+    struct Sample {
+        EntryRef parent;
+        const char *name = nullptr;
+        uint64_t size = 0;
+        uint32_t links = 1;
+        std::optional<FileType> overrideType;
+    };
+    const std::vector<Sample> samples{
+        {tree.root, "archive.tar", 4096, 1, std::nullopt},
+        {sub, "bundle.zip", 8192, 2, std::nullopt},
+        {tree.root, "blob.zst", 1024, 1, std::nullopt},
+        {sub, "store.sqlite3", 16384, 1, std::nullopt},
+        {sub, "live.iso", 65536, 1, std::nullopt},
+        {tree.root, "notes.pdf", 2048, 1, std::nullopt},
+        {sub, "pkg.rpm", 32768, 1, std::nullopt},
+        {sub, "photo.png", 12288, 1, std::nullopt},
+        {tree.root, "draft.bak", 512, 1, std::nullopt},
+        {sub, "cached_blob", 4096, 1, FileType::Cache},
+        {tree.root, "libwidget.a", 24576, 1, std::nullopt},
+        {sub, "libcore.so.1.2.3", 20480, 1, std::nullopt},
+        {tree.root, "server.log", 4096, 1, std::nullopt},
+        {sub, "track.flac", 49152, 1, std::nullopt},
+        {sub, "unit.o", 4096, 1, std::nullopt},
+        {tree.root, "engine.cpp", 8192, 1, std::nullopt},
+        {sub, "clip.mp4", 131072, 1, std::nullopt},
+        {sub, "scene.mkv", 262144, 1, std::nullopt},
+        {tree.root, "runner.elf", 16384, 1, std::nullopt},
+        {sub, "daemon_bin", 28672, 1, FileType::Executable},
+        {tree.root, "README", 0, 1, std::nullopt},          // zero-byte Unknown regular file
+        {sub, "mystery.unlistedext", 777, 1, std::nullopt}, // Unknown regular file
+    };
+    for (const Sample &s : samples) {
+        const EntryRef ref = tree.file(s.parent, s.name, s.size, 120, s.links, EntryType::File);
+        if (s.overrideType) tree.entries[ref].fileType = *s.overrideType;
+    }
+
+    // Non-regular entries: even with a ".mp4" name or FileType::Unknown, they must never match any TypeFilter.
+    tree.file(tree.root, "link-to-clip.mp4", 4096, 120, 1, EntryType::Symlink);
+    tree.file(sub, "plain-symlink", 512, 120, 1, EntryType::Symlink);
+    tree.file(sub, "named-pipe", 0, 120, 1, EntryType::Other);
+    tree.add(sub, "unscanned-mnt", EntryType::MountPoint);
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 7);
+    REQUIRE(index);
+
+    // Query state helpers and classifyFileRow fast exit on metadata-only queries.
+    FileQuery metaOnly;
+    CHECK(metaOnly.empty());
+    CHECK_FALSE(metaOnly.hasEntryFilter());
+    metaOnly.typeFilter = TypeFilter::byCategory(FileCategory::Video);
+    CHECK_FALSE(metaOnly.empty());
+    CHECK_FALSE(metaOnly.hasText());
+    CHECK(metaOnly.hasEntryFilter());
+    CHECK_FALSE(metaOnly.needsNames());
+    std::array<TermHit, 2> hits{};
+    CHECK(classifyFileRow(metaOnly, "sub", "clip.mp4", hits) == MatchTier::ViaFolders);
+    CHECK(hits[0].kind == TermHit::Kind::None);
+
+    auto sumBytes = [&](const std::vector<uint32_t> &rows) {
+        uint64_t total = 0;
+        for (const uint32_t row : rows)
+            total += layoutSizeOf(tree.entries[index->fileRef(row)]);
+        return total;
+    };
+
+    FileCategoryCounter counter(tree.entries);
+    for (const EntryRef scopeRef : {tree.root, sub, emptySub}) {
+        const uint32_t scopeDir = *index->dirIndexOf(scopeRef);
+        counter.countTree(scopeRef);
+
+        for (size_t c = 0; c < FileCategorizer::kCategoryCount; ++c) {
+            const auto category = static_cast<FileCategory>(c);
+            FileQuery query;
+            query.typeFilter = TypeFilter::byCategory(category);
+            for (const int threads : {1, 4}) {
+                QueryRequest request = makeRequest(tree, *index, scopeDir, &query, threads);
+                request.rankMatches = true; // ignored when there are no text terms
+                const QueryResult result = runFileQuery(request);
+                REQUIRE_FALSE(result.cancelled);
+                REQUIRE_FALSE(result.invalid);
+                CHECK(result.ranking.empty());
+                CHECK(std::is_sorted(result.rows.begin(), result.rows.end()));
+                CHECK(result.rows.size() == counter.items()[c].count);
+                CHECK(sumBytes(result.rows) == counter.items()[c].totalSize);
+            }
+        }
+
+        for (size_t t = 0; t < FileCategorizer::kTypeCount; ++t) {
+            const auto fileType = static_cast<FileType>(t);
+            FileQuery query;
+            query.typeFilter = TypeFilter::byType(fileType);
+            const QueryResult result = runFileQuery(makeRequest(tree, *index, scopeDir, &query, 2));
+            REQUIRE_FALSE(result.cancelled);
+            REQUIRE_FALSE(result.invalid);
+            CHECK(result.rows.size() == counter.typeItems()[t].count);
+            CHECK(sumBytes(result.rows) == counter.typeItems()[t].totalSize);
+        }
+    }
+}
+
+TEST_CASE("filter: type and category combined with text, subtree skip, ranking, validation and cancellation") {
+    RandomTree tree(1200, 18000, 19);
+    // Assign diverse FileTypes across the random tree so every category, special type and Unknown is exercised.
+    static constexpr std::array<FileType, 10> kAssignedTypes{
+        FileType::Unknown,
+        FileType::Executable,
+        FileType::Cache,
+        FileType::VersionedSharedLibrary,
+        FileType::ExtCpp,
+        FileType::ExtH,
+        FileType::ExtMp4,
+        FileType::ExtMkv,
+        FileType::ExtPng,
+        FileType::ExtZip,
+    };
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    for (uint32_t row = 0; row < index->fileCount(); ++row) {
+        DirEntry &entry = tree.entries[index->fileRef(row)];
+        if (entry.isFile()) entry.fileType = kAssignedTypes[row % kAssignedTypes.size()];
+    }
+
+    const std::vector<TypeFilter> filters{
+        TypeFilter::byCategory(FileCategory::Unknown),
+        TypeFilter::byCategory(FileCategory::Video),
+        TypeFilter::byCategory(FileCategory::Source),
+        TypeFilter::byType(FileType::Cache),
+        TypeFilter::byType(FileType::ExtMp4),
+        TypeFilter::byType(FileType::Unknown),
+    };
+    const std::vector<std::string> texts{"", "common-prefix", "a", "/", "common-prefix a", "nomatch"};
+    const std::vector<uint32_t> roots{0, index->dirCount() / 3};
+
+    for (const uint32_t rootDir : roots) {
+        for (const TypeFilter &tf : filters) {
+            for (const std::string &text : texts) {
+                FileQuery query = parseFileQuery(text).query;
+                query.typeFilter = tf;
+                const std::vector<uint32_t> expected = referenceFilter(tree, *index, rootDir, query);
+                for (const bool rank : {false, true}) {
+                    QueryRequest request = makeRequest(tree, *index, rootDir, &query, 1);
+                    request.rankMatches = rank;
+                    const QueryResult result = runFileQuery(request);
+                    REQUIRE_FALSE(result.cancelled);
+                    REQUIRE_FALSE(result.invalid);
+                    REQUIRE(result.rows == expected);
+                    if (rank && query.hasText()) {
+                        uint32_t tierSum = 0;
+                        for (const uint32_t count : result.ranking.tierCount)
+                            tierSum += count;
+                        CHECK(tierSum == expected.size());
+                        for (const uint32_t hitRow : result.ranking.nameHits)
+                            CHECK(referenceMatchesEntry(tree.entries[index->fileRef(hitRow)], query));
+                        request.sort = {SortKey::Size, true};
+                        for (const uint32_t stripRow : selectStrip(result.ranking, request))
+                            CHECK(referenceMatchesEntry(tree.entries[index->fileRef(stripRow)], query));
+                    } else {
+                        CHECK(result.ranking.empty());
+                    }
+                }
+            }
+        }
+    }
+
+    // Invalid TypeFilter enum values and kinds are rejected.
+    {
+        FileQuery badCat;
+        badCat.typeFilter = TypeFilter::byCategory(static_cast<FileCategory>(FileCategorizer::kCategoryCount));
+        CHECK(runFileQuery(makeRequest(tree, *index, 0, &badCat, 1)).invalid);
+
+        FileQuery badType;
+        badType.typeFilter = TypeFilter::byType(static_cast<FileType>(FileCategorizer::kTypeCount));
+        CHECK(runFileQuery(makeRequest(tree, *index, 0, &badType, 1)).invalid);
+
+        FileQuery badKind;
+        badKind.typeFilter.kind = static_cast<TypeFilter::Kind>(99);
+        CHECK(runFileQuery(makeRequest(tree, *index, 0, &badKind, 1)).invalid);
+    }
+
+    // Pre-cancelled tickets cancel metadata-only and combined queries immediately.
+    {
+        const std::atomic<uint64_t> bumped{2};
+        FileQuery metaQuery;
+        metaQuery.typeFilter = TypeFilter::byCategory(FileCategory::Video);
+        QueryRequest request = makeRequest(tree, *index, 0, &metaQuery, 4);
+        request.cancel = CancelTicket{&bumped, 1};
+        const QueryResult res1 = runFileQuery(request);
+        CHECK(res1.cancelled);
+        CHECK(res1.rows.empty());
+
+        FileQuery combined = parseFileQuery("common-prefix").query;
+        combined.typeFilter = TypeFilter::byType(FileType::ExtMp4);
+        request.query = &combined;
+        const QueryResult res2 = runFileQuery(request);
+        CHECK(res2.cancelled);
+        CHECK(res2.rows.empty());
+    }
+}
+
+TEST_CASE("filter: modified time range parity with ModifiedTimeHistogramBuilder, bounds and sentinels") {
+    Tree tree("/mtimes");
+    const EntryRef sub = tree.dir(tree.root, "sub");
+    const EntryRef unknownOnlySub = tree.dir(tree.root, "unknown-only");
+
+    // Known and unknown timestamps across categories, boundary values (0, 1, UINT32_MAX), and hard links.
+    tree.file(tree.root, "unknown-root.txt", 4096, 0, 1);
+    tree.file(unknownOnlySub, "unknown-sub.mp4", 8192, 0, 1);
+    tree.file(tree.root, "epoch-min.cpp", 1024, 1, 1);
+    tree.file(sub, "t100-a.mp4", 32768, 100, 1);
+    tree.file(sub, "t100-b.mkv", 65536, 100, 2);
+    tree.file(sub, "t101-zero.log", 0, 101, 1);
+    tree.file(tree.root, "t250.pdf", 12288, 250, 1);
+    tree.file(sub, "t500.cpp", 16384, 500, 1);
+    tree.file(tree.root, "t1000.unlisted", 2048, 1000, 1);
+    tree.file(sub, "epoch-max.zip", 4096, UINT32_MAX, 1);
+
+    // Non-regular entries with non-zero modifiedMinutes inside [100, 500] must still be excluded.
+    tree.file(tree.root, "sym-in-range.mp4", 4096, 250, 1, EntryType::Symlink);
+    tree.file(sub, "fifo-in-range", 512, 250, 1, EntryType::Other);
+    tree.add(sub, "mnt", EntryType::MountPoint);
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 3);
+    REQUIRE(index);
+
+    auto sumBytes = [&](const std::vector<uint32_t> &rows) {
+        uint64_t total = 0;
+        for (const uint32_t row : rows)
+            total += layoutSizeOf(tree.entries[index->fileRef(row)]);
+        return total;
+    };
+
+    ModifiedTimeHistogramBuilder builder(tree.entries);
+    for (const EntryRef scopeRef : {tree.root, sub}) {
+        const uint32_t scopeDir = *index->dirIndexOf(scopeRef);
+        const ModifiedTimeHistogramBounds bounds = builder.bounds(scopeRef);
+        REQUIRE(bounds.hasKnownFiles);
+
+        const std::vector<ModifiedTimeRange> ranges{
+            {bounds.earliestMinutes, bounds.latestMinutes},
+            {1, 100},
+            {100, 500},
+            {101, 101},
+            {102, 249}, // empty gap
+            {500, UINT32_MAX},
+        };
+        for (const ModifiedTimeRange &range : ranges) {
+            const ModifiedTimeHistogram hist = builder.build(scopeRef, range.minMinutes, range.maxMinutes);
+            uint64_t histCount = 0;
+            uint64_t histBytes = 0;
+            std::array<uint64_t, FileCategorizer::kCategoryCount> catCount{};
+            std::array<uint64_t, FileCategorizer::kCategoryCount> catBytes{};
+            for (const ModifiedTimeHistogramBin &bin : hist) {
+                histCount += bin.fileCount;
+                histBytes += bin.totalSize;
+                for (size_t c = 0; c < FileCategorizer::kCategoryCount; ++c) {
+                    catCount[c] += bin.categories[c].count;
+                    catBytes[c] += bin.categories[c].totalSize;
+                }
+            }
+
+            FileQuery timeOnly;
+            timeOnly.modifiedTime = range;
+            CHECK_FALSE(timeOnly.empty());
+            CHECK_FALSE(timeOnly.hasText());
+            CHECK(timeOnly.hasEntryFilter());
+            CHECK_FALSE(timeOnly.needsNames());
+
+            for (const int threads : {1, 4}) {
+                const QueryResult result = runFileQuery(makeRequest(tree, *index, scopeDir, &timeOnly, threads));
+                REQUIRE_FALSE(result.cancelled);
+                REQUIRE_FALSE(result.invalid);
+                CHECK(std::is_sorted(result.rows.begin(), result.rows.end()));
+                CHECK(result.rows.size() == histCount);
+                CHECK(sumBytes(result.rows) == histBytes);
+            }
+
+            // Category + modified-time intersection matches per-category histogram bin sums.
+            for (size_t c = 0; c < FileCategorizer::kCategoryCount; ++c) {
+                FileQuery catAndTime;
+                catAndTime.typeFilter = TypeFilter::byCategory(static_cast<FileCategory>(c));
+                catAndTime.modifiedTime = range;
+                const QueryResult result = runFileQuery(makeRequest(tree, *index, scopeDir, &catAndTime, 2));
+                REQUIRE_FALSE(result.cancelled);
+                REQUIRE_FALSE(result.invalid);
+                CHECK(result.rows.size() == catCount[c]);
+                CHECK(sumBytes(result.rows) == catBytes[c]);
+            }
+        }
+    }
+
+    // Boundary & zero-sentinel checks.
+    const uint32_t rootDir = 0;
+    {
+        // [0, 500] is valid and matches [1, 500], excluding modifiedMinutes == 0.
+        FileQuery fromZero;
+        fromZero.modifiedTime = ModifiedTimeRange{0, 500};
+        FileQuery fromOne;
+        fromOne.modifiedTime = ModifiedTimeRange{1, 500};
+        const QueryResult r0 = runFileQuery(makeRequest(tree, *index, rootDir, &fromZero, 1));
+        const QueryResult r1 = runFileQuery(makeRequest(tree, *index, rootDir, &fromOne, 1));
+        REQUIRE_FALSE(r0.invalid);
+        CHECK(r0.rows == r1.rows);
+        for (const uint32_t row : r0.rows)
+            CHECK(tree.entries[index->fileRef(row)].modifiedMinutes() >= 1);
+    }
+    {
+        // [0, 0] (e.g. bounds of a subtree with no known timestamps) is valid and matches 0 files,
+        // while still reporting cancelled on a stale ticket.
+        const ModifiedTimeHistogramBounds emptyBounds = builder.bounds(unknownOnlySub);
+        CHECK_FALSE(emptyBounds.hasKnownFiles);
+        FileQuery zeroRange = parseFileQuery("sub").query;
+        zeroRange.modifiedTime = ModifiedTimeRange{emptyBounds.earliestMinutes, emptyBounds.latestMinutes};
+        const QueryResult okEmpty = runFileQuery(makeRequest(tree, *index, rootDir, &zeroRange, 4));
+        CHECK_FALSE(okEmpty.invalid);
+        CHECK_FALSE(okEmpty.cancelled);
+        CHECK(okEmpty.rows.empty());
+
+        const std::atomic<uint64_t> bumped{5};
+        QueryRequest staleReq = makeRequest(tree, *index, rootDir, &zeroRange, 4);
+        staleReq.cancel = CancelTicket{&bumped, 4};
+        const QueryResult cancelledEmpty = runFileQuery(staleReq);
+        CHECK(cancelledEmpty.cancelled);
+        CHECK(cancelledEmpty.rows.empty());
+    }
+    {
+        // Single-minute [UINT32_MAX, UINT32_MAX] matches only epoch-max.zip.
+        FileQuery maxMinute;
+        maxMinute.modifiedTime = ModifiedTimeRange{UINT32_MAX, UINT32_MAX};
+        const QueryResult rMax = runFileQuery(makeRequest(tree, *index, rootDir, &maxMinute, 1));
+        REQUIRE(rMax.rows.size() == 1);
+        CHECK(tree.nameOf(index->fileRef(rMax.rows[0])) == "epoch-max.zip");
+    }
+    {
+        // Inverted range minMinutes > maxMinutes is rejected as invalid.
+        FileQuery inverted;
+        inverted.modifiedTime = ModifiedTimeRange{500, 499};
+        const QueryResult rInv = runFileQuery(makeRequest(tree, *index, rootDir, &inverted, 1));
+        CHECK(rInv.invalid);
+        CHECK(rInv.rows.empty());
+    }
+}
+
+TEST_CASE("filter: modified time combined with text and type/category, ranking and strip") {
+    RandomTree tree(1000, 15000, 29);
+    static constexpr std::array<FileType, 8> kTypes{
+        FileType::Unknown,
+        FileType::Executable,
+        FileType::Cache,
+        FileType::ExtCpp,
+        FileType::ExtMp4,
+        FileType::ExtMkv,
+        FileType::ExtPdf,
+        FileType::ExtZip,
+    };
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    for (uint32_t row = 0; row < index->fileCount(); ++row) {
+        DirEntry &entry = tree.entries[index->fileRef(row)];
+        if (entry.isFile()) entry.fileType = kTypes[row % kTypes.size()];
+    }
+
+    const std::vector<ModifiedTimeRange> ranges{
+        {0, 0},
+        {0, 10'000'000},
+        {10'000'000, 20'000'000},
+        {15'000'000, 15'000'000},
+        {1, 30'000'000},
+    };
+    const std::vector<TypeFilter> typeFilters{
+        TypeFilter::none(),
+        TypeFilter::byCategory(FileCategory::Video),
+        TypeFilter::byCategory(FileCategory::Unknown),
+        TypeFilter::byType(FileType::ExtCpp),
+    };
+    const std::vector<std::string> texts{"", "common-prefix", "a", "/"};
+
+    for (const uint32_t rootDir : {0u, index->dirCount() / 4}) {
+        for (const ModifiedTimeRange &range : ranges) {
+            for (const TypeFilter &tf : typeFilters) {
+                for (const std::string &text : texts) {
+                    FileQuery query = parseFileQuery(text).query;
+                    query.typeFilter = tf;
+                    query.modifiedTime = range;
+                    const std::vector<uint32_t> expected = referenceFilter(tree, *index, rootDir, query);
+                    for (const bool rank : {false, true}) {
+                        QueryRequest request = makeRequest(tree, *index, rootDir, &query, 1);
+                        request.rankMatches = rank;
+                        const QueryResult result = runFileQuery(request);
+                        REQUIRE_FALSE(result.cancelled);
+                        REQUIRE_FALSE(result.invalid);
+                        REQUIRE(result.rows == expected);
+                        if (rank && query.hasText()) {
+                            uint32_t tierSum = 0;
+                            for (const uint32_t count : result.ranking.tierCount)
+                                tierSum += count;
+                            CHECK(tierSum == expected.size());
+                            request.sort = {SortKey::Modified, true};
+                            for (const uint32_t stripRow : selectStrip(result.ranking, request))
+                                CHECK(referenceMatchesEntry(tree.entries[index->fileRef(stripRow)], query));
+                        } else {
+                            CHECK(result.ranking.empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("filter: multi-worker chunk ordering across metadata-only, filtered subtree and ranked paths") {
+    // kMinWorkPerThread is 32,768 (1 << 15): >= 98,304 files ensures workerCount(4, work) == 4 workers (16 chunks)
+    // in both filterEntriesOnly and PathFilterWorker.
+    RandomTree tree(3000, 75000, 37);
+
+    // Add a 35,000-file subtree so a single matched ancestor directory spans ~5 worker chunks (exercising both
+    // walk()'s emitSubtree and enterChunk()'s rebuilt-ancestor emitSubtree with EntryFilter active), followed
+    // by a trailing sibling so matches occur before, across and after the spanned subtree.
+    const EntryRef spannedRoot = tree.dir(tree.root, "spanned-subtree");
+    std::vector<EntryRef> spannedDirs{spannedRoot};
+    spannedDirs.reserve(601);
+    for (uint32_t d = 0; d < 600; ++d) {
+        const EntryRef parent = spannedDirs[d % spannedDirs.size()];
+        spannedDirs.push_back(tree.dir(parent, "sub-" + std::to_string(d)));
+    }
+    for (uint32_t f = 0; f < 35000; ++f) {
+        const EntryRef parent = spannedDirs[f % spannedDirs.size()];
+        const EntryType entryType = (f % 47 == 0) ? EntryType::Symlink : ((f % 97 == 0) ? EntryType::Other : EntryType::File);
+        const uint32_t minutes = (f % 13 == 0) ? 0 : (1'000'000 + (f * 7919u) % 28'000'000);
+        const std::string name = (f % 9 == 0 ? "spanned-hit-" : "item-") + std::to_string(f);
+        tree.file(parent, name, (uint64_t(f % 32) + 1) * 4096, minutes, 1, entryType);
+    }
+    const EntryRef tailDir = tree.dir(tree.root, "after-spanned");
+    for (uint32_t f = 0; f < 5000; ++f) {
+        const uint32_t minutes = (f % 11 == 0) ? 0 : (2'000'000 + (f * 6151u) % 26'000'000);
+        const std::string name = (f % 7 == 0 ? "spanned-tail-" : "tail-") + std::to_string(f);
+        tree.file(tailDir, name, (uint64_t(f % 16) + 1) * 4096, minutes, 1, EntryType::File);
+    }
+
+    static constexpr std::array<FileType, 8> kTypes{
+        FileType::Unknown,
+        FileType::Executable,
+        FileType::Cache,
+        FileType::ExtCpp,
+        FileType::ExtH,
+        FileType::ExtMp4,
+        FileType::ExtMkv,
+        FileType::ExtPdf,
+    };
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    REQUIRE(index->fileCount() == 115000);
+    for (uint32_t row = 0; row < index->fileCount(); ++row) {
+        DirEntry &entry = tree.entries[index->fileRef(row)];
+        if (entry.isFile()) entry.fileType = kTypes[row % kTypes.size()];
+    }
+
+    auto makeQuery = [](std::string_view text, TypeFilter tf, std::optional<ModifiedTimeRange> mtime = std::nullopt) {
+        FileQuery q = parseFileQuery(text).query;
+        q.typeFilter = tf;
+        q.modifiedTime = mtime;
+        return q;
+    };
+
+    const std::vector<FileQuery> queries{
+        // Metadata-only (filterEntriesOnly): sparse, dense (> 50 %), Unknown regular-only, and category + mtime.
+        makeQuery("", TypeFilter::byType(FileType::ExtMp4)),
+        makeQuery("", TypeFilter::none(), ModifiedTimeRange{1, 25'000'000}),
+        makeQuery("", TypeFilter::byCategory(FileCategory::Unknown)),
+        makeQuery("", TypeFilter::byCategory(FileCategory::Video), ModifiedTimeRange{5'000'000, 20'000'000}),
+        // Filtered whole-subtree shortcut across chunk boundaries (spanned-subtree spans ~5 chunks).
+        makeQuery("spanned-subtree", TypeFilter::byCategory(FileCategory::Video), ModifiedTimeRange{5'000'000, 25'000'000}),
+        makeQuery("common-prefix", TypeFilter::byCategory(FileCategory::Source)),
+        // Per-file scanFiles + multi-chunk ranking join (both folder-only and name hits across early, middle and tail chunks).
+        makeQuery("spanned", TypeFilter::byCategory(FileCategory::Video), ModifiedTimeRange{1, 22'000'000}),
+        makeQuery("a", TypeFilter::byType(FileType::ExtCpp), ModifiedTimeRange{1, 25'000'000}),
+    };
+
+    for (size_t qi = 0; qi < queries.size(); ++qi) {
+        CAPTURE(qi);
+        const FileQuery &query = queries[qi];
+        const std::vector<uint32_t> expected = referenceFilter(tree, *index, 0, query);
+        REQUIRE_FALSE(expected.empty());
+        CHECK(std::is_sorted(expected.begin(), expected.end()));
+
+        for (const bool rank : {false, true}) {
+            if (rank && !query.hasText()) continue;
+            CAPTURE(rank);
+
+            QueryRequest serialReq = makeRequest(tree, *index, 0, &query, 1);
+            serialReq.rankMatches = rank;
+            const QueryResult serial = runFileQuery(serialReq);
+            REQUIRE_FALSE(serial.cancelled);
+            REQUIRE_FALSE(serial.invalid);
+            REQUIRE(serial.rows == expected);
+
+            serialReq.sort = {SortKey::Size, true};
+            const std::vector<uint32_t> serialStrip = rank ? selectStrip(serial.ranking, serialReq) : std::vector<uint32_t>{};
+
+            for (const int threads : {2, 4, 8}) {
+                CAPTURE(threads);
+                QueryRequest parallelReq = makeRequest(tree, *index, 0, &query, threads);
+                parallelReq.rankMatches = rank;
+                const QueryResult parallel = runFileQuery(parallelReq);
+                REQUIRE_FALSE(parallel.cancelled);
+                REQUIRE_FALSE(parallel.invalid);
+                REQUIRE(parallel.rows == expected);
+                CHECK(parallel.ranking.nameHits == serial.ranking.nameHits);
+                CHECK(parallel.ranking.nameHitTiers == serial.ranking.nameHitTiers);
+                CHECK(parallel.ranking.tierCount == serial.ranking.tierCount);
+                if (rank) {
+                    parallelReq.sort = {SortKey::Size, true};
+                    CHECK(selectStrip(parallel.ranking, parallelReq) == serialStrip);
+                }
+            }
+        }
+    }
 }

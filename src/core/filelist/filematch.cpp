@@ -15,6 +15,8 @@ NameTerm::NameTerm(std::string_view folded)
 }
 
 MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, std::string_view name, std::span<TermHit> hits) {
+    if (query.terms.empty()) return MatchTier::ViaFolders;
+
     std::string path;
     path.reserve(relFolder.size() + 1 + name.size());
     path += relFolder;

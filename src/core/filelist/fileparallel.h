@@ -86,6 +86,19 @@ bool runTasks(uint32_t threads, size_t taskCount, CancelTicket cancel, const Tas
     return runTasks<kCancellable>(threads, taskCount, cancel, std::identity{}, task);
 }
 
+// Calls body(sliceBegin, sliceEnd) over [begin, end) in slices of kSlice, charging `poll` before each slice.
+// Returns false when cancelled.
+template<bool kCancellable, uint32_t kSlice = kCancelCheckInterval, typename Body>
+bool forEachPolledSlice(uint32_t begin, uint32_t end, CancelPoll<kCancellable> &poll, const Body &body) {
+    while (begin < end) {
+        const uint32_t sliceEnd = (!kCancellable || end - begin <= kSlice) ? end : begin + kSlice;
+        if (poll.charge(sliceEnd - begin)) return false;
+        body(begin, sliceEnd);
+        begin = sliceEnd;
+    }
+    return true;
+}
+
 // Appends begin, begin + 1, ..., end - 1 to out. Returns false when cancelled.
 template<bool kCancellable>
 bool appendRowRange(std::vector<uint32_t> &out, uint32_t begin, uint32_t end, CancelPoll<kCancellable> &poll) {
@@ -93,15 +106,11 @@ bool appendRowRange(std::vector<uint32_t> &out, uint32_t begin, uint32_t end, Ca
     constexpr uint32_t kSlice = kCancelCheckInterval * 16;
     // Callers reserve the most rows they can append, so this growth (an unpolled copy) is only a fallback.
     if (out.capacity() < out.size() + (end - begin)) out.reserve(std::max(out.capacity() * 2, out.size() + (end - begin)));
-    while (begin < end) {
-        const uint32_t sliceEnd = (!kCancellable || end - begin <= kSlice) ? end : begin + kSlice;
-        if (poll.charge(sliceEnd - begin)) return false;
+    return forEachPolledSlice<kCancellable, kSlice>(begin, end, poll, [&](uint32_t sliceBegin, uint32_t sliceEnd) {
         const size_t old = out.size();
-        out.resize(old + (sliceEnd - begin));
-        std::iota(out.begin() + static_cast<std::ptrdiff_t>(old), out.end(), begin);
-        begin = sliceEnd;
-    }
-    return true;
+        out.resize(old + (sliceEnd - sliceBegin));
+        std::iota(out.begin() + static_cast<std::ptrdiff_t>(old), out.end(), sliceBegin);
+    });
 }
 
 // Appends rows (row numbers or their tier bytes) to out in polled slices. Returns false when cancelled.
