@@ -13,6 +13,7 @@
 #include <random>
 #include <regex>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -603,6 +604,57 @@ TEST_CASE("query parser: tokens, folding, duplicates and the term cap") {
     REQUIRE(many.diagnostics.size() == 1);
     CHECK(many.diagnostics[0].begin == 16);
     CHECK(many.diagnostics[0].end == 19);
+}
+
+TEST_CASE("query parser: only dropped words extend the term limit error") {
+    const ParsedQuery parsed = parseFileQuery("a b c d e f g h i A i B");
+    REQUIRE(parsed.query.terms.size() == 8);
+    const std::string_view retained = "abcdefgh";
+    for (size_t i = 0; i < retained.size(); ++i) {
+        const QueryTerm &term = parsed.query.terms[i];
+        CHECK(term.text == retained.substr(i, 1));
+        CHECK(term.begin == 2 * i);
+        CHECK(term.end == 2 * i + 1);
+    }
+    REQUIRE(parsed.diagnostics.size() == 1);
+    const QueryDiagnostic &error = parsed.diagnostics.front();
+    CHECK_FALSE(parsed.ok());
+    CHECK(error.severity == QueryDiagnostic::Severity::Error);
+    CHECK(error.message == "At most 8 search words are supported.");
+    CHECK(error.begin == 16);
+    CHECK(error.end == 21);
+}
+
+TEST_CASE("query parser: quotes are literal and only errors invalidate a query") {
+    ParsedQuery parsed = parseFileQuery("\"One\vTwo\"\fTHREE\r");
+    REQUIRE(parsed.query.terms.size() == 3);
+    CHECK(parsed.query.terms[0].text == "\"one");
+    CHECK(parsed.query.terms[1].text == "two\"");
+    CHECK(parsed.query.terms[2].text == "three");
+    parsed.diagnostics.push_back({QueryDiagnostic::Severity::Warning, 0, 4, "warning"});
+    CHECK(parsed.ok());
+}
+
+TEST_CASE("filter: text folds ASCII within UTF-8 words and preserves byte offsets") {
+    Tree tree("root");
+    tree.file(tree.root, "Äpfel");
+    tree.file(tree.root, "äpfel");
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    CHECK(matchPaths(tree, *index, 0, "ÄPFEL") == std::set<std::string>{"Äpfel"});
+
+    const ParsedQuery parsed = parseFileQuery("ÄPFEL");
+    REQUIRE(parsed.query.terms.size() == 1);
+    CHECK(parsed.query.terms[0].text == "Äpfel");
+    CHECK(parsed.query.terms[0].begin == 0);
+    CHECK(parsed.query.terms[0].end == 6);
+    std::array<TermHit, 1> hits{};
+    CHECK(classifyFileRow(parsed.query, "", "Äpfel", hits) == MatchTier::NameIs);
+    CHECK(hits[0].name.begin == 0);
+    CHECK(hits[0].name.end == 6);
+    CHECK(classifyFileRow(parsed.query, "", "äpfel", hits) == MatchTier::ViaFolders);
+    CHECK(hits[0].kind == TermHit::Kind::None);
+    CHECK(hits[0].name.empty());
 }
 
 TEST_CASE("filter: text term semantics relative to the root") {
@@ -1426,6 +1478,44 @@ TEST_CASE("ranking: classifyFileRow and the runner's tiers match a brute-force c
             tree,
             {"a", "lib", ".so", ".1", ".so.1", "so", ".", "ab", "-a", "a/", "/a", "b/lib", "so/a.so", "lib .so", "a b"});
     }
+}
+
+TEST_CASE("ranking: a later exact dot match wins over an earlier substring") {
+    Tree tree("root");
+    tree.file(tree.root, "a.so.so.6");
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const ParsedQuery parsed = parseFileQuery(".so");
+    const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 1);
+    CHECK(tierAt(tree, *index, result, "a.so.so.6") == MatchTier::NameIs);
+
+    std::array<TermHit, 1> hits{};
+    CHECK(classifyFileRow(parsed.query, "", "a.so.so.6", hits) == MatchTier::NameIs);
+    CHECK(hits[0].kind == TermHit::Kind::Exact);
+    CHECK(hits[0].name.begin == 4);
+    CHECK(hits[0].name.end == 7);
+}
+
+TEST_CASE("ranking: crossing byte spans and tiers respect output capacity") {
+    const ParsedQuery parsed = parseFileQuery("re/fi core");
+    std::array<TermHit, 3> hits{};
+    hits[1].folder = {1, 2};
+    hits[2].folder = {3, 4};
+    CHECK(classifyFileRow(parsed.query, "Ä/core", "File", {}) == MatchTier::ViaFolders);
+    CHECK(classifyFileRow(parsed.query, "Ä/core", "File", std::span(hits).first(1)) == MatchTier::NameContains);
+    CHECK(hits[0].kind == TermHit::Kind::Contains);
+    CHECK(hits[0].name.begin == 5);
+    CHECK(hits[0].name.end == 10);
+    CHECK(hits[0].folder.empty());
+    CHECK(hits[1].folder.begin == 1);
+    CHECK(hits[1].folder.end == 2);
+
+    CHECK(classifyFileRow(parsed.query, "Ä/core", "File", hits) == MatchTier::SomeInName);
+    CHECK(hits[1].kind == TermHit::Kind::Folder);
+    CHECK(hits[1].folder.begin == 3);
+    CHECK(hits[1].folder.end == 7);
+    CHECK(hits[2].folder.begin == 3);
+    CHECK(hits[2].folder.end == 4);
 }
 
 TEST_CASE("ranking: match classes and tiers on a projects tree") {

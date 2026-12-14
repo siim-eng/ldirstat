@@ -9,16 +9,15 @@
 
 namespace ldirstat {
 
-// Fold ASCII capitals only. Byte offsets in the folded text still refer to the original path.
-constexpr char foldAscii(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
 enum class FileCategory : uint16_t;
 enum class FileType : uint16_t;
 
-// Optional classification constraint: at most one FileCategory or one FileType per query.
-// Matches regular files only (DirEntry::isFile()), matching FileCategoryCounter totals.
+inline constexpr size_t kMaxTextTerms = 8;
+
+constexpr char foldAscii(char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
 struct TypeFilter {
     enum class Kind : uint8_t {
         None,
@@ -31,59 +30,53 @@ struct TypeFilter {
     FileType fileType{};
 
     static constexpr TypeFilter none() { return {}; }
-    static constexpr TypeFilter byCategory(FileCategory cat) { return {Kind::Category, cat, {}}; }
-    static constexpr TypeFilter byType(FileType type) { return {Kind::FileType, {}, type}; }
-
+    static constexpr TypeFilter byCategory(FileCategory category) { return {.kind = Kind::Category, .category = category}; }
+    static constexpr TypeFilter byType(FileType type) { return {.kind = Kind::FileType, .fileType = type}; }
     constexpr bool active() const { return kind != Kind::None; }
-    bool operator==(const TypeFilter &other) const = default;
+    bool operator==(const TypeFilter &) const = default;
 };
 
-// Closed inclusive range [minMinutes, maxMinutes] in Unix epoch minutes (DirEntry::modifiedMinutes()).
-// Matches regular files only; entries with unknown modified time (0) never match.
+// Inclusive bounds in minutes since the Unix epoch.
 struct ModifiedTimeRange {
     uint32_t minMinutes = 0;
     uint32_t maxMinutes = 0;
 
-    bool operator==(const ModifiedTimeRange &other) const = default;
+    bool operator==(const ModifiedTimeRange &) const = default;
 };
 
-// One ANDed path-text term of a query. Structured metadata constraints live directly on FileQuery.
+// Term and diagnostic offsets are half-open byte ranges in the original input.
 struct QueryTerm {
     enum class Kind : uint8_t {
-        Text, // `text` is a substring of the folded path relative to the root, file name included
+        Text,
     };
 
     Kind kind = Kind::Text;
-    std::string text;   // Text: ASCII-folded needle, never empty
-    uint32_t begin = 0; // byte span of the token in the query text
+    std::string text;
+    uint32_t begin = 0;
     uint32_t end = 0;
 };
 
 struct QueryDiagnostic {
     enum class Severity : uint8_t {
         Error,
-        Warning
+        Warning,
     };
 
     Severity severity = Severity::Error;
-    uint32_t begin = 0; // byte span in the query text
+    uint32_t begin = 0;
     uint32_t end = 0;
-    std::string message; // English; the UI may map it to tr() later
+    std::string message;
 };
 
-// The runner matches at most this many text terms in one pass (one bit each).
-inline constexpr size_t kMaxTextTerms = 8;
-
 struct FileQuery {
-    std::vector<QueryTerm> terms;                  // all text terms must match
-    TypeFilter typeFilter;                         // optional category or file-type constraint
-    std::optional<ModifiedTimeRange> modifiedTime; // optional inclusive [minMinutes, maxMinutes] constraint
+    std::vector<QueryTerm> terms;
+    TypeFilter typeFilter;
+    std::optional<ModifiedTimeRange> modifiedTime;
 
     bool hasText() const { return !terms.empty(); }
     bool hasEntryFilter() const { return typeFilter.active() || modifiedTime.has_value(); }
     bool empty() const { return !hasText() && !hasEntryFilter(); }
-    // False: the runner can skip NameStore and directory path construction entirely.
-    bool needsNames() const;
+    bool needsNames() const { return hasText(); }
 };
 
 struct ParsedQuery {
@@ -93,9 +86,6 @@ struct ParsedQuery {
     bool ok() const;
 };
 
-// Splits on ASCII whitespace; every token is a Text term. No quotes, negation or field tokens yet:
-// "size:>1G" and "-foo" are plain text. Exact duplicate tokens are dropped. Tokens past kMaxTextTerms
-// are dropped with an Error diagnostic. An empty query matches every file under the root.
-ParsedQuery parseFileQuery(std::string_view text);
+ParsedQuery parseFileQuery(std::string_view input);
 
 } // namespace ldirstat
