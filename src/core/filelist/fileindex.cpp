@@ -1,101 +1,46 @@
 #include "fileindex.h"
 
-#include "filesort.h"
-
 #include <algorithm>
 #include <memory>
+
+#include "filesort.h"
 
 namespace ldirstat {
 
 namespace {
 
-// Runs body(begin, end) over [0, n) in slices of kCancelCheckInterval, checking the ticket before each.
-template<bool kCancellable, typename Body> bool forEachPolledSlice(size_t n, CancelTicket cancel, const Body &body) {
-    for (size_t begin = 0; begin < n;) {
-        const size_t end = (!kCancellable || n - begin <= kCancelCheckInterval) ? n : begin + kCancelCheckInterval;
-        if constexpr (kCancellable) {
-            if (cancel.cancelled()) return false;
-        }
-        body(begin, end);
-        begin = end;
+// Both growth and trimming can move millions of rows when scan totals are incomplete.
+template<class T, bool kEnabled> bool reallocateRows(std::vector<T> &rows, size_t capacity, CancelPoll<kEnabled> &poll) {
+    std::vector<T> replacement;
+    replacement.reserve(capacity);
+    const size_t slice = kEnabled ? kCancelCheckInterval : rows.size();
+    for (size_t pos = 0; pos < rows.size(); pos += slice) {
+        if (poll.cancelled()) return false;
+        const size_t end = std::min(pos + slice, rows.size());
+        replacement.insert(replacement.end(), rows.data() + pos, rows.data() + end);
     }
+    rows.swap(replacement);
+    return !poll.cancelled();
+}
+
+template<class T, bool kEnabled> bool append(std::vector<T> &rows, T value, CancelPoll<kEnabled> &poll) {
+    if constexpr (kEnabled) {
+        if (rows.size() == rows.capacity()) {
+            const size_t capacity = std::max<size_t>(1, rows.size() * 2);
+            if (!reallocateRows(rows, capacity, poll)) return false;
+        }
+    }
+    rows.push_back(value);
     return true;
 }
 
-// Two stable 16-bit counting passes over the ref half: the dir-index half is already ascending.
-// The ticket is checked once per slice of kCancelCheckInterval keys, outside the inner loops. The scratch
-// is not zero-filled, so nothing proportional to n runs before the first check.
-template<bool kCancellable> bool sortDirLookup(std::vector<uint64_t> &keys, CancelTicket cancel) {
-    constexpr uint32_t kDigits = 1u << 16u;
-    const size_t n = keys.size();
-    const std::unique_ptr<uint64_t[]> scratch = std::make_unique_for_overwrite<uint64_t[]>(n);
-    std::vector<uint32_t> offsets(kDigits);
-    auto forEachSlice = [&](auto &&body) {
-        return forEachPolledSlice<kCancellable>(n, cancel, body);
-    };
-    // keys -> scratch on the low digit, scratch -> keys on the high digit.
-    uint64_t *from = keys.data();
-    uint64_t *to = scratch.get();
-    for (const unsigned shift : {32u, 48u}) {
-        std::fill(offsets.begin(), offsets.end(), 0);
-        const bool counted = forEachSlice([&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i)
-                ++offsets[(from[i] >> shift) & (kDigits - 1)];
-        });
-        if (!counted) return false;
-        uint32_t sum = 0;
-        for (uint32_t &offset : offsets) {
-            const uint32_t count = offset;
-            offset = sum;
-            sum += count;
-        }
-        const bool scattered = forEachSlice([&](size_t begin, size_t end) {
-            for (size_t i = begin; i < end; ++i)
-                to[offsets[(from[i] >> shift) & (kDigits - 1)]++] = from[i];
-        });
-        if (!scattered) return false;
-        std::swap(from, to);
+template<bool kEnabled> bool zeroFill(std::vector<uint32_t> &values, size_t count, CancelPoll<kEnabled> &poll) {
+    values.reserve(count);
+    while (values.size() < count) {
+        if (poll.cancelled()) return false;
+        values.resize(std::min(count, values.size() + kCancelCheckInterval));
     }
-    return true;
-}
-
-// Appends the non-directory children from `child` on. kCheck: check the ticket every interval children.
-template<bool kCheck>
-bool appendDirectFiles(const DirEntryStore &entries, EntryRef child, std::vector<EntryRef> &files, CancelTicket cancel) {
-    uint32_t sinceCheck = 0;
-    while (child.valid()) {
-        if constexpr (kCheck) {
-            if (++sinceCheck == kCancelCheckInterval) {
-                sinceCheck = 0;
-                if (cancel.cancelled()) return false;
-            }
-        }
-        const DirEntry &entry = entries[child];
-        if (!entry.isDir()) files.push_back(child);
-        child = entry.nextSibling;
-    }
-    return true;
-}
-
-// The first directory child from `child` on, or kNoEntry. Sets cancelled when the ticket fired.
-template<bool kCheck>
-EntryRef nextSubdirectory(const DirEntryStore &entries, EntryRef child, CancelTicket cancel, bool &cancelled) {
-    uint32_t sinceCheck = 0;
-    while (child.valid()) {
-        if constexpr (kCheck) {
-            if (++sinceCheck == kCancelCheckInterval) {
-                sinceCheck = 0;
-                if (cancel.cancelled()) {
-                    cancelled = true;
-                    return kNoEntry;
-                }
-            }
-        }
-        const DirEntry &entry = entries[child];
-        if (entry.isDir()) return child;
-        child = entry.nextSibling;
-    }
-    return kNoEntry;
+    return !poll.cancelled();
 }
 
 } // namespace
@@ -105,181 +50,164 @@ std::unique_ptr<FileIndex> FileIndex::build(const DirEntryStore &entries,
                                             EntryRef scanRoot,
                                             uint64_t generation,
                                             CancelTicket cancel) {
-    if (cancel.enabled()) return buildImpl<true>(entries, names, scanRoot, generation, cancel);
-    return buildImpl<false>(entries, names, scanRoot, generation, cancel);
-}
+    if (cancel.cancelled() || !scanRoot.valid() || !entries[scanRoot].isDir()) return nullptr;
 
-template<bool kCancellable>
-std::unique_ptr<FileIndex> FileIndex::buildImpl(const DirEntryStore &entries,
-                                                const NameStore &names,
-                                                EntryRef scanRoot,
-                                                uint64_t generation,
-                                                CancelTicket cancel) {
-    if (!scanRoot.valid() || !entries[scanRoot].isDir()) return nullptr;
-    if (cancel.cancelled()) return nullptr;
+    std::unique_ptr<FileIndex> index(new FileIndex(generation));
+    auto populate = [&](auto poll) {
+        if (!index->collectRows(entries, scanRoot, poll)) return false;
 
-    std::unique_ptr<FileIndex> index(new FileIndex());
-    index->generation_ = generation;
-    std::vector<EntryRef> &files = index->files_;
-    std::vector<DirRow> &dirs = index->dirs_;
-
-    // fileCount counts regular files only; symlinks and others usually add little on top.
-    const DirEntry &rootEntry = entries[scanRoot];
-    // Capped by the store size, in case the counts were not propagated.
-    const size_t storeEntries = size_t(entries.pageCount()) * DirEntryStore::kEntriesPerPage;
-    files.reserve(std::min(storeEntries, static_cast<size_t>(rootEntry.fileCount) + rootEntry.fileCount / 32 + 1024));
-    dirs.reserve(std::min(storeEntries, static_cast<size_t>(rootEntry.dirCount) + 1));
-
-    struct Frame {
-        uint32_t dir = 0;
-        EntryRef nextChild;         // next child to look at for a subdirectory
-        bool checkChildren = false; // poll inside long sibling lists
-    };
-    std::vector<Frame> stack;
-
-    // Count both directory entries and exits toward the poll interval so deep chains stay cancellable in both directions.
-    // Wide directories also poll during sibling scans. Short scans rely on the outer poll to avoid
-    // a per-child counter, which cost about 5% in filelistbench at 10 M files.
-    auto enter = [&](EntryRef ref, uint32_t parentDir) __attribute__((always_inline)) {
-        const DirEntry &dirEntry = entries[ref];
-        const bool checkChildren = kCancellable && dirEntry.childCount >= kCancelCheckInterval;
-        DirRow row;
-        row.ref = ref;
-        row.parentDir = parentDir;
-        row.fileBegin = static_cast<uint32_t>(files.size());
-        const bool appended = checkChildren ? appendDirectFiles<true>(entries, dirEntry.firstChild, files, cancel)
-                                            : appendDirectFiles<false>(entries, dirEntry.firstChild, files, cancel);
-        if (!appended) return false;
-        row.directFileEnd = static_cast<uint32_t>(files.size());
-        stack.push_back({static_cast<uint32_t>(dirs.size()), dirEntry.firstChild, checkChildren});
-        dirs.push_back(row);
-        return true;
-    };
-
-    if (!enter(scanRoot, kNoDir)) return nullptr;
-    uint32_t stepsSinceCheck = 0;
-    while (!stack.empty()) {
-        if constexpr (kCancellable) {
-            if (++stepsSinceCheck == kCancelCheckInterval) {
-                stepsSinceCheck = 0;
-                if (cancel.cancelled()) return nullptr;
-            }
+        // Avoid retaining a nearly doubled file buffer for the lifetime of the scan.
+        auto &files = index->files_;
+        if (files.capacity() - files.size() > files.size() / 8 + 1024) {
+            if (!reallocateRows(files, files.size(), poll)) return false;
         }
-        Frame &top = stack.back();
-        bool cancelled = false;
-        const EntryRef child = top.checkChildren ? nextSubdirectory<true>(entries, top.nextChild, cancel, cancelled)
-                                                 : nextSubdirectory<false>(entries, top.nextChild, cancel, cancelled);
-        if (cancelled) return nullptr;
-        if (child.valid()) {
-            top.nextChild = entries[child].nextSibling;
-            const uint32_t parentDir = top.dir; // enter() may reallocate the stack
-            if (!enter(child, parentDir)) return nullptr;
-            continue;
-        }
-        DirRow &row = dirs[top.dir];
-        row.fileEnd = static_cast<uint32_t>(files.size());
-        row.dirEnd = static_cast<uint32_t>(dirs.size());
-        stack.pop_back();
-    }
-
-    // Only when the root's fileCount underestimated the files (symlinks and others are not counted): the
-    // push_back growth above and this shrink are the two copies of the file rows that are not polled.
-    if (files.capacity() > files.size() + files.size() / 8 + 1024) {
-        if (cancel.cancelled()) return nullptr;
-        files.shrink_to_fit();
-    }
-
-    // Filled in polled slices: reserve() does not touch the memory, resize() would zero all of it first.
-    std::vector<uint64_t> &lookup = index->dirLookup_;
-    const auto dirCount = static_cast<uint32_t>(dirs.size());
-    lookup.reserve(dirCount);
-    for (uint32_t begin = 0; begin < dirCount;) {
-        const uint32_t end =
-            (!kCancellable || dirCount - begin <= kCancelCheckInterval) ? dirCount : begin + kCancelCheckInterval;
-        if (cancel.cancelled()) return nullptr;
-        for (uint32_t i = begin; i < end; ++i)
-            lookup.push_back(static_cast<uint64_t>(dirs[i].ref.value) << 32u | i);
-        begin = end;
-    }
-    if (!sortDirLookup<kCancellable>(lookup, cancel)) return nullptr;
-    if (!index->computeDirRanks<kCancellable>(entries, names, cancel)) return nullptr;
-    // A small tree finishes before its first periodic check.
-    if (cancel.cancelled()) return nullptr;
+        return index->buildLookup(poll) && index->buildRanks(entries, names, cancel, poll);
+    };
+    const bool complete = cancel.enabled() ? populate(CancelPoll<true>(cancel)) : populate(CancelPoll<false>(cancel));
+    // The owner can change the atomic ticket during the build.
+    // cppcheck-suppress knownConditionTrueFalse
+    if (!complete || cancel.cancelled()) return nullptr;
     return index;
 }
 
-// Folder ranks in three O(D) steps after the name sort. The scratch (the sort's items and merge buffer,
-// then three 4-byte arrays per directory) is freed before return.
-template<bool kCancellable>
-bool FileIndex::computeDirRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel) {
-    const auto dirCount = static_cast<uint32_t>(dirs_.size());
-    // a. Every directory but the root, by folded name; folded-equal names by directory index.
-    std::vector<uint32_t> byName;
-    if (!detail::sortDirsByName(entries, names, dirs_, byName, cancel)) return false;
+template<bool kEnabled> bool FileIndex::collectRows(const DirEntryStore &entries, EntryRef scanRoot, CancelPoll<kEnabled> &poll) {
+    const DirEntry &root = entries[scanRoot];
+    const uint64_t capacity = uint64_t{entries.pageCount()} * DirEntryStore::kEntriesPerPage;
+    dirs_.reserve(std::min(capacity, uint64_t{root.dirCount} + 1));
+    // The scan counts only regular files. Leave room for links and other entries.
+    files_.reserve(std::min(capacity, uint64_t{root.fileCount} + root.fileCount / 32 + 1024));
 
-    // b. Bucket by parent: a stable counting sort keeps each parent's children in name order. next[p + 1]
-    // counts p's children; after the prefix sum next[p] is where they start.
-    std::vector<uint32_t> next(size_t(dirCount) + 1, 0);
-    const bool counted = forEachPolledSlice<kCancellable>(dirCount - 1, cancel, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i)
-            ++next[dirs_[i + 1].parentDir + 1];
-    });
-    if (!counted) return false;
-    for (uint32_t p = 1; p <= dirCount; ++p)
-        next[p] += next[p - 1];
-    std::vector<uint32_t> children(dirCount - 1);
-    const bool placed = forEachPolledSlice<kCancellable>(byName.size(), cancel, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i)
-            children[next[dirs_[byName[i]].parentDir]++] = byName[i];
-    });
-    if (!placed) return false;
-    byName = {};
-    next = {};
-
-    // c. Hand out ranks in tree order. The children are grouped by ascending parent index, and a parent
-    // precedes its children in preorder, so each group's parent is ranked before the group starts. The
-    // first child ranks right after its parent; each next sibling after the previous sibling's subtree.
-    dirRank_.resize(dirCount);
-    dirRank_[0] = 0;
-    uint32_t parent = kNoDir;
-    uint32_t rank = 0;
-    return forEachPolledSlice<kCancellable>(children.size(), cancel, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
-            const uint32_t child = children[i];
-            const uint32_t childParent = dirs_[child].parentDir;
-            if (childParent != parent) {
-                parent = childParent;
-                rank = dirRank_[parent] + 1;
-            }
-            dirRank_[child] = rank;
-            rank += dirs_[child].dirEnd - child;
+    // Each open directory owns a slice of pending children in sibling order. Indices survive stack growth.
+    struct Frame {
+        uint32_t dir;
+        uint32_t first;
+        uint32_t next;
+    };
+    std::vector<Frame> stack;
+    std::vector<EntryRef> pending;
+    auto enter = [&](EntryRef ref, uint32_t parent) {
+        const auto first = static_cast<uint32_t>(pending.size());
+        const Frame frame{dirCount(), first, first};
+        DirRow row{ref, parent, fileCount()};
+        for (EntryRef child = entries[ref].firstChild; child.valid();) {
+            if (poll.charge(1)) return false;
+            const DirEntry &entry = entries[child];
+            if (!append(entry.isDir() ? pending : files_, child, poll)) return false;
+            child = entry.nextSibling;
         }
-    });
+        row.directFileEnd = fileCount();
+        return append(dirs_, row, poll) && append(stack, frame, poll);
+    };
+
+    if (!enter(scanRoot, kNoDir)) return false;
+    while (!stack.empty()) {
+        if (poll.charge(1)) return false;
+        Frame &frame = stack.back();
+        if (frame.next < pending.size()) {
+            const EntryRef child = pending[frame.next++];
+            if (!enter(child, frame.dir)) return false;
+            continue;
+        }
+        DirRow &row = dirs_[frame.dir];
+        row.fileEnd = fileCount();
+        row.dirEnd = dirCount();
+        pending.resize(frame.first);
+        stack.pop_back();
+    }
+    return true;
 }
 
-uint32_t FileIndex::dirOfFile(uint32_t fileRow) const {
-    const auto it =
-        std::partition_point(dirs_.begin(), dirs_.end(), [fileRow](const DirRow &row) { return row.directFileEnd <= fileRow; });
-    return static_cast<uint32_t>(it - dirs_.begin());
+template<bool kEnabled> bool FileIndex::buildLookup(CancelPoll<kEnabled> &poll) {
+    constexpr uint32_t buckets = 1u << 16;
+    constexpr uint32_t mask = buckets - 1;
+    std::vector<uint32_t> counts;
+    if (!zeroFill(counts, 2 * buckets, poll)) return false;
+    uint32_t *low = counts.data();
+    uint32_t *high = low + buckets;
+    lookup_.reserve(dirCount());
+    for (uint32_t d = 0; d < dirCount(); ++d) {
+        if (poll.charge(1)) return false;
+        const uint32_t ref = dirRef(d).value;
+        lookup_.push_back((uint64_t{ref} << 32) | d);
+        ++low[ref & mask];
+        ++high[ref >> 16];
+    }
+
+    // Exclusive offsets and forward scatters keep equal high halves ordered by the low half.
+    for (uint32_t *offsets : {low, high}) {
+        uint32_t next = 0;
+        for (uint32_t i = 0; i < buckets; ++i) {
+            if (poll.charge(1)) return false;
+            const uint32_t count = offsets[i];
+            offsets[i] = next;
+            next += count;
+        }
+    }
+    auto scratch = std::make_unique_for_overwrite<uint64_t[]>(dirCount());
+    for (const uint64_t packed : lookup_) {
+        if (poll.charge(1)) return false;
+        scratch[low[(packed >> 32) & mask]++] = packed;
+    }
+    for (uint32_t i = 0; i < dirCount(); ++i) {
+        if (poll.charge(1)) return false;
+        const uint64_t packed = scratch[i];
+        lookup_[high[packed >> 48]++] = packed;
+    }
+    return true;
 }
 
-std::optional<uint32_t> FileIndex::dirIndexOf(EntryRef dir) const {
-    const uint64_t key = static_cast<uint64_t>(dir.value) << 32u;
-    const auto it = std::lower_bound(dirLookup_.begin(), dirLookup_.end(), key);
-    if (it == dirLookup_.end() || (*it >> 32u) != dir.value) return std::nullopt;
-    return static_cast<uint32_t>(*it);
-}
+template<bool kEnabled>
+bool FileIndex::buildRanks(const DirEntryStore &entries,
+                           const NameStore &names,
+                           CancelTicket cancel,
+                           CancelPoll<kEnabled> &poll) {
+    std::vector<uint32_t> byName;
+    if (!detail::sortDirsByName(entries, names, dirRows(), byName, cancel)) return false;
 
-FileIndex::RowRange FileIndex::rowsUnder(uint32_t rootDir, ListMode mode) const {
-    if (rootDir >= dirs_.size()) return {};
-    const DirRow &row = dirs_[rootDir];
-    if (mode == ListMode::Files) return {row.fileBegin, row.fileEnd};
-    return {rootDir + 1, row.dirEnd};
+    // Accumulate offsets per parent in name order. Each sibling reserves its entire subtree,
+    // so the stable grouping needs no second copy of the sorted directory list.
+    std::vector<uint32_t> preceding;
+    if (!zeroFill(preceding, dirCount(), poll) || !zeroFill(ranks_, dirCount(), poll)) return false;
+    for (const uint32_t d : byName) {
+        if (poll.charge(1)) return false;
+        const DirRow &row = dirs_[d];
+        uint32_t &before = preceding[row.parentDir];
+        ranks_[d] = 1 + before;
+        before += row.dirEnd - d;
+    }
+
+    // Preorder guarantees that the parent's rank is already absolute. Root remains zero.
+    for (uint32_t d = 1; d < dirCount(); ++d) {
+        if (poll.charge(1)) return false;
+        ranks_[d] += ranks_[dirs_[d].parentDir];
+    }
+    return true;
 }
 
 size_t FileIndex::memoryBytes() const {
     return sizeof(*this) + files_.capacity() * sizeof(EntryRef) + dirs_.capacity() * sizeof(DirRow)
-           + dirLookup_.capacity() * sizeof(uint64_t) + dirRank_.capacity() * sizeof(uint32_t);
+           + lookup_.capacity() * sizeof(uint64_t) + ranks_.capacity() * sizeof(uint32_t);
+}
+
+uint32_t FileIndex::dirOfFile(uint32_t row) const {
+    // Equal ends are empty directories. The owner is the first direct range ending strictly after row.
+    const auto owner = std::upper_bound(dirs_.begin(), dirs_.end(), row, [](uint32_t file, const DirRow &dir) {
+        return file < dir.directFileEnd;
+    });
+    return static_cast<uint32_t>(owner - dirs_.begin());
+}
+
+std::optional<uint32_t> FileIndex::dirIndexOf(EntryRef ref) const {
+    const auto found = std::lower_bound(lookup_.begin(), lookup_.end(), uint64_t{ref.value} << 32);
+    if (found == lookup_.end() || (*found >> 32) != ref.value) return std::nullopt;
+    return static_cast<uint32_t>(*found);
+}
+
+FileIndex::RowRange FileIndex::rowsUnder(uint32_t d, ListMode mode) const {
+    if (d >= dirCount()) return {};
+    const DirRow &row = dirs_[d];
+    if (mode == ListMode::Directories) return {d + 1, row.dirEnd};
+    return {row.fileBegin, row.fileEnd};
 }
 
 } // namespace ldirstat

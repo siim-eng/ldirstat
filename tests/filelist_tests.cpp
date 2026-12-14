@@ -485,6 +485,75 @@ TEST_CASE("index: subtree ranges, dirEnd, parents and dirIndexOf on a small tree
     CHECK(FileIndex::build(tree.entries, tree.names, kNoEntry, 1) == nullptr);
 }
 
+TEST_CASE("index: mounted subtree with interleaved files, low counts and trailing empty directories") {
+    Tree tree("/r");
+    const EntryRef first = tree.file(tree.root, "first");
+    const EntryRef mount = tree.add(tree.root, "mnt", EntryType::MountPoint);
+    const EntryRef link = tree.add(tree.root, "link", EntryType::Symlink);
+    const EntryRef fifo = tree.add(mount, "fifo", EntryType::Other);
+
+    // Allocate the nested directory on page 2. Its ref and the root's ref agree in the low 16 bits.
+    const auto rootCursor = tree.entryCursor;
+    tree.entryCursor = tree.entries.allocateAppendCursor();
+    const EntryRef empty = tree.dir(tree.root, "empty");
+    tree.entryCursor = tree.entries.allocateAppendCursor();
+    const EntryRef nested = tree.dir(mount, "nested");
+    const EntryRef leaf = tree.file(nested, "leaf");
+    tree.entryCursor = rootCursor;
+    const EntryRef last = tree.file(mount, "last");
+    const EntryRef tail = tree.dir(tree.root, "tail");
+    tree.entries[tree.root].dirCount = 1;
+    tree.entries[tree.root].fileCount = 1;
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const std::array files{first, link, fifo, last, leaf};
+    const std::array<uint32_t, 5> parents{0, 0, 1, 1, 2};
+    REQUIRE(index->fileCount() == files.size());
+    for (uint32_t row = 0; row < files.size(); ++row) {
+        CHECK(index->fileRef(row) == files[row]);
+        CHECK(index->dirOfFile(row) == parents[row]);
+        CHECK_FALSE(index->dirIndexOf(files[row]).has_value());
+    }
+
+    const std::array<FileIndex::DirRow, 5> dirs{{
+        {tree.root, FileIndex::kNoDir, 0, 2, 5, 5},
+        {mount, 0, 2, 4, 5, 3},
+        {nested, 1, 4, 5, 5, 3},
+        {empty, 0, 5, 5, 5, 4},
+        {tail, 0, 5, 5, 5, 5},
+    }};
+    const std::array<uint32_t, 5> ranks{0, 2, 3, 1, 4};
+    REQUIRE(index->dirCount() == dirs.size());
+    for (uint32_t d = 0; d < dirs.size(); ++d) {
+        const auto &expected = dirs[d];
+        CHECK(index->dirIndexOf(expected.ref) == d);
+        CHECK(index->dirRef(d) == expected.ref);
+        CHECK(index->dirRank(d) == ranks[d]);
+        CHECK(index->dir(d).parentDir == expected.parentDir);
+        CHECK(index->dir(d).directFileEnd == expected.directFileEnd);
+        CHECK(index->fileBeginOf(d) == expected.fileBegin);
+        const auto subtree = index->rowsUnder(d, ListMode::Files);
+        CHECK(subtree.begin == expected.fileBegin);
+        CHECK(subtree.end == expected.fileEnd);
+        const auto descendants = index->rowsUnder(d, ListMode::Directories);
+        CHECK(descendants.begin == d + 1);
+        CHECK(descendants.end == expected.dirEnd);
+    }
+    CHECK(index->fileBeginOf(index->dirCount()) == files.size());
+    CHECK(index->rowsUnder(index->dirCount(), ListMode::Directories).empty());
+
+    const auto sub = FileIndex::build(tree.entries, tree.names, mount, 2);
+    REQUIRE(sub);
+    REQUIRE(sub->dirCount() == 2);
+    REQUIRE(sub->fileCount() == 3);
+    CHECK(sub->dirRef(0) == mount);
+    CHECK(sub->dirRank(0) == 0);
+    CHECK(sub->fileRef(0) == fifo);
+    CHECK_FALSE(sub->dirIndexOf(tree.root).has_value());
+    checkIndexAgainstTree(tree, *sub);
+}
+
 TEST_CASE("index: ranges on a random deep tree, including a nested root") {
     RandomTree tree(3000, 40000, 11);
     const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
@@ -566,6 +635,27 @@ TEST_CASE("index: folder ranks and dirOfFile on a random deep tree, including a 
         for (uint32_t row = 0; row < idx->fileCount(); ++row)
             REQUIRE(idx->dirOfFile(row) == *idx->dirIndexOf(tree.entries[idx->fileRef(row)].parent));
     }
+}
+
+TEST_CASE("index: trim spare file rows only above the retention limit after growth") {
+    Tree tree("/r");
+    // With no propagated totals, these files grow the initial 1024 slots to 8192.
+    for (uint32_t i = 0; i < 6371; ++i)
+        tree.file(tree.root, "f" + std::to_string(i));
+    std::atomic<uint64_t> current{1};
+    auto checkCapacity = [&](size_t expected) {
+        for (const auto ticket : {CancelTicket{}, CancelTicket{&current, 1}}) {
+            const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, ticket);
+            REQUIRE(index);
+            REQUIRE(index->fileCount() == tree.entries[tree.root].childCount);
+            CHECK(index->fileRef(index->fileCount() - 1) == tree.lastChild.at(tree.root.value));
+            constexpr size_t fixed = sizeof(FileIndex) + sizeof(FileIndex::DirRow) + sizeof(uint64_t) + sizeof(uint32_t);
+            CHECK(index->memoryBytes() == fixed + expected * sizeof(EntryRef));
+        }
+    };
+    checkCapacity(6371); // 1821 spare slots exceed the 1820 allowed.
+    tree.file(tree.root, "last");
+    checkCapacity(8192); // At exactly 1820 spare slots, avoid the copy.
 }
 
 TEST_CASE("index: memoryBytes counts the folder ranks") {

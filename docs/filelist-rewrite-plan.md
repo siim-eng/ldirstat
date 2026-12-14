@@ -10,6 +10,8 @@ A header click enters at **sort**, with a copy of the matched rows. It reuses th
 
 ## Approval sequence
 
+See [rewrite progress](filelist-rewrite/progress.md) for the current stage, approved commits and verification results.
+
 Each link contains a shared stage contract and the two role briefs. The [working agreement](filelist-rewrite/packet.md), [interface sheet](filelist-rewrite/interfaces.md) and [verification commands](filelist-rewrite/verification.md) travel with **each** brief. No earlier conversation or earlier brief is required.
 
 | Stage | Unit of review | Reason for this boundary |
