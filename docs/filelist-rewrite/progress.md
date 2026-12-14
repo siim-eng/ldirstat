@@ -1,6 +1,6 @@
 # File List rewrite progress
 
-**Stage 2 is approved on `file-list-core-rewrite`.** Stage 3 is next.
+**Stages 1 through 3 are approved on `file-list-core-rewrite`.** Stage 4 is next.
 
 The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35151aa`. The original behavior and performance baseline stays pinned to `5734cfc53d46ea2cd6d91d1d85c225d439a669f9` throughout the rewrite.
 
@@ -8,8 +8,8 @@ The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35
 |---|---|---|---|
 | Preparation and isolation | Complete | `5734cfc` (baseline) | Original captured and isolated exports checked |
 | [1. Query and match rules](01-terms.md) | Approved | `c9e7550` | Passed independent review and verification |
-| [2. Shared preorder index](02-index.md) | Approved | — | Passed independent review and verification |
-| [3. Query and re-sort entry points](03-runner.md) | Pending | — | — |
+| [2. Shared preorder index](02-index.md) | Approved | `ef720e7` | Passed independent review and verification |
+| [3. Query and re-sort entry points](03-runner.md) | Approved | — | Passed independent review and verification |
 | [4. Parallel execution](04-workers.md) | Pending | — | — |
 | [5. Filtering and ranking](05-filter.md) | Pending | — | — |
 | [6. Ordering](06-order.md) | Pending | — | — |
@@ -39,8 +39,21 @@ The index collects direct files before descending, closes subtree ranges on the 
 
 The local report and file hashes are in `build-filelist-stage2-e0953675/report.md` and `build-filelist-stage2-e0953675/candidate.sha256`. These artifacts are outside Git.
 
+## Stage 3 · Query and re-sort entry points
+
+`runFileQuery` validates before checking the ticket, requests ranking only for text, filters once and sorts only when needed. `sortFileRows` accepts an existing subset and swaps in the new order after a final ticket check. The UI, filter, sorter and strip implementations stayed unchanged.
+
+- **Behavior.** Four new tests passed all 181 assertions against the original and the replacement. They cover missing inputs, invalid requests with stale tickets, generation retention, metadata without ranking, a reversed subset and a stale single hit. Selecting None restored rows 4,2,0 to 0,2,4 even with descending set.
+- **Publication.** A completed search for `main.cpp` queued before `ldirstat` could neither publish nor clear the busy state. Two Folder clicks during filtering produced one new snapshot with seven files and 249 allocated bytes. A standalone click changed the order and strip, kept both query and ranking identities and left the filter count at three. Closing cleared the model and reopening used generation 2. A successful stale sort also failed to publish.
+- **Cancellation.** The disposable probe changed the ticket immediately after a successful filter, query sort and standalone sort. Both queries discarded all output and the standalone sort preserved both input positions. The Linux probe guards the store objects during post-join dispatch on 4 KiB pages. It cannot catch reads through separately cached arena pointers.
+- **Verification.** Both clean builds passed Release CTest 12/12, 29 focused cases, five Qt date cases and targeted TSan 2/2 plus five cancellation cases. The Qt event logs were identical. Formatting passed and static analysis matched the original findings. The working tree also passed Release CTest 12/12.
+- **Performance.** All 94 launches agreed on counts and 73.7 MB of index memory. Follow-up comparisons put the flagged eight-thread changes at +1.7% for an empty query against Stage 2, +2.5% for ascending Size and −0.2% for ascending Modified against the original. The independent latency run recorded 107/108 cancellations on each side, including 8/9 for the single-thread five-million-hit filter.
+- **Review.** The independent reviewer recommends accepting manifest `037e895d`. No blocking findings or reproducible slowdown remain. No performance tradeoff is proposed.
+
+The local report and file hashes are in `build-filelist-stage3-037e895d/report.md` and `build-filelist-stage3-037e895d/candidate.sha256`. These artifacts are outside Git.
+
 ## Handoff and updates
 
-Supply the operator's [standard packet](packet.md), the approved query, match and index files and the cumulative `tests/filelist_tests.cpp` for Stage 3. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports.
+Supply the operator's [standard packet](packet.md), all ten approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 4. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
 
 After each review, update the table and append a short stage record covering decisions, findings and fixes, [verification results](verification.md), performance changes and any approved deviations. Record human approval separately from the reviewer's recommendation. Add the commit ID once available. Keep raw logs and private builds outside Git.

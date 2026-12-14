@@ -823,6 +823,140 @@ TEST_CASE("filter: invalid requests are rejected") {
     CHECK(runFileQuery(request).invalid);
 }
 
+TEST_CASE("filter: invalid inputs take precedence over a stale ticket and retain generation") {
+    Tree tree("/empty");
+    constexpr uint64_t generation = 1ULL << 36;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, generation);
+    REQUIRE(index);
+    FileQuery query;
+    QueryRequest request = makeRequest(tree, *index, 0, &query, 1);
+    request.rankMatches = true;
+
+    SUBCASE("no index") {
+        request.index = nullptr;
+    }
+    SUBCASE("no entries") {
+        request.entries = nullptr;
+    }
+    SUBCASE("no names") {
+        request.names = nullptr;
+    }
+    SUBCASE("unknown term kind") {
+        query.terms.push_back({static_cast<QueryTerm::Kind>(99), "word"});
+    }
+    SUBCASE("empty text") {
+        query.terms.emplace_back();
+    }
+    SUBCASE("inverted time bounds") {
+        query.modifiedTime = ModifiedTimeRange{10, 9};
+    }
+    SUBCASE("out of range type") {
+        query.typeFilter = TypeFilter::byType(static_cast<FileType>(FileCategorizer::kTypeCount));
+    }
+
+    const std::atomic<uint64_t> current{5};
+    for (const uint64_t ticket : {5u, 4u}) {
+        request.cancel = {&current, ticket};
+        const QueryResult result = runFileQuery(request);
+        CHECK(result.invalid);
+        CHECK_FALSE(result.cancelled);
+        CHECK(result.generation == (request.index ? generation : 0));
+        CHECK(result.rows.empty());
+        CHECK(result.ranking.nameHits.empty());
+        CHECK(result.ranking.nameHitTiers.empty());
+        CHECK(result.ranking.tierCount == MatchRanking{}.tierCount);
+    }
+}
+
+TEST_CASE("ranking: requesting ranking with only metadata returns the sorted matches without tiers") {
+    Tree tree("/source");
+    tree.file(tree.root, "a.cpp", 10);
+    tree.file(tree.root, "b.sh", 40);
+    tree.file(tree.root, "c.cpp", 20);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 7);
+    REQUIRE(index);
+    FileQuery query;
+    query.typeFilter = TypeFilter::byType(FileType::ExtCpp);
+    QueryRequest request = makeRequest(tree, *index, 0, &query, 1);
+    request.rankMatches = true;
+    request.sort = {};
+    const QueryResult result = runFileQuery(request);
+    CHECK_FALSE(result.invalid);
+    CHECK_FALSE(result.cancelled);
+    CHECK(result.generation == 7);
+    CHECK(result.rows == std::vector<uint32_t>{2, 0});
+    CHECK(result.ranking.nameHits.empty());
+    CHECK(result.ranking.nameHitTiers.empty());
+    CHECK(result.ranking.tierCount == MatchRanking{}.tierCount);
+}
+
+TEST_CASE("sort: a reversed subset survives irrelevant query fields and missing stores") {
+    Tree tree("/subset");
+    for (const auto name : {"c", "a", "b", "e", "d"})
+        tree.file(tree.root, name);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 11);
+    REQUIRE(index);
+    QueryRequest request = makeRequest(tree, *index, FileIndex::kNoDir, nullptr, 1);
+    request.mode = ListMode::Directories;
+    request.rankMatches = true;
+    const std::atomic<uint64_t> current{9};
+    request.cancel = {&current, 9};
+    std::vector<uint32_t> rows{4, 2, 0};
+
+    SUBCASE("None restores preorder and Name uses just the supplied rows") {
+        request.sort = {SortKey::None, true};
+        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(rows == std::vector<uint32_t>{0, 2, 4});
+        request.sort = {SortKey::Name, false};
+        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(rows == std::vector<uint32_t>{2, 0, 4});
+    }
+
+    SUBCASE("missing input is a live no-op but still observes a stale ticket") {
+        SUBCASE("index") {
+            request.index = nullptr;
+        }
+        SUBCASE("entries") {
+            request.entries = nullptr;
+        }
+        SUBCASE("names") {
+            request.names = nullptr;
+        }
+        const auto before = rows;
+        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(rows == before);
+        request.cancel.ticket = 8;
+        CHECK(sortFileRows(rows, request).cancelled);
+        CHECK(rows == before);
+    }
+}
+
+TEST_CASE("cancellation: a stale single ranked hit cannot publish rows or tiers") {
+    Tree tree("/tiny");
+    tree.file(tree.root, "only");
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 23);
+    REQUIRE(index);
+    const auto parsed = parseFileQuery("only");
+    QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 1);
+    request.rankMatches = true;
+    const std::atomic<uint64_t> current{2};
+    request.cancel = {&current, 2};
+    const QueryResult live = runFileQuery(request);
+    REQUIRE(live.rows == std::vector<uint32_t>{0});
+    REQUIRE(live.ranking.nameHits == live.rows);
+    REQUIRE(live.ranking.tierCount[static_cast<size_t>(MatchTier::NameIs)] == 1);
+
+    request.cancel.ticket = 1;
+    const QueryResult stale = runFileQuery(request);
+    CHECK(stale.cancelled);
+    CHECK_FALSE(stale.invalid);
+    CHECK(stale.generation == 23);
+    CHECK(stale.rows.empty());
+    CHECK(stale.ranking.nameHits.empty());
+    CHECK(stale.ranking.nameHitTiers.empty());
+    CHECK(stale.ranking.tierCount == MatchRanking{}.tierCount);
+}
+
 TEST_CASE("filter: matches brute force and is identical with 1 and N threads") {
     RandomTree tree(30000, 400000, 3);
     const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
