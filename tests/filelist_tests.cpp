@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "filecategorizer.h"
 #include "filelist/fileindex.h"
 #include "filelist/filematch.h"
+#include "filelist/fileparallel.h"
 #include "filelist/filequery.h"
 #include "filelist/filequeryrunner.h"
 #include "filelist/filestrip.h"
@@ -1269,6 +1271,161 @@ TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and
             }
         }
     }
+}
+
+TEST_CASE("cancellation: workers scale at full groups and run zero on the caller") {
+    CHECK(detail::workerCount(-2, 100000) == 1);
+    CHECK(detail::workerCount(0, 100000) == 1);
+    CHECK(detail::workerCount(8, 0) == 1);
+    CHECK(detail::workerCount(8, 32767) == 1);
+    CHECK(detail::workerCount(8, 32768) == 2);
+    CHECK(detail::workerCount(8, 65536) == 3);
+    CHECK(detail::workerCount(2, 65536) == 2);
+
+    const auto caller = std::this_thread::get_id();
+    std::array<std::atomic<int>, 3> visits{};
+    detail::runWorkers(3, [&](uint32_t worker) {
+        if (worker < visits.size() && (worker == 0) == (std::this_thread::get_id() == caller)) ++visits[worker];
+    });
+    for (const auto &count : visits)
+        CHECK(count.load() == 1);
+}
+
+TEST_CASE("cancellation: workers claim uneven tasks once and reuse state on its creating thread") {
+    struct State {
+        std::thread::id owner;
+        size_t used = 0;
+    };
+    for (uint32_t threads : {1u, 4u, 12u}) {
+        for (size_t tasks : {0, 3, 37}) {
+            CAPTURE(threads);
+            CAPTURE(tasks);
+            std::array<std::atomic<int>, 37> visits{};
+            std::atomic<size_t> created{0};
+            std::atomic<size_t> reused{0};
+            auto makeState = [&](uint32_t) {
+                ++created;
+                return State{std::this_thread::get_id()};
+            };
+            auto task = [&](size_t i, State &state) {
+                if (state.owner != std::this_thread::get_id() || i >= tasks) return false;
+                if (state.used++ != 0) ++reused;
+                ++visits[i];
+                return true;
+            };
+            REQUIRE(detail::runTasks<true>(threads, tasks, {}, makeState, task));
+            const auto limit = std::min<size_t>(threads, tasks);
+            if (tasks == 0)
+                CHECK(created.load() == 1);
+            else
+                CHECK(created.load() <= limit);
+            CHECK(reused.load() >= tasks - limit);
+            for (size_t i = 0; i < tasks; ++i)
+                CHECK(visits[i].load() == 1);
+        }
+    }
+}
+
+TEST_CASE("cancellation: workers report false and respect stale tickets when enabled") {
+    const std::atomic<uint64_t> current{5};
+    const CancelTicket stale{&current, 4};
+    std::atomic<int> calls{0};
+    auto task = [&](size_t, uint32_t worker) {
+        ++calls;
+        return worker < 3;
+    };
+    for (size_t count : {0, 1, 7}) {
+        CAPTURE(count);
+        std::atomic<size_t> created{0};
+        auto makeState = [&](uint32_t worker) {
+            ++created;
+            return worker;
+        };
+        const bool completed = detail::runTasks<true>(4, count, stale, makeState, task);
+        CHECK(completed == (count == 0));
+        CHECK(created.load() == (count <= 1 ? 1 : 4));
+    }
+    CHECK_FALSE(detail::runTasks<true>(3, 11, stale, task));
+    CHECK(calls.load() == 0);
+    CHECK(detail::runTasks<false>(3, 11, stale, task));
+    CHECK(calls.load() == 11);
+
+    for (uint32_t threads : {1u, 3u}) {
+        CAPTURE(threads);
+        CHECK_FALSE(detail::runTasks<true>(threads, 11, {}, [](size_t i, uint32_t) { return i != 3; }));
+    }
+}
+
+TEST_CASE("cancellation: workers join peers before propagating a worker exception") {
+    struct WorkerError {};
+    std::promise<void> peer;
+    const auto exited = peer.get_future();
+    auto work = [&](uint32_t worker) {
+        if (worker == 1) throw WorkerError{};
+        if (worker == 2) peer.set_value_at_thread_exit();
+    };
+    CHECK_THROWS_AS(detail::runWorkers(3, work), WorkerError);
+    CHECK(exited.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+}
+
+TEST_CASE("cancellation: workers charge before each full entry slice") {
+    std::atomic<uint64_t> current{0};
+    CancelPoll<true> poll({&current, 0});
+    std::vector<uint32_t> bounds;
+    auto visit = [&](uint32_t first, uint32_t last) {
+        bounds.push_back(first);
+        bounds.push_back(last);
+        ++current;
+    };
+    CHECK_FALSE(detail::forEachPolledSlice<true>(9, 138, poll, visit));
+    CHECK(bounds == std::vector<uint32_t>{9, 73});
+}
+
+TEST_CASE("cancellation: workers append ranges and both element widths across slice boundaries") {
+    auto check = []<bool enabled>() {
+        const std::atomic<uint64_t> current{9};
+        CancelPoll<enabled> poll({&current, 9});
+        for (uint32_t count : {0u, 1u, 63u, 64u, 65u, 1023u, 1024u, 1025u, 2049u}) {
+            CAPTURE(count);
+            CAPTURE(enabled);
+            std::vector<uint32_t> expected{7};
+            for (uint32_t i = 0; i < count; ++i)
+                expected.push_back(300 + i);
+            std::vector<uint32_t> range{7};
+            REQUIRE(detail::appendRowRange(range, 300, 300 + count, poll));
+            CHECK(range == expected);
+
+            const std::vector<uint32_t> source(expected.begin() + 1, expected.end());
+            std::vector<uint32_t> rows{7};
+            rows.reserve(count + 1);
+            REQUIRE(detail::appendRows(rows, source, poll));
+            CHECK(rows == expected);
+
+            const std::vector<uint8_t> tiers(source.begin(), source.end());
+            std::vector<uint8_t> bytes{7};
+            bytes.reserve(count + 1);
+            REQUIRE(detail::appendRows(bytes, tiers, poll));
+            CHECK(bytes == std::vector<uint8_t>(expected.begin(), expected.end()));
+        }
+    };
+    check.operator()<true>();
+    check.operator()<false>();
+}
+
+TEST_CASE("cancellation: workers initialize an empty output in bounded blocks") {
+    const std::atomic<uint64_t> current{1};
+    for (size_t count : {0, 262143, 262144, 262145}) {
+        CAPTURE(count);
+        std::vector<uint32_t> rows;
+        REQUIRE(detail::allocateRows<true>(rows, count, {&current, 1}));
+        CHECK(rows == std::vector<uint32_t>(count));
+        rows.clear();
+        REQUIRE(detail::allocateRows<false>(rows, count, {&current, 0}));
+        CHECK(rows == std::vector<uint32_t>(count));
+    }
+    std::vector<uint32_t> rows;
+    CHECK_FALSE(detail::allocateRows<true>(rows, 262145, {&current, 0}));
+    CHECK(rows.empty());
 }
 
 TEST_CASE("cancellation: a ticket bumped before the start stops every phase at once") {

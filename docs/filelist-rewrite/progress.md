@@ -1,6 +1,6 @@
 # File List rewrite progress
 
-**Stages 1 through 3 are approved on `file-list-core-rewrite`.** Stage 4 is next.
+**Stages 1 through 4 are approved on `file-list-core-rewrite`.** Stage 5 is next.
 
 The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35151aa`. The original behavior and performance baseline stays pinned to `5734cfc53d46ea2cd6d91d1d85c225d439a669f9` throughout the rewrite.
 
@@ -9,8 +9,8 @@ The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35
 | Preparation and isolation | Complete | `5734cfc` (baseline) | Original captured and isolated exports checked |
 | [1. Query and match rules](01-terms.md) | Approved | `c9e7550` | Passed independent review and verification |
 | [2. Shared preorder index](02-index.md) | Approved | `ef720e7` | Passed independent review and verification |
-| [3. Query and re-sort entry points](03-runner.md) | Approved | — | Passed independent review and verification |
-| [4. Parallel execution](04-workers.md) | Pending | — | — |
+| [3. Query and re-sort entry points](03-runner.md) | Approved | `4f495e4` | Passed independent review and verification |
+| [4. Parallel execution](04-workers.md) | Approved | — | Maintainer accepted the unchecked Name sort slowdown |
 | [5. Filtering and ranking](05-filter.md) | Pending | — | — |
 | [6. Ordering](06-order.md) | Pending | — | — |
 | [7. Best name matches](07-strip.md) | Pending | — | — |
@@ -52,8 +52,20 @@ The local report and file hashes are in `build-filelist-stage2-e0953675/report.m
 
 The local report and file hashes are in `build-filelist-stage3-037e895d/report.md` and `build-filelist-stage3-037e895d/candidate.sha256`. These artifacts are outside Git.
 
+## Stage 4 · Parallel execution
+
+`runWorkers` keeps worker zero on the caller and joins peers before rethrowing. `runTasks` creates state on its owning thread, claims tasks once and checks cancellation before dispatch. Row and tier writes use bounded slices when polling is enabled. Both existing consumers compile against the replacement header. The UI is unchanged.
+
+- **Behavior.** Seven new tests passed 299 assertions on the original and the replacement. The original creates one caller state for zero tasks, even with a stale ticket. No task runs in that case. The reviewer forced overlapping work for 100 false returns, 100 cancellations and 100 exceptions. Both states were destroyed before return or rethrow. A separate eight-worker run completed all 32,769 tasks exactly once.
+- **Verification.** Both clean builds and the working tree passed Release CTest 12/12. Each clean build passed ASan and UBSan 10/10 plus 14 focused cases, targeted TSan 2/2 plus 12 cancellation cases, and 100 repetitions of the worker tests. Formatting passed. Both static checks matched the original findings. An earlier build saw a transient extra thread in `/proc` after a join. An isolated reproducer observed this twice in 10,000 joins with every exit future ready.
+- **Performance.** All 132 comparison launches agreed on counts and 73.7 MB of index memory. Both primary latency comparisons recorded 107/108 cancellations per side. The longer empty and dense filter comparison against Stage 3 ranged from −2.2% to +0.8%. Checked sort slowdowns did not reproduce. The UI uses a live ticket.
+- **Accepted tradeoff.** With cancellation checks disabled, ascending Name on one thread over ten million rows was slower in all ten pairs against the original. Median increases were 3.0%, 4.2% and 5.3%. The direct Stage 3 comparison rose from 913.4 to 933.2 ms (+2.2%). A separate caller-only loop did not establish a fix against the original and was excluded.
+- **Review.** The independent reviewer found no outstanding correctness, synchronization, scope or readability issue. The maintainer approved manifest `a6fc5cec` with the measured cumulative slowdown. Recheck this case during Stage 6 ordering work.
+
+The local report and file hashes are in `build-filelist-stage4-a6fc5cec/report.md` and `build-filelist-stage4-a6fc5cec/candidate.sha256`. These artifacts are outside Git.
+
 ## Handoff and updates
 
-Supply the operator's [standard packet](packet.md), all ten approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 4. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
+Supply the operator's [standard packet](packet.md), all eleven approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 5. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
 
 After each review, update the table and append a short stage record covering decisions, findings and fixes, [verification results](verification.md), performance changes and any approved deviations. Record human approval separately from the reviewer's recommendation. Add the commit ID once available. Keep raw logs and private builds outside Git.
