@@ -2677,3 +2677,75 @@ TEST_CASE("filter: multi-worker chunk ordering across metadata-only, filtered su
         }
     }
 }
+
+TEST_CASE("filter: eight terms across a long path and a short sibling") {
+    Tree tree("/root");
+    EntryRef parent = tree.dir(tree.root, "base");
+    for (int i = 0; i < 24; ++i)
+        parent = tree.dir(parent, std::string(200, 'A'));
+    parent = tree.dir(parent, "alpha");
+    const EntryRef sub = tree.dir(parent, "sub");
+    const EntryRef match = tree.file(sub, "data.txt");
+    tree.file(sub, "data.bin");
+    const EntryRef sibling = tree.dir(tree.root, "short");
+    tree.file(sibling, "data.txt");
+    REQUIRE(tree.relativePath(match, tree.root).size() > 4096);
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const auto parsed = parseFileQuery("base aa a/alpha alpha/sub sub/ ha/sub/da data .txt");
+    REQUIRE(parsed.ok());
+    REQUIRE(parsed.query.terms.size() == kMaxTextTerms);
+    const auto expected = referenceFilter(tree, *index, 0, parsed.query);
+    REQUIRE(expected == std::vector<uint32_t>{0});
+    const QueryResult plain = runFileQuery(makeRequest(tree, *index, 0, &parsed.query, 1));
+    CHECK(plain.rows == expected);
+    const QueryResult ranked = rankedQuery(tree, *index, 0, parsed.query, 1);
+    CHECK(ranked.rows == expected);
+    CHECK(ranked.ranking.nameHits == expected);
+    CHECK(ranked.ranking.nameHitTiers == std::vector<uint8_t>{static_cast<uint8_t>(MatchTier::SomeInName)});
+    checkRankingAgainstBruteForce(tree, {"base", "a/alpha", "short/data.txt", "ha/sub/data", "short/"});
+}
+
+TEST_CASE("ranking: matched build ancestor spans chunks and ends before a short sibling") {
+    Tree tree("/root");
+    const EntryRef build = tree.dir(tree.root, "build");
+    tree.file(build, "build.ninja", 0, 10);
+    tree.file(build, "other", 0, 20);
+    for (int d = 0; d < 40; ++d) {
+        const EntryRef sub = tree.dir(build, "part-" + std::to_string(d));
+        for (int i = 0; i < 1000; ++i)
+            tree.file(sub, i == 0 ? "build" : "item-" + std::to_string(i), 0, i % 2 == 0 ? 10 : 9);
+    }
+    const EntryRef tail = tree.dir(tree.root, "tail");
+    tree.file(tail, "other", 0, 10);
+    tree.file(tail, "build", 0, 20);
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    for (const std::string_view text : {"build", "build/"}) {
+        CAPTURE(text);
+        FileQuery query = parseFileQuery(text).query;
+        query.modifiedTime = ModifiedTimeRange{10, 20};
+        const auto expected = referenceFilter(tree, *index, 0, query);
+        MatchRanking tiers;
+        for (const uint32_t row : expected) {
+            const auto kind = referenceKind(text, folderOf(tree, *index, 0, row), std::string(tree.nameOf(index->fileRef(row))));
+            const auto tier = referenceTier({kind});
+            ++tiers.tierCount[static_cast<size_t>(tier)];
+            if (tier == MatchTier::ViaFolders) continue;
+            tiers.nameHits.push_back(row);
+            tiers.nameHitTiers.push_back(static_cast<uint8_t>(tier));
+        }
+        for (const int threads : {1, 4}) {
+            CAPTURE(threads);
+            const QueryResult plain = runFileQuery(makeRequest(tree, *index, 0, &query, threads));
+            REQUIRE(plain.rows == expected);
+            const QueryResult ranked = rankedQuery(tree, *index, 0, query, threads);
+            REQUIRE(ranked.rows == expected);
+            CHECK(ranked.ranking.nameHits == tiers.nameHits);
+            CHECK(ranked.ranking.nameHitTiers == tiers.nameHitTiers);
+            CHECK(ranked.ranking.tierCount == tiers.tierCount);
+        }
+    }
+}

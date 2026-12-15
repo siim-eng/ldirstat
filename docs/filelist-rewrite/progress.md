@@ -1,6 +1,6 @@
 # File List rewrite progress
 
-**Stages 1 through 4 are approved on `file-list-core-rewrite`.** Stage 5 is next.
+**Stage 5 is approved.** Stages 1 through 5 are approved on `file-list-core-rewrite`.
 
 The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35151aa`. The original behavior and performance baseline stays pinned to `5734cfc53d46ea2cd6d91d1d85c225d439a669f9` throughout the rewrite.
 
@@ -10,8 +10,8 @@ The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35
 | [1. Query and match rules](01-terms.md) | Approved | `c9e7550` | Passed independent review and verification |
 | [2. Shared preorder index](02-index.md) | Approved | `ef720e7` | Passed independent review and verification |
 | [3. Query and re-sort entry points](03-runner.md) | Approved | `4f495e4` | Passed independent review and verification |
-| [4. Parallel execution](04-workers.md) | Approved | — | Maintainer accepted the unchecked Name sort slowdown |
-| [5. Filtering and ranking](05-filter.md) | Pending | — | — |
+| [4. Parallel execution](04-workers.md) | Approved | `d0cf3a0` | Maintainer accepted the unchecked Name sort slowdown |
+| [5. Filtering and ranking](05-filter.md) | Approved | — | Maintainer accepted the measured filter and ranking slowdowns |
 | [6. Ordering](06-order.md) | Pending | — | — |
 | [7. Best name matches](07-strip.md) | Pending | — | — |
 | [8. Filename-only search](08-filename.md) | Pending | — | — |
@@ -64,8 +64,21 @@ The local report and file hashes are in `build-filelist-stage3-037e895d/report.m
 
 The local report and file hashes are in `build-filelist-stage4-a6fc5cec/report.md` and `build-filelist-stage4-a6fc5cec/candidate.sha256`. These artifacts are outside Git.
 
+## Stage 5 · Filtering and compact ranking
+
+An empty query emits a contiguous range. Metadata alone uses a flat scan. Text starts a relative-path walk. A non-root directory contributes its trailing slash to the folded prefix. Workers recover ancestor matches at chunk starts. Unranked searches can skip a matching subtree's file names, while ranking classifies each eligible name. The join consumes numbered chunks in preorder. No UI, interface, sorter or strip changes were needed.
+
+- **Behavior.** Both added tests passed 40,348 assertions against the original. They cover eight terms over a path longer than 4 KiB and a minute-filtered subtree spanning chunks. The latter returned 20,003 rows for `build`, with 42 name hits. For `build/` it returned 20,002 rows, all via folders. All 600 requests on a second tree with 35,000 empty children and a directory with 99,999 files agreed with the original.
+- **Shortcuts and cancellation.** In both instrumented builds an empty query read neither store. Minutes alone read 131,072 entries and no names. After an ancestor matched, enabling ranking raised file name reads from zero to 65,536, exactly the minute-eligible count. Changing the ticket after 16,384 rows and 8,192 paired hits and tiers returned cancellation with generation 202 and no partial results. A separate dense result retained only 64 hit and tier slots for 64 name hits.
+- **Verification.** Both clean builds and the working tree passed Release CTest 12/12. Each clean build passed 33 focused cases, five Qt date cases, ASan and UBSan 10/10 plus 30 focused cases, and targeted TSan 2/2 plus 12 cancellation cases. Formatting passed, narrow clang-tidy was clean and cppcheck matched the 22 original findings.
+- **Performance.** All 120 primary launches agreed on counts and 73.7 MB of index memory. Both candidate runs cancelled 108/108 timed jobs. With polling, single-thread `node_modules` improved by 10.9% and 9.4% and minutes-only by 7.1% and 8.9%. Unranked `.iso` slowed by 4.0% and 3.5%. Across the paired runs, unranked `a` rose from 11.9 to 12.6 ms on one thread. With polling off, ranked `a` slowed by 5.2% and 5.0% on one thread. Ranked `qx` slowed by 4.9% and 3.0% on one thread and 6.6% and 8.1% on eight. Eight-thread ranked `a` also rose 4.1% across both unchecked runs.
+- **Stage 4 comparison.** Checked ranked `.iso` on eight threads was slower in 11 of 13 pairs (+10.3% then +4.0%). Checked ranked `a` on one thread rose 2.4% then 3.2%. The eight-thread `a` shift did not repeat (+11.0% then +0.5%).
+- **Review.** Separating classification from hit recording reduced the initial ranking slowdown. A further experiment with contiguous stacks and custom growth improved some cases while introducing a new slowdown. It was excluded. The independent reviewer found no outstanding correctness, memory, interface or readability concerns. The maintainer approved manifest `b53affa0` with the measured performance changes.
+
+The local report and file hashes are in `build-filelist-stage5-b53affa0/report.md` and `build-filelist-stage5-b53affa0/candidate.sha256`. These artifacts are outside Git.
+
 ## Handoff and updates
 
-Supply the operator's [standard packet](packet.md), all eleven approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 5. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
+Supply the operator's [standard packet](packet.md), all twelve approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 6. Recheck the accepted Stage 4 unchecked Name slowdown. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
 
 After each review, update the table and append a short stage record covering decisions, findings and fixes, [verification results](verification.md), performance changes and any approved deviations. Record human approval separately from the reviewer's recommendation. Add the commit ID once available. Keep raw logs and private builds outside Git.
