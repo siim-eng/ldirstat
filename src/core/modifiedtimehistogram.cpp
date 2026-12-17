@@ -10,11 +10,20 @@ namespace {
 ModifiedTimeHistogram makeEmptyHistogram(uint32_t startMinutes, uint32_t endMinutes) {
     ModifiedTimeHistogram bins{};
     const uint64_t range = endMinutes > startMinutes ? static_cast<uint64_t>(endMinutes - startMinutes) : 0;
+    const uint64_t binCount = bins.size();
+    auto binStart = [startMinutes, range, binCount](size_t index) {
+        return static_cast<uint64_t>(startMinutes) + (range * static_cast<uint64_t>(index) + binCount - 1) / binCount;
+    };
 
     for (size_t i = 0; i < bins.size(); ++i) {
         ModifiedTimeHistogramBin &bin = bins[i];
-        bin.startMinutes = startMinutes + static_cast<uint32_t>((range * i) / bins.size());
-        bin.endMinutes = i + 1 < bins.size() ? startMinutes + static_cast<uint32_t>((range * (i + 1)) / bins.size()) : endMinutes;
+        const uint64_t first = binStart(i);
+        const uint64_t stop = i + 1 < bins.size() ? binStart(i + 1) : static_cast<uint64_t>(endMinutes) + 1;
+        if (first < stop) {
+            bin.hasMinutes = true;
+            bin.startMinutes = static_cast<uint32_t>(first);
+            bin.endMinutes = static_cast<uint32_t>(stop - 1);
+        }
 
         for (size_t categoryIndex = 0; categoryIndex < bin.categories.size(); ++categoryIndex) {
             bin.categories[categoryIndex].category = static_cast<FileCategory>(categoryIndex);

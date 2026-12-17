@@ -365,7 +365,9 @@ void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
     });
     menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() {
         ModifiedTimeHistogramDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
-        dialog.exec();
+        if (dialog.exec() == QDialog::Accepted && dialog.selectedModifiedRange()) {
+            openFileList(ref, TypeFilter::none(), dialog.selectedModifiedRange());
+        }
     });
 }
 
@@ -406,8 +408,8 @@ bool MainWindow::canListFiles(EntryRef dir) const {
     return entryStore_[dir].type == EntryType::Directory;
 }
 
-void MainWindow::openFileList(EntryRef ref, TypeFilter initialTypeFilter) {
-    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter);
+void MainWindow::openFileList(EntryRef ref, TypeFilter initialTypeFilter, std::optional<ModifiedTimeRange> initialModifiedTime) {
+    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter, initialModifiedTime);
 }
 
 void MainWindow::findFiles() {

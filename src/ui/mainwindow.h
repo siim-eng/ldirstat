@@ -2,6 +2,7 @@
 
 #include <QMainWindow>
 #include <QThread>
+#include <optional>
 #include <vector>
 
 #include "direntrystore.h"
@@ -111,7 +112,9 @@ private:
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToEntry(EntryRef ref);
     bool canListFiles(EntryRef dir) const;
-    void openFileList(EntryRef ref, TypeFilter initialTypeFilter = TypeFilter::none());
+    void openFileList(EntryRef ref,
+                      TypeFilter initialTypeFilter = TypeFilter::none(),
+                      std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
     QString pathForEntry(EntryRef ref) const;
 
     QThread *scanThread_ = nullptr;

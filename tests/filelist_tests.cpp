@@ -2436,6 +2436,22 @@ TEST_CASE("filter: modified time range parity with ModifiedTimeHistogramBuilder,
                 CHECK(sumBytes(result.rows) == histBytes);
             }
 
+            // Per-bin parity: each bin's exact inclusive [startMinutes, endMinutes] matches its count and bytes.
+            for (const ModifiedTimeHistogramBin &bin : hist) {
+                if (!bin.hasMinutes) {
+                    CHECK(bin.fileCount == 0);
+                    CHECK(bin.totalSize == 0);
+                    continue;
+                }
+                FileQuery binQuery;
+                binQuery.modifiedTime = ModifiedTimeRange{bin.startMinutes, bin.endMinutes};
+                const QueryResult binResult = runFileQuery(makeRequest(tree, *index, scopeDir, &binQuery, 2));
+                REQUIRE_FALSE(binResult.cancelled);
+                REQUIRE_FALSE(binResult.invalid);
+                CHECK(binResult.rows.size() == bin.fileCount);
+                CHECK(sumBytes(binResult.rows) == bin.totalSize);
+            }
+
             // Category + modified-time intersection matches per-category histogram bin sums.
             for (size_t c = 0; c < FileCategorizer::kCategoryCount; ++c) {
                 FileQuery catAndTime;

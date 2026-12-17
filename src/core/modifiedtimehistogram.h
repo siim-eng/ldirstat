@@ -17,8 +17,10 @@ struct ModifiedTimeHistogramCategoryValue {
 };
 
 struct ModifiedTimeHistogramBin {
+    // Inclusive [startMinutes, endMinutes] minute range assigned to this bin when hasMinutes is true.
     uint32_t startMinutes = 0;
     uint32_t endMinutes = 0;
+    bool hasMinutes = false;
     uint64_t fileCount = 0;
     uint64_t totalSize = 0;
     std::array<ModifiedTimeHistogramCategoryValue, FileCategorizer::kCategoryCount> categories{};

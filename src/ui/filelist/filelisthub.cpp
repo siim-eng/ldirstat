@@ -23,8 +23,11 @@ FileListHub::~FileListHub() {
         delete window.data();
 }
 
-void FileListHub::openWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter) {
-    if (FileListWindow *window = createWindow(scanRoot, root, initialTypeFilter)) window->show();
+void FileListHub::openWindow(EntryRef scanRoot,
+                             EntryRef root,
+                             TypeFilter initialTypeFilter,
+                             std::optional<ModifiedTimeRange> initialModifiedTime) {
+    if (FileListWindow *window = createWindow(scanRoot, root, initialTypeFilter, initialModifiedTime)) window->show();
 }
 
 void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
@@ -43,7 +46,10 @@ void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
     window->focusSearch();
 }
 
-FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter) {
+FileListWindow *FileListHub::createWindow(EntryRef scanRoot,
+                                          EntryRef root,
+                                          TypeFilter initialTypeFilter,
+                                          std::optional<ModifiedTimeRange> initialModifiedTime) {
     if (!scanRoot.valid() || !root.valid()) return nullptr;
     if (!index_ && !indexBuilding_) {
         scanRoot_ = scanRoot;
@@ -51,7 +57,7 @@ FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root, Type
     }
 
     created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
-    auto *window = new FileListWindow(this, root, initialTypeFilter);
+    auto *window = new FileListWindow(this, root, initialTypeFilter, initialModifiedTime);
     windows_.push_back(window);
     created_.emplace_back(window);
     return window;

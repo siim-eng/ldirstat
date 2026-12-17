@@ -153,6 +153,10 @@ launch of the exact command first, then multiply by 2 × launches before startin
 
 ### Recommended commands per code area
 
+See the [2026-12-17 benchmark timings](benchmark-timings.md) for updated comparison costs, including
+metadata filters, additional sort keys and the packed treemap timeout. The table below retains the
+original timings alongside the noise and slowdown detection measurements.
+
 From the repository root, run this setup and the selected table command **in the same Bash invocation**
 so the command can use `$base`. The baseline defaults to `HEAD`. Pass a revision to `bench/buildbase.sh`
 when comparing against another commit.

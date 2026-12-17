@@ -125,11 +125,12 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 
 **Modified Time Histogram…** shows when files in the current subtree were last changed.
 
-- The histogram is split into 24 time bins across the selected date range
+- The histogram is split into 24 time bins across the selected date range, showing each bin's duration in the top summary
 - Use the range slider to narrow the period you want to inspect
 - Use the **Metric** selector to switch between **File Count** and **Total File Size**
 - Each bar is split into file-category blocks, with larger category contributions shown first
 - Hover a bar to see the exact time range and a category breakdown for that bin
+- Click the search button at the end of a populated row to open **Find Files** filtered to that bin's exact time range
 - Modified time is used by default, but if a file's creation time is newer than its modified time, the creation time is used instead
 
 ![Stats](images/stats.png)

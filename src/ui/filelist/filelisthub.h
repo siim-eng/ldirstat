@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -33,7 +34,10 @@ public:
     ~FileListHub() override;
 
     // Opens a new File List window listing the files under `root`, a directory inside the scan at scanRoot.
-    void openWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
+    void openWindow(EntryRef scanRoot,
+                    EntryRef root,
+                    TypeFilter initialTypeFilter = TypeFilter::none(),
+                    std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
     // Raises the newest open window listing `root`, or opens one, and focuses its search field.
     void showWindow(EntryRef scanRoot, EntryRef root);
 
@@ -73,7 +77,10 @@ private:
         std::thread thread;
     };
 
-    FileListWindow *createWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
+    FileListWindow *createWindow(EntryRef scanRoot,
+                                 EntryRef root,
+                                 TypeFilter initialTypeFilter = TypeFilter::none(),
+                                 std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
     void finishJob(uint64_t id, const std::function<void()> &done);
 
     const DirEntryStore &entries_;

@@ -1,6 +1,7 @@
 #include "modifiedtimehistogramdialog.h"
 
 #include "entrytooltip.h"
+#include "iconutil.h"
 #include "modifiedtimehistogram.h"
 #include "rangeslider.h"
 
@@ -8,6 +9,7 @@
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -16,6 +18,7 @@
 #include <QStringList>
 #include <QTimeZone>
 #include <QTimer>
+#include <QToolButton>
 #include <QToolTip>
 #include <QVBoxLayout>
 
@@ -23,8 +26,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace ldirstat {
@@ -180,27 +185,75 @@ std::vector<int> distributeSegmentWidths(const std::vector<HistogramBarSegment> 
     return widths;
 }
 
+struct HistogramLayoutMetrics {
+    int leftMargin = 0;
+    int topMargin = 12;
+    int rightMargin = 0;
+    int labelWidth = 0;
+    int delimiterGap = 10;
+    int delimiterWidth = 0;
+    int barX = 0;
+    int barWidth = 0;
+    int valueLabelX = 0;
+    int valueLabelWidth = 0;
+    int buttonX = 0;
+    int buttonWidth = 0;
+    int buttonHeight = 0;
+    int rowHeight = 18;
+    int rowPitch = 24;
+    int cellHeight = 12;
+};
+
 class ModifiedTimeHistogramWidget : public QWidget {
 public:
     explicit ModifiedTimeHistogramWidget(const ThemeColors &themeColors, QWidget *parent = nullptr)
         : QWidget(parent),
           themeColors_(themeColors) {
         setMouseTracking(true);
+
+        const QIcon findIcon = themedIcon(this, QStringLiteral("edit-find-symbolic"), QStyle::SP_FileDialogContentsView);
+        for (size_t i = 0; i < rowButtons_.size(); ++i) {
+            auto *button = new QToolButton(this);
+            button->setAutoRaise(true);
+            button->setIcon(findIcon);
+            button->setIconSize(QSize(14, 14));
+            button->setEnabled(false);
+            connect(button, &QToolButton::clicked, this, [this, i]() {
+                if (onBinFindRequested_) onBinFindRequested_(i);
+            });
+            rowButtons_[i] = button;
+        }
+        updateRowButtons();
     }
+
+    void setOnBinFindRequested(std::function<void(size_t)> callback) { onBinFindRequested_ = std::move(callback); }
+
+    const ModifiedTimeHistogramBin &bin(size_t index) const { return bins_[index]; }
 
     void setBins(const ModifiedTimeHistogram &bins) {
         bins_ = bins;
+        updateRowButtons();
         update();
     }
 
     void setMetricMode(HistogramMetricMode mode) {
         if (metricMode_ == mode) return;
         metricMode_ = mode;
+        updateRowButtons();
         update();
     }
 
-    QSize minimumSizeHint() const override { return {720, 620}; }
-    QSize sizeHint() const override { return {880, 680}; }
+    QSize minimumSizeHint() const override {
+        const HistogramLayoutMetrics layout = computeLayoutMetrics();
+        const int minHeight =
+            std::max(620, layout.topMargin + static_cast<int>(kModifiedTimeHistogramBinCount) * layout.rowPitch + 8);
+        return {720, minHeight};
+    }
+
+    QSize sizeHint() const override {
+        const QSize minSize = minimumSizeHint();
+        return {880, std::max(680, minSize.height())};
+    }
 
 protected:
     void paintEvent(QPaintEvent * /*event*/) override {
@@ -212,22 +265,7 @@ protected:
         painter.setPen(textColor);
 
         const QFontMetrics metrics(font());
-        const int labelWidth = metrics.horizontalAdvance(QStringLiteral("0000-00-00 00:00"));
-        const int leftMargin = 0;
-        const int topMargin = 12;
-        const int rightMargin = 0;
-        const int rowPitch = 24;
-        const int rowHeight = 18;
-        const int delimiterGap = 10;
-        const int delimiterWidth = metrics.horizontalAdvance(QStringLiteral("|"));
-        int valueLabelWidth = 0;
-        for (const ModifiedTimeHistogramBin &bin : bins_)
-            valueLabelWidth = std::max(valueLabelWidth, metrics.horizontalAdvance(formatBarMetricLabel(bin, metricMode_)));
-        const int valueLabelGap = valueLabelWidth > 0 ? 10 : 0;
-        const int barX = leftMargin + labelWidth + delimiterGap + delimiterWidth + 8;
-        const int valueLabelX = std::max(barX, width() - rightMargin - valueLabelWidth);
-        const int barWidth = std::max(0, valueLabelX - valueLabelGap - barX);
-        const int cellHeight = 12;
+        const HistogramLayoutMetrics layout = computeLayoutMetrics();
 
         std::array<QRect, kModifiedTimeHistogramBinCount> barRects{};
         uint64_t maxValue = 0;
@@ -236,22 +274,22 @@ protected:
 
         for (size_t i = 0; i < bins_.size(); ++i) {
             const ModifiedTimeHistogramBin &bin = bins_[i];
-            const int rowY = topMargin + static_cast<int>(i) * rowPitch;
-            const int textBaseline = rowY + rowHeight - 4;
-            const QString label = formatHistogramMinutes(bin.startMinutes);
+            const int rowY = layout.topMargin + static_cast<int>(i) * layout.rowPitch;
+            const int textBaseline = rowY + (layout.rowHeight + metrics.ascent() - metrics.descent()) / 2;
+            const QString label = bin.hasMinutes ? formatHistogramMinutes(bin.startMinutes) : QStringLiteral("—");
             const QString valueLabel = formatBarMetricLabel(bin, metricMode_);
 
-            painter.drawText(leftMargin, textBaseline, label);
-            painter.drawText(leftMargin + labelWidth + delimiterGap, textBaseline, QStringLiteral("|"));
-            if (!valueLabel.isEmpty()) painter.drawText(valueLabelX, textBaseline, valueLabel);
+            painter.drawText(layout.leftMargin, textBaseline, label);
+            painter.drawText(layout.leftMargin + layout.labelWidth + layout.delimiterGap, textBaseline, QStringLiteral("|"));
+            if (!valueLabel.isEmpty()) painter.drawText(layout.valueLabelX, textBaseline, valueLabel);
 
             const uint64_t value = metricValue(bin, metricMode_);
-            if (value == 0 || maxValue == 0 || barWidth <= 0) continue;
+            if (value == 0 || maxValue == 0 || layout.barWidth <= 0) continue;
 
-            int filledWidth = static_cast<int>(std::lround(static_cast<long double>(value) * barWidth / maxValue));
-            filledWidth = std::clamp(filledWidth, 1, barWidth);
+            int filledWidth = static_cast<int>(std::lround(static_cast<long double>(value) * layout.barWidth / maxValue));
+            filledWidth = std::clamp(filledWidth, 1, layout.barWidth);
 
-            const int cellY = rowY + (rowHeight - cellHeight) / 2;
+            const int cellY = rowY + (layout.rowHeight - layout.cellHeight) / 2;
             std::vector<HistogramBarSegment> segments;
             segments.reserve(bin.categories.size());
             for (const ModifiedTimeHistogramCategoryValue &category : bin.categories) {
@@ -271,25 +309,43 @@ protected:
             const int contentWidth = std::max(0, filledWidth - separatorWidth * separatorCount);
             const std::vector<int> segmentWidths = distributeSegmentWidths(segments, contentWidth, value);
 
-            int segmentX = barX;
+            int segmentX = layout.barX;
             for (size_t segmentIndex = 0; segmentIndex < segments.size(); ++segmentIndex) {
                 const int segmentWidth = segmentWidths[segmentIndex];
                 if (segmentWidth > 0) {
-                    painter.fillRect(QRect(segmentX, cellY, segmentWidth, cellHeight),
+                    painter.fillRect(QRect(segmentX, cellY, segmentWidth, layout.cellHeight),
                                      themeColors_.colorForFileCategory(segments[segmentIndex].category));
                     segmentX += segmentWidth;
                 }
 
                 if (segmentIndex + 1 < segments.size() && separatorWidth > 0) {
-                    painter.fillRect(QRect(segmentX, cellY, separatorWidth, cellHeight), background);
+                    painter.fillRect(QRect(segmentX, cellY, separatorWidth, layout.cellHeight), background);
                     segmentX += separatorWidth;
                 }
             }
 
-            barRects[i] = QRect(barX, cellY, filledWidth, cellHeight);
+            barRects[i] = QRect(layout.barX, cellY, filledWidth, layout.cellHeight);
         }
 
         barRects_ = barRects;
+    }
+
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        positionRowButtons();
+    }
+
+    void changeEvent(QEvent *event) override {
+        QWidget::changeEvent(event);
+        if (event->type() == QEvent::StyleChange || event->type() == QEvent::PaletteChange) {
+            const QIcon findIcon = themedIcon(this, QStringLiteral("edit-find-symbolic"), QStyle::SP_FileDialogContentsView);
+            for (QToolButton *button : rowButtons_)
+                button->setIcon(findIcon);
+        }
+        if (event->type() == QEvent::FontChange || event->type() == QEvent::StyleChange) {
+            updateGeometry();
+            positionRowButtons();
+        }
     }
 
     void mouseMoveEvent(QMouseEvent *event) override {
@@ -312,6 +368,67 @@ protected:
     }
 
 private:
+    HistogramLayoutMetrics computeLayoutMetrics() const {
+        constexpr int kButtonGap = 8;
+
+        const QFontMetrics metrics(font());
+        const QSize buttonHint = rowButtons_.front() ? rowButtons_.front()->sizeHint() : QSize(22, 20);
+
+        HistogramLayoutMetrics layout;
+        layout.labelWidth = metrics.horizontalAdvance(QStringLiteral("0000-00-00 00:00"));
+        layout.delimiterWidth = metrics.horizontalAdvance(QStringLiteral("|"));
+        layout.buttonWidth = std::max(22, buttonHint.width());
+        layout.buttonHeight = std::max(20, buttonHint.height());
+        layout.rowHeight = std::max(18, std::max(metrics.height(), layout.buttonHeight));
+        layout.rowPitch = std::max(24, layout.rowHeight + 4);
+
+        for (const ModifiedTimeHistogramBin &bin : bins_) {
+            layout.valueLabelWidth =
+                std::max(layout.valueLabelWidth, metrics.horizontalAdvance(formatBarMetricLabel(bin, metricMode_)));
+        }
+        const int valueLabelGap = layout.valueLabelWidth > 0 ? 10 : 0;
+        layout.barX = layout.leftMargin + layout.labelWidth + layout.delimiterGap + layout.delimiterWidth + 8;
+        layout.buttonX = std::max(layout.barX, width() - layout.rightMargin - layout.buttonWidth);
+        layout.valueLabelX = std::max(layout.barX, layout.buttonX - kButtonGap - layout.valueLabelWidth);
+        layout.barWidth = std::max(0, layout.valueLabelX - valueLabelGap - layout.barX);
+        return layout;
+    }
+
+    void positionRowButtons() {
+        const HistogramLayoutMetrics layout = computeLayoutMetrics();
+        for (size_t i = 0; i < rowButtons_.size(); ++i) {
+            const int rowY = layout.topMargin + static_cast<int>(i) * layout.rowPitch;
+            const int buttonY = rowY + (layout.rowHeight - layout.buttonHeight) / 2;
+            rowButtons_[i]->setGeometry(layout.buttonX, buttonY, layout.buttonWidth, layout.buttonHeight);
+        }
+    }
+
+    void updateRowButtons() {
+        positionRowButtons();
+        for (size_t i = 0; i < rowButtons_.size(); ++i) {
+            const ModifiedTimeHistogramBin &bin = bins_[i];
+            QToolButton *button = rowButtons_[i];
+            const bool actionable = bin.hasMinutes && bin.fileCount > 0;
+            button->setEnabled(actionable);
+
+            if (actionable) {
+                const QString from = formatHistogramMinutes(bin.startMinutes);
+                const QString through = formatHistogramMinutes(bin.endMinutes);
+                const QString files = bin.fileCount == 1 ? QObject::tr("1 file") : QObject::tr("%1 files").arg(bin.fileCount);
+                button->setToolTip(QObject::tr("Find %1 modified %2 – %3").arg(files, from, through));
+                button->setAccessibleName(QObject::tr("Find files modified %1 – %2").arg(from, through));
+            } else if (bin.hasMinutes) {
+                const QString from = formatHistogramMinutes(bin.startMinutes);
+                const QString through = formatHistogramMinutes(bin.endMinutes);
+                button->setToolTip(QObject::tr("No files in this bin (%1 – %2)").arg(from, through));
+                button->setAccessibleName(QObject::tr("No files modified %1 – %2").arg(from, through));
+            } else {
+                button->setToolTip(QObject::tr("No minutes in this bin"));
+                button->setAccessibleName(QObject::tr("Empty bin"));
+            }
+        }
+    }
+
     int hitTest(const QPoint &pos) const {
         for (size_t i = 0; i < barRects_.size(); ++i) {
             if (barRects_[i].isValid() && barRects_[i].contains(pos)) return static_cast<int>(i);
@@ -321,11 +438,10 @@ private:
 
     QString tooltipForBin(size_t index) const {
         const ModifiedTimeHistogramBin &bin = bins_[index];
-        uint32_t endMinutes = bin.endMinutes;
-        if (index + 1 < bins_.size() && endMinutes > bin.startMinutes) --endMinutes;
+        if (!bin.hasMinutes) return {};
 
         QStringList lines;
-        lines << QStringLiteral("%1 - %2").arg(formatHistogramMinutes(bin.startMinutes), formatHistogramMinutes(endMinutes));
+        lines << QStringLiteral("%1 - %2").arg(formatHistogramMinutes(bin.startMinutes), formatHistogramMinutes(bin.endMinutes));
         lines << formatPrimaryMetric(bin, metricMode_);
 
         std::vector<ModifiedTimeHistogramCategoryValue> categories;
@@ -354,6 +470,8 @@ private:
 
     ModifiedTimeHistogram bins_{};
     std::array<QRect, kModifiedTimeHistogramBinCount> barRects_{};
+    std::array<QToolButton *, kModifiedTimeHistogramBinCount> rowButtons_{};
+    std::function<void(size_t)> onBinFindRequested_;
     HistogramMetricMode metricMode_ = HistogramMetricMode::FileCount;
     int hoveredBinIndex_ = -1;
     ThemeColors themeColors_;
@@ -521,15 +639,22 @@ void applyHistogramDialogState(const std::shared_ptr<HistogramDialogState> &stat
         return;
     }
 
+    const uint64_t spanMinutes = state->appliedUpperMinutes >= state->appliedLowerMinutes
+                                     ? static_cast<uint64_t>(state->appliedUpperMinutes - state->appliedLowerMinutes)
+                                     : 0;
     widgets.summaryLabel->setText(
-        QObject::tr("Showing 24 bins from %1 to %2 for the current directory and all subdirectories.")
-            .arg(formatHistogramDate(state->appliedLowerMinutes), formatHistogramDate(state->appliedUpperMinutes)));
+        QObject::tr("Showing %1 bins (%2 each) from %3 to %4 for the current directory and all subdirectories.")
+            .arg(kModifiedTimeHistogramBinCount)
+            .arg(formatHistogramBucketDuration(spanMinutes),
+                 formatHistogramDate(state->appliedLowerMinutes),
+                 formatHistogramDate(state->appliedUpperMinutes)));
 }
 
 void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
                                    const std::shared_ptr<HistogramDialogState> &state,
                                    EntryRef dirRef,
-                                   const HistogramDialogWidgets &widgets) {
+                                   const HistogramDialogWidgets &widgets,
+                                   const std::function<void(ModifiedTimeRange)> &onAcceptRange) {
     QLabel *rangeLabel = widgets.selectedRangeLabel;
     QTimer *timer = widgets.debounceTimer;
     QObject::connect(widgets.rangeSlider, &RangeSlider::rangeChanged, dialog, [state, rangeLabel, timer](int lower, int upper) {
@@ -547,9 +672,38 @@ void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
     QObject::connect(widgets.metricCombo, qOverload<int>(&QComboBox::currentIndexChanged), dialog, [histogramWidget](int index) {
         histogramWidget->setMetricMode(metricModeForIndex(index));
     });
+
+    histogramWidget->setOnBinFindRequested([histogramWidget, timer, onAcceptRange](size_t binIndex) {
+        const ModifiedTimeHistogramBin &bin = histogramWidget->bin(binIndex);
+        if (!bin.hasMinutes || bin.fileCount == 0) return;
+        timer->stop();
+        onAcceptRange(ModifiedTimeRange{bin.startMinutes, bin.endMinutes});
+    });
 }
 
 } // namespace
+
+QString formatHistogramBucketDuration(uint64_t spanMinutes) {
+    constexpr uint64_t kMinutesPerHour = 60;
+    constexpr uint64_t kMinutesPerDay = 24 * kMinutesPerHour;
+    constexpr uint64_t kBins = kModifiedTimeHistogramBinCount;
+
+    const uint64_t bucketMinutes = std::max<uint64_t>(1, (spanMinutes + kBins / 2) / kBins);
+    const bool approximate = spanMinutes >= kBins && (spanMinutes % kBins) != 0;
+
+    const uint64_t days = bucketMinutes / kMinutesPerDay;
+    const uint64_t hours = (bucketMinutes % kMinutesPerDay) / kMinutesPerHour;
+    const uint64_t minutes = bucketMinutes % kMinutesPerHour;
+
+    QStringList parts;
+    if (days > 0) parts << (days == 1 ? QObject::tr("1 day") : QObject::tr("%1 days").arg(days));
+    if (hours > 0) parts << (hours == 1 ? QObject::tr("1 hour") : QObject::tr("%1 hours").arg(hours));
+    if (minutes > 0 || parts.isEmpty())
+        parts << (minutes == 1 ? QObject::tr("1 minute") : QObject::tr("%1 minutes").arg(minutes));
+
+    const QString joined = parts.join(QStringLiteral(", "));
+    return approximate ? QStringLiteral("~%1").arg(joined) : joined;
+}
 
 ModifiedTimeHistogramDialog::ModifiedTimeHistogramDialog(const DirEntryStore &store,
                                                          const NameStore &names,
@@ -561,8 +715,13 @@ ModifiedTimeHistogramDialog::ModifiedTimeHistogramDialog(const DirEntryStore &st
     const QString directoryPath = QDir::toNativeSeparators(entryFullPath(store, names, dirRef));
     configureDialogShell(this, directoryPath);
     const HistogramDialogWidgets widgets = buildHistogramDialogWidgets(this, directoryPath, themeColors, *state);
-    connectHistogramDialogSignals(this, state, dirRef, widgets);
+    connectHistogramDialogSignals(this, state, dirRef, widgets, [this](ModifiedTimeRange range) { acceptBinRange(range); });
     applyHistogramDialogState(state, dirRef, widgets);
+}
+
+void ModifiedTimeHistogramDialog::acceptBinRange(ModifiedTimeRange range) {
+    selectedModifiedRange_ = range;
+    accept();
 }
 
 } // namespace ldirstat

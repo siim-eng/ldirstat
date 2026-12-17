@@ -39,7 +39,10 @@ class FileListWindow : public QWidget {
     Q_OBJECT
 
 public:
-    FileListWindow(FileListHub *hub, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
+    FileListWindow(FileListHub *hub,
+                   EntryRef root,
+                   TypeFilter initialTypeFilter = TypeFilter::none(),
+                   std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
     ~FileListWindow() override;
 
     EntryRef root() const { return root_; }

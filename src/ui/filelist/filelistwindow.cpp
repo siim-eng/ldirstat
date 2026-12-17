@@ -76,11 +76,16 @@ bool sumBytes(const std::vector<uint32_t> &rows, const QueryRequest &request, ui
 
 } // namespace
 
-FileListWindow::FileListWindow(FileListHub *hub, EntryRef root, TypeFilter initialTypeFilter)
+FileListWindow::FileListWindow(FileListHub *hub,
+                               EntryRef root,
+                               TypeFilter initialTypeFilter,
+                               std::optional<ModifiedTimeRange> initialModifiedTime)
     : QWidget(nullptr, Qt::Window),
       hub_(hub),
       root_(root),
-      typeFilter_(initialTypeFilter) {
+      typeFilter_(initialTypeFilter),
+      modifiedPreset_(initialModifiedTime ? ModifiedPreset::Custom : ModifiedPreset::Any),
+      modifiedTime_(initialModifiedTime) {
     setAttribute(Qt::WA_DeleteOnClose);
     // Closing the main window quits the application even while search windows are open.
     setAttribute(Qt::WA_QuitOnClose, false);
