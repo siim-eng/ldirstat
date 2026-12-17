@@ -277,6 +277,7 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
 }
 
 bool appendLsblkVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes) {
+    // NOLINTNEXTLINE(bugprone-command-processor): fixed command string, no user input.
     FILE *pipe = popen("lsblk -P -b -o PATH,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO", "r");
     if (!pipe) return false;
 

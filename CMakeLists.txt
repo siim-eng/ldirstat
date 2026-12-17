@@ -40,6 +40,13 @@ add_library(ldirstat_core STATIC
     src/core/packedtreemap.cpp
     src/core/headertreemap.cpp
     src/core/filesystem.cpp
+    src/core/filelist/fileindex.cpp
+    src/core/filelist/filefilter.cpp
+    src/core/filelist/filematch.cpp
+    src/core/filelist/filequery.cpp
+    src/core/filelist/filequeryrunner.cpp
+    src/core/filelist/filesort.cpp
+    src/core/filelist/filestrip.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_link_libraries(ldirstat_core PRIVATE pthread)
@@ -51,12 +58,21 @@ add_library(ldirstat_ui STATIC
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
+    src/ui/filelist/filelistdelegate.cpp
+    src/ui/filelist/filelistfilters.cpp
+    src/ui/filelist/filelisthub.cpp
+    src/ui/filelist/filelistmodel.cpp
+    src/ui/filelist/filelistsnapshot.cpp
+    src/ui/filelist/filelistwindow.cpp
+    src/ui/filelist/filetypepicker.cpp
+    src/ui/filelist/modifiedrangedialog.cpp
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
     src/ui/modifiedtimehistogramdialog.cpp
     src/ui/packedtreemapwidget.cpp
     src/ui/rangeslider.cpp
+    src/ui/recentdirectories.cpp
     src/ui/scanprogresswidget.cpp
     src/ui/welcomewidget.cpp
 )
@@ -109,6 +125,9 @@ target_link_libraries(gentree PRIVATE ldirstat_core)
 
 add_executable(graphbench bench/graphbench.cpp)
 target_link_libraries(graphbench PRIVATE ldirstat_core)
+
+add_executable(filelistbench bench/filelistbench.cpp)
+target_link_libraries(filelistbench PRIVATE ldirstat_core)
 
 # Static analysis: cmake -B build -DENABLE_CPPCHECK=ON
 option(ENABLE_CPPCHECK "Run cppcheck during build" OFF)
@@ -182,4 +201,29 @@ if(BUILD_TESTING)
     target_include_directories(modifiedtimehistogram_tests PRIVATE third_party)
     target_link_libraries(modifiedtimehistogram_tests PRIVATE ldirstat_core)
     add_test(NAME modifiedtimehistogram_tests COMMAND modifiedtimehistogram_tests)
+
+    add_executable(filelist_tests tests/filelist_tests.cpp)
+    target_include_directories(filelist_tests PRIVATE third_party)
+    target_link_libraries(filelist_tests PRIVATE ldirstat_core)
+    add_test(NAME filelist_tests COMMAND filelist_tests)
+
+    add_executable(recentdirectories_tests tests/recentdirectories_tests.cpp)
+    target_include_directories(recentdirectories_tests PRIVATE third_party)
+    target_link_libraries(recentdirectories_tests PRIVATE ldirstat_ui)
+    add_test(NAME recentdirectories_tests COMMAND recentdirectories_tests)
+
+    add_executable(filelistfilters_tests tests/filelistfilters_tests.cpp)
+    target_include_directories(filelistfilters_tests PRIVATE third_party)
+    target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
+    add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
+
+    add_executable(filecategorystats_tests tests/filecategorystats_tests.cpp)
+    target_include_directories(filecategorystats_tests PRIVATE third_party)
+    target_link_libraries(filecategorystats_tests PRIVATE ldirstat_ui)
+    add_test(NAME filecategorystats_tests COMMAND filecategorystats_tests)
+
+    add_executable(modifiedtimehistogramdialog_tests tests/modifiedtimehistogramdialog_tests.cpp)
+    target_include_directories(modifiedtimehistogramdialog_tests PRIVATE third_party)
+    target_link_libraries(modifiedtimehistogramdialog_tests PRIVATE ldirstat_ui)
+    add_test(NAME modifiedtimehistogramdialog_tests COMMAND modifiedtimehistogramdialog_tests)
 endif()

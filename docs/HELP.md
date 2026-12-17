@@ -10,6 +10,14 @@ When you open LDirStat, the welcome screen gives you a few quick ways to begin:
 - **Open Root** scans the main filesystem starting at `/`
 - **Open Other Directory...** lets you choose any folder
 
+**Recent Directories** shows the last 8 directories you scanned, newest first. Scanning a directory again moves it to the top, so each directory is listed once. A scan that you stop, or that fails, is not added. Your home folder and `/` are not listed, because **Open Home** and **Open Root** are always there.
+
+- Click an entry to scan that directory again
+- Right-click an entry to remove it, or to clear the whole list
+- If a directory can't be found, for example because its drive is unplugged, LDirStat asks whether to remove it from the list
+
+The list is saved in `~/.config/LDirStat/LDirStat.conf`.
+
 Below that is a list of available filesystems and devices.
 
 - Click a mounted filesystem to scan it
@@ -80,8 +88,8 @@ The directory list is a column browser. Each column shows the contents of one fo
 - Use left, right, up and down arrow keys for fast navigation between directories
 - The footer shows totals for the visible items in that column
 - Use the **Filter** box at the top of a column to narrow the list
-- The small menu next to the filter gives quick selection actions such as **Select All**, **Clear Filter**, and **Invert Selection**
-- The same menu also includes **File Category Statistics...** and **Modified Time Histogram...**
+- The **Directory Actions** menu next to the filter lets you **Select All**, **Invert Selection**, or **Clear Filter**
+- The same menu lets you search and analyze the directory shown in that column
 
 Mount points that were skipped during the original scan are marked with **`mnt`** instead of a size.
 
@@ -91,29 +99,38 @@ Mount points that were skipped during the original scan are marked with **`mnt`*
 ![Directory column](images/column2.png)
 ![Directory column](images/column3.png)
 
-## Statistics Dialogs
+## Directory Analysis
 
-The filter menu in each directory column includes two dialogs that analyze the current directory and all subdirectories.
+Open **Directory Actions** next to a column's filter to analyze that column's directory. You can also right-click a directory in the list or graph to analyze it directly. All three tools include subdirectories, even when a column filter hides some entries.
+
+### Find Files
+
+**Find Files…** lists the files under the chosen directory. The window title shows the full directory path.
+
+- Type in the search field to match paths, or select **Filename only** to search just file names
+- Use **Type** and **Modified** to narrow the results
+- Press **Ctrl+F** in the main window to search the entire scan
 
 ### File Category Statistics
 
-**File Category Statistics...** shows a category breakdown for the current subtree.
+**File Category Statistics…** shows a category breakdown for the current subtree.
 
 - Categories are grouped by file type, such as archives, documents, images, source files, and videos
 - Each top-level row shows the file count and total size for that category
 - Expand a category to see the individual file types that contribute to it
+- Select a category or file type and choose **Find Files** to list those files
 - The color swatch matches the colors used elsewhere in the app for file categories
-- This dialog analyzes the full subtree for that directory, even if a text filter is active
 
 ### Modified Time Histogram
 
-**Modified Time Histogram...** shows when files in the current subtree were last changed.
+**Modified Time Histogram…** shows when files in the current subtree were last changed.
 
-- The histogram is split into 24 time bins across the selected date range
+- The histogram is split into 24 time bins across the selected date range, showing each bin's duration in the top summary
 - Use the range slider to narrow the period you want to inspect
 - Use the **Metric** selector to switch between **File Count** and **Total File Size**
 - Each bar is split into file-category blocks, with larger category contributions shown first
 - Hover a bar to see the exact time range and a category breakdown for that bin
+- Click the search button at the end of a populated row to open **Find Files** filtered to that bin's exact time range
 - Modified time is used by default, but if a file's creation time is newer than its modified time, the creation time is used instead
 
 ![Stats](images/stats.png)
@@ -144,7 +161,7 @@ Common actions include:
 - **Move to Trash**
 - **Delete Permanently**
 
-For mount points, the menu also includes **Continue Scanning at Mount Point**.
+For scanned directories, the menu also includes **Find Files…**, **File Category Statistics…**, and **Modified Time Histogram…**. For skipped mount points, choose **Continue Scanning at Mount Point**.
 
 Notes:
 
@@ -166,6 +183,9 @@ Notes:
 | Ctrl+C | Copy the selected item path |
 | Delete | Move selected items to trash |
 | Ctrl+Delete | Permanently delete selected items |
+| Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
+| Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
+| Delete on the Type or Modified button in Find Files | Clear that filter |
 | Escape | Close a dialog (does not close the main window) |
 | Ctrl+Q | Quit LDirStat (stops a scan in progress) |
 

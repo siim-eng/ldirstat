@@ -117,6 +117,14 @@ public:
         return {&page->data[ref.offset], ref.length};
     }
 
+    // Lock-free get() for hot read loops (file list filter and sort). Valid only while no thread can
+    // call allocateAppendCursor(), add() or clear(), e.g. after a scan has finished: allocating a page
+    // can reallocate pages_ under the reader. Many threads may call it concurrently.
+    std::string_view getUnlocked(NameRef ref) const {
+        const Page *page = pages_[ref.pageId].get();
+        return {&page->data[ref.offset], ref.length};
+    }
+
     uint32_t pageCount() const {
         std::shared_lock lock(mutex_);
         return static_cast<uint32_t>(pages_.size());

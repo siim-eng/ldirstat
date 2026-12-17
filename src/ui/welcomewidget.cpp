@@ -1,12 +1,18 @@
 #include "welcomewidget.h"
+#include "appsettings.h"
 #include "filesystem.h"
 #include "iconutil.h"
+#include "recentdirectories.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QFont>
+#include <QFontMetrics>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStyle>
@@ -15,6 +21,31 @@
 namespace ldirstat {
 
 namespace {
+
+constexpr int kRecentColumnCount = 4;
+constexpr int kRecentPathWidth = 200; // longer paths are elided in the middle; the tooltip has the full path
+
+void clearGridLayout(QGridLayout *layout) {
+    while (auto *item = layout->takeAt(0)) {
+        delete item->widget();
+        delete item;
+    }
+}
+
+QLabel *makeSectionHeader(const QString &text) {
+    auto *header = new QLabel(text);
+    QFont headerFont = header->font();
+    headerFont.setPointSize(12);
+    headerFont.setBold(true);
+    header->setFont(headerFont);
+    header->setAlignment(Qt::AlignCenter);
+    return header;
+}
+
+// A '&' in a button text marks a mnemonic; a folder name such as "R&D" must show the '&' itself.
+QString escapeMnemonics(QString text) {
+    return text.replace(QLatin1Char('&'), QStringLiteral("&&"));
+}
 
 QString formatSize(uint64_t bytes) {
     if (bytes < 1024) return QString::number(bytes) + " B";
@@ -114,13 +145,19 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 
     layout->addSpacing(24);
 
-    auto *fsHeader = new QLabel(tr("Open a File System"));
-    QFont headerFont = fsHeader->font();
-    headerFont.setPointSize(12);
-    headerFont.setBold(true);
-    fsHeader->setFont(headerFont);
-    fsHeader->setAlignment(Qt::AlignCenter);
-    layout->addWidget(fsHeader);
+    recentSection_ = new QWidget(container);
+    auto *recentSectionLayout = new QVBoxLayout(recentSection_);
+    recentSectionLayout->setContentsMargins(0, 0, 0, 0);
+    recentSectionLayout->addWidget(makeSectionHeader(tr("Recent Directories")));
+    recentSectionLayout->addSpacing(8);
+    recentLayout_ = new QGridLayout();
+    recentLayout_->setAlignment(Qt::AlignCenter);
+    recentSectionLayout->addLayout(recentLayout_);
+    recentSectionLayout->addSpacing(24);
+    recentSection_->setVisible(false);
+    layout->addWidget(recentSection_);
+
+    layout->addWidget(makeSectionHeader(tr("Open a File System")));
 
     layout->addSpacing(8);
 
@@ -143,10 +180,7 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 }
 
 void WelcomeWidget::populate(const FileSystems &fileSystems) {
-    while (auto *item = fsLayout_->takeAt(0)) {
-        if (auto *widget = item->widget()) delete widget;
-        delete item;
-    }
+    clearGridLayout(fsLayout_);
 
     constexpr int kColumnCount = 3;
     int idx = 0;
@@ -208,6 +242,86 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
     }
 
     setBusy(busy_, busyStatus_);
+}
+
+void WelcomeWidget::refreshRecentDirectories() {
+    clearGridLayout(recentLayout_);
+
+    AppSettings settings;
+    const QStringList paths = recentDirectories(settings);
+
+    QFont buttonFont = font();
+    buttonFont.setPointSize(10);
+    const QFontMetrics metrics(buttonFont);
+    const QIcon icon = themedIcon(this, QStringLiteral("folder-symbolic"), QStyle::SP_DirIcon);
+
+    for (qsizetype i = 0; i < paths.size(); ++i) {
+        const QString &path = paths[i];
+        // The folder name, then its path ("/" is never listed, so every entry has a name).
+        const QString name = QFileInfo(path).fileName(); // string only, no file system access
+        const QString text = name + QLatin1Char('\n') + metrics.elidedText(path, Qt::ElideMiddle, kRecentPathWidth);
+        auto *btn = new QPushButton(escapeMnemonics(text));
+        btn->setFont(buttonFont);
+        btn->setIcon(icon);
+        btn->setIconSize(QSize(24, 24));
+        btn->setMinimumHeight(56);
+        btn->setMinimumWidth(220);
+        btn->setToolTip(path);
+        btn->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(btn, &QPushButton::clicked, this, [this, path]() { openRecentDirectory(path); });
+        connect(btn, &QWidget::customContextMenuRequested, this, [this, btn, path](const QPoint &pos) {
+            showRecentDirectoryMenu(path, btn->mapToGlobal(pos));
+        });
+
+        const int idx = static_cast<int>(i);
+        recentLayout_->addWidget(btn, idx / kRecentColumnCount, idx % kRecentColumnCount);
+    }
+
+    recentSection_->setVisible(!paths.isEmpty());
+    setBusy(busy_, busyStatus_);
+}
+
+void WelcomeWidget::openRecentDirectory(const QString &path) {
+    if (QFileInfo(path).isDir()) {
+        emit scanRequested(path);
+        return;
+    }
+
+    // A removable drive may only be unplugged, so the entry is kept unless the user removes it.
+    QMessageBox box(QMessageBox::Warning,
+                    tr("Directory Not Found"),
+                    tr("\"%1\" can't be found. It may have been moved or deleted, or its drive may not be mounted.\n\n"
+                       "Remove it from Recent Directories?")
+                        .arg(path),
+                    QMessageBox::NoButton,
+                    this);
+    QPushButton *removeButton = box.addButton(tr("Remove from List"), QMessageBox::DestructiveRole);
+    QPushButton *keepButton = box.addButton(tr("Keep"), QMessageBox::RejectRole);
+    box.setDefaultButton(removeButton);
+    box.setEscapeButton(keepButton);
+    box.exec();
+    if (box.clickedButton() != removeButton) return;
+
+    AppSettings settings;
+    removeRecentDirectory(settings, path);
+    // We are inside the clicked button's signal, and refreshing deletes that button.
+    QMetaObject::invokeMethod(this, &WelcomeWidget::refreshRecentDirectories, Qt::QueuedConnection);
+}
+
+void WelcomeWidget::showRecentDirectoryMenu(const QString &path, const QPoint &globalPos) {
+    QMenu menu(this);
+    const QAction *removeAction = menu.addAction(tr("Remove from Recent Directories"));
+    const QAction *clearAction = menu.addAction(tr("Clear Recent Directories"));
+    const QAction *chosen = menu.exec(globalPos);
+    if (!chosen) return;
+
+    AppSettings settings;
+    if (chosen == removeAction)
+        removeRecentDirectory(settings, path);
+    else if (chosen == clearAction)
+        clearRecentDirectories(settings);
+    // We are inside the button's context menu signal, and refreshing deletes that button.
+    QMetaObject::invokeMethod(this, &WelcomeWidget::refreshRecentDirectories, Qt::QueuedConnection);
 }
 
 void WelcomeWidget::setBusy(bool busy, const QString &status) {

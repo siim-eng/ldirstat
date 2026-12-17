@@ -46,10 +46,17 @@ void MainWindowBuilder::configureWindow(MainWindow *w) {
     w->resize(1200, 800);
 
     auto *quitAction = new QAction(MainWindow::tr("Quit"), w);
-    quitAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
+    quitAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Q), QKeySequence(Qt::Key_Escape)});
     quitAction->setShortcutContext(Qt::WindowShortcut);
+    quitAction->setAutoRepeat(false);
     w->addAction(quitAction);
     QObject::connect(quitAction, &QAction::triggered, w, &QWidget::close);
+
+    auto *findAction = new QAction(MainWindow::tr("Find Files"), w);
+    findAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_F));
+    findAction->setShortcutContext(Qt::WindowShortcut);
+    w->addAction(findAction);
+    QObject::connect(findAction, &QAction::triggered, w, &MainWindow::findFiles);
 }
 
 void MainWindowBuilder::buildToolbar(MainWindow *w) {
@@ -249,6 +256,7 @@ void MainWindowBuilder::connectCoreSignals(MainWindow *w) {
     QObject::connect(w->flameGraphWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
     QObject::connect(w->headerTreeMapWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
     QObject::connect(w->packedTreeMapWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
+    QObject::connect(w->dirListView_, &DirListView::directoryMenuCreated, w, &MainWindow::addDirectoryActions);
     QObject::connect(w->dirListView_, &DirListView::contextMenuRequested, w, &MainWindow::showDirListContextMenu);
     QObject::connect(w->flameGraphWidget_, &GraphWidget::contextMenuRequested, w, &MainWindow::showEntryContextMenu);
     QObject::connect(w->headerTreeMapWidget_, &GraphWidget::contextMenuRequested, w, &MainWindow::showEntryContextMenu);

@@ -354,6 +354,39 @@ TEST_CASE("entries whose stat fails add no allocated bytes") {
     CHECK(entryStore[rootRef].allocatedSize == referenceAllocatedBytes(tempDir.path));
 }
 
+TEST_CASE("scan fails for a root that can't be listed and succeeds for an empty directory") {
+    TempDir tempDir;
+    ldirstat::DirEntryStore entryStore;
+    ldirstat::NameStore nameStore;
+    ldirstat::Scanner scanner(entryStore, nameStore);
+
+    const fs::path emptyPath = tempDir.path / "empty";
+    REQUIRE(fs::create_directory(emptyPath));
+    const ldirstat::EntryRef emptyRef = scanner.scan(emptyPath.string(), 2);
+    REQUIRE(emptyRef.valid());
+    CHECK(entryStore[emptyRef].childCount == 0);
+
+    const fs::path filePath = tempDir.path / "file.txt";
+    writeFile(filePath, "not a directory");
+    CHECK_FALSE(scanner.scan(filePath.string(), 2).valid());
+    CHECK_FALSE(scanner.scan((tempDir.path / "missing").string(), 2).valid());
+
+    if (::geteuid() == 0) return; // root can open any directory
+
+    const fs::path lockedPath = tempDir.path / "locked";
+    REQUIRE(fs::create_directory(lockedPath));
+    writeFile(lockedPath / "hidden.bin", "hidden");
+    struct PermissionGuard {
+        fs::path path;
+        ~PermissionGuard() { ::chmod(path.c_str(), 0755); }
+    } guard{lockedPath};
+    REQUIRE(::chmod(lockedPath.c_str(), 0000) == 0);
+
+    CHECK_FALSE(scanner.scan(lockedPath.string(), 2).valid());
+    CHECK_FALSE(scanner.truncated());
+    CHECK_FALSE(scanner.stopped());
+}
+
 TEST_CASE("sortBySize sorts all current-pass directories across evenly split worker slices") {
     TempDir tempDir;
     constexpr int dirCount = 25;

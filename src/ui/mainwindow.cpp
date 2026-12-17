@@ -1,9 +1,14 @@
 #include "mainwindow.h"
+#include "appsettings.h"
 #include "mainwindowbuilder.h"
 
 #include "dirlistview.h"
 #include "entrytooltip.h"
+#include "filecategorystatsdialog.h"
+#include "filelist/filelisthub.h"
 #include "graphwidget.h"
+#include "modifiedtimehistogramdialog.h"
+#include "recentdirectories.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
 
@@ -66,7 +71,10 @@ MainWindow::MainWindow(QWidget *parent)
         }
     }
 
-    refreshWelcomeVolumes();
+    fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
+    connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
+
+    refreshWelcomeScreen();
     updateBreadcrumbPath();
 
     connect(this, &MainWindow::scanComplete, this, &MainWindow::onScanFinished, Qt::QueuedConnection);
@@ -74,6 +82,9 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow() {
     if (qApp) qApp->removeEventFilter(this);
+
+    // File List jobs read the stores: join them before anything else is torn down.
+    fileListHub_->closeAll();
 
     if (mountProcess_) {
         mountProcess_->kill();
@@ -272,6 +283,7 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         graphFocusRemoved = graphFocusRemoved || (graphFocusDir_.valid() && isEntryInSubtree(graphFocusDir_, ref));
     }
 
+    fileListHub_->closeAll();
     for (EntryRef ref : removedRefs) {
         if (!isEntryInSubtree(ref, currentRoot_)) continue;
         entryStore_.remove(ref);
@@ -328,6 +340,9 @@ void MainWindow::startContinueScan(EntryRef ref) {
     delete scanThread_;
     scanThread_ = nullptr;
 
+    // continueScan() writes into the stores on the scan thread.
+    fileListHub_->closeAll();
+
     activeScanMode_ = ScanMode::ContinueMountPoint;
     pendingContinueMount_ = ref;
 
@@ -337,6 +352,23 @@ void MainWindow::startContinueScan(EntryRef ref) {
         emit scanComplete(success ? ref : kNoEntry);
     });
     scanThread_->start();
+}
+
+void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
+    if (entryStore_[ref].type != EntryType::Directory) return;
+
+    menu->addSeparator();
+    menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
+    menu->addAction(tr("File Category Statistics…"), this, [this, ref]() {
+        FileCategoryStatsDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
+        if (dialog.exec() == QDialog::Accepted) openFileList(ref, dialog.selectedTypeFilter());
+    });
+    menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() {
+        ModifiedTimeHistogramDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
+        if (dialog.exec() == QDialog::Accepted && dialog.selectedModifiedRange()) {
+            openFileList(ref, TypeFilter::none(), dialog.selectedModifiedRange());
+        }
+    });
 }
 
 void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList) {
@@ -358,6 +390,7 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
         menu.addAction(openEntryTerminalAction_);
         menu.addAction(copyEntryPathAction_);
     }
+    addDirectoryActions(&menu, ref);
     if (entryStore_[ref].isMountPoint()) {
         menu.addAction(tr("Continue Scanning at Mount Point"), this, [this, ref]() { startContinueScan(ref); });
     }
@@ -367,6 +400,32 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
     menu.exec(globalPos);
 
     contextMenuFromDirList_ = false;
+}
+
+bool MainWindow::canListFiles(EntryRef dir) const {
+    if (!dir.valid() || !currentRoot_.valid()) return false;
+    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return false;
+    return entryStore_[dir].type == EntryType::Directory;
+}
+
+void MainWindow::openFileList(EntryRef ref, TypeFilter initialTypeFilter, std::optional<ModifiedTimeRange> initialModifiedTime) {
+    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter, initialModifiedTime);
+}
+
+void MainWindow::findFiles() {
+    if (canListFiles(currentRoot_)) fileListHub_->showWindow(currentRoot_, currentRoot_);
+}
+
+void MainWindow::showFileListEntry(EntryRef ref) {
+    if (!ref.valid() || !currentRoot_.valid()) return;
+    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
+
+    if (viewStack_->currentIndex() != 1) onOverview(); // back from the Overview page
+    navigateToEntry(ref);
+    dirListView_->setFocus(Qt::OtherFocusReason);
+    if (isMinimized()) showNormal();
+    raise();
+    activateWindow();
 }
 
 QString MainWindow::pathForEntry(EntryRef ref) const {
@@ -385,7 +444,7 @@ EntryRef MainWindow::breadcrumbDirectory() const {
     return currentRoot_;
 }
 
-void MainWindow::navigateToDirectory(EntryRef ref) {
+void MainWindow::navigateToEntry(EntryRef ref) {
     if (!ref.valid()) return;
 
     setCurrentEntry(ref);
@@ -455,7 +514,7 @@ void MainWindow::updateBreadcrumbPath() {
         const bool isClickable = chainIndex > 0 && chainIndex < static_cast<int>(dirChain.size());
         if (isClickable) {
             const EntryRef targetDir = dirChain[chainIndex];
-            connect(button, &QToolButton::clicked, this, [this, targetDir]() { navigateToDirectory(targetDir); });
+            connect(button, &QToolButton::clicked, this, [this, targetDir]() { navigateToEntry(targetDir); });
         } else {
             button->setEnabled(false);
         }
@@ -475,9 +534,10 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
-void MainWindow::refreshWelcomeVolumes() {
+void MainWindow::refreshWelcomeScreen() {
     fileSystems_.refresh();
     welcomeWidget_->populate(fileSystems_);
+    welcomeWidget_->refreshRecentDirectories();
 }
 
 void MainWindow::setMountInProgress(bool inProgress, const QString &status) {
@@ -528,7 +588,7 @@ void MainWindow::onOverview() {
         if (currentRoot_.valid()) graphFocusDir_ = currentRoot_;
         setCurrentEntry(kNoEntry);
         syncGraphSelection();
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         viewStack_->setCurrentIndex(0);
         overviewAction_->setText(tr("Back"));
         rescanAction_->setVisible(false);
@@ -571,6 +631,7 @@ void MainWindow::startScan(const QString &path) {
     updateEntryActions();
     updateBreadcrumbPath();
 
+    fileListHub_->closeAll();
     entryStore_.clear();
     nameStore_.clear();
     if (graphTypeStack_) {
@@ -618,7 +679,7 @@ void MainWindow::mountAndScan(const QString &devicePath) {
         if (process != mountProcess_) return;
 
         mountProcess_ = nullptr;
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         setMountInProgress(false);
         process->deleteLater();
 
@@ -723,13 +784,14 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (scanner_.stopped()) {
+        fileListHub_->closeAll();
         entryStore_.clear();
         nameStore_.clear();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
         if (!currentRoot_.valid()) {
@@ -742,13 +804,14 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (!root.valid()) {
+        fileListHub_->closeAll();
         entryStore_.clear();
         nameStore_.clear();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
-        refreshWelcomeVolumes();
+        refreshWelcomeScreen();
         toolbar_->setVisible(false);
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
@@ -770,6 +833,12 @@ void MainWindow::onScanFinished(EntryRef root) {
     currentRoot_ = root;
     setCurrentEntry(kNoEntry);
     graphFocusDir_ = root;
+
+    // Only a scan that shows a result counts: a failed or stopped one leaves the list as it was.
+    AppSettings settings;
+    addRecentDirectory(settings, lastScanPath_);
+    // Overview may be open while the scan finishes, and it would keep showing the list from before.
+    welcomeWidget_->refreshRecentDirectories();
 
     dirListView_->setRoot(entryStore_, nameStore_, root);
     graphWidget_->setStores(&entryStore_, &nameStore_);

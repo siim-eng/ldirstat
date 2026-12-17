@@ -2,9 +2,11 @@
 
 #include <QMainWindow>
 #include <QThread>
+#include <optional>
 #include <vector>
 
 #include "direntrystore.h"
+#include "filelist/filequery.h"
 #include "filesystem.h"
 #include "namestore.h"
 #include "scanner.h"
@@ -12,6 +14,7 @@
 
 class QAction;
 class QHBoxLayout;
+class QMenu;
 class QProcess;
 class QStackedWidget;
 class QSplitter;
@@ -23,6 +26,7 @@ class QWidget;
 namespace ldirstat {
 
 class DirListView;
+class FileListHub;
 class FlameGraphWidget;
 class GraphWidget;
 class HeaderTreeMapWidget;
@@ -71,6 +75,10 @@ private slots:
     void mountAndScan(const QString &devicePath);
     void showEntryContextMenu(EntryRef ref, QPoint globalPos);
     void showDirListContextMenu(EntryRef ref, QPoint globalPos);
+    // Ctrl+F opens Find Files for the whole scan and focuses the search field.
+    void findFiles();
+    // Show in Main Window from Find Files: raise this window and select ref in its parent directory.
+    void showFileListEntry(EntryRef ref);
 
 private:
     enum class ScanMode : uint8_t {
@@ -78,7 +86,7 @@ private:
         ContinueMountPoint,
     };
 
-    void refreshWelcomeVolumes();
+    void refreshWelcomeScreen();
     void setMountInProgress(bool inProgress, const QString &status = {});
     bool isGraphPageVisible() const;
     bool shouldForwardDirListArrowKey(QObject *watched, QEvent *event) const;
@@ -100,8 +108,13 @@ private:
     void showTruncatedScanWarning();
     void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);
+    void addDirectoryActions(QMenu *menu, EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
-    void navigateToDirectory(EntryRef ref);
+    void navigateToEntry(EntryRef ref);
+    bool canListFiles(EntryRef dir) const;
+    void openFileList(EntryRef ref,
+                      TypeFilter initialTypeFilter = TypeFilter::none(),
+                      std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
     QString pathForEntry(EntryRef ref) const;
 
     QThread *scanThread_ = nullptr;
@@ -120,6 +133,7 @@ private:
     EntryRef currentEntry_ = kNoEntry;
     EntryRef graphFocusDir_ = kNoEntry;
     ThemeColors themeColors_;
+    FileListHub *fileListHub_ = nullptr; // child QObject; closeAll() before every store mutation
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;

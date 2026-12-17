@@ -22,7 +22,7 @@ public:
     ~Scanner();
 
     // Blocks until scan completes or stop() is called.
-    // Returns the EntryRef of the root directory.
+    // Returns the EntryRef of the root directory, or kNoEntry when rootPath can't be opened as a directory.
     EntryRef scan(const std::string &rootPath, int workerCount);
     bool continueScan(EntryRef root, int workerCount);
     void commitContinueScan(EntryRef root);
