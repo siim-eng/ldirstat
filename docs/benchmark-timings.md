@@ -13,7 +13,7 @@ This sum counts each comparison once. The range reflects two measurements of the
 
 Use the [setup and commands by code area](agent-tooling.md#recommended-commands-per-code-area).
 The table gives the benchmark and its identifying options. `-n` counts fresh launches **per side**.
-The [supplemental file-list commands](filelist-rewrite/verification.md#timings-and-correctness) cover
+The supplemental file-list commands in the table cover
 metadata and sort keys omitted by the default filter and sort commands.
 
 | Changed code | Benchmark | -n | Wall time |
