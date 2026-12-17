@@ -1,6 +1,6 @@
 # File List rewrite progress
 
-**Stage 5 is approved.** Stages 1 through 5 are approved on `file-list-core-rewrite`.
+**Stages 1 through 6 are approved** on `file-list-core-rewrite`.
 
 The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35151aa`. The original behavior and performance baseline stays pinned to `5734cfc53d46ea2cd6d91d1d85c225d439a669f9` throughout the rewrite.
 
@@ -11,8 +11,8 @@ The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35
 | [2. Shared preorder index](02-index.md) | Approved | `ef720e7` | Passed independent review and verification |
 | [3. Query and re-sort entry points](03-runner.md) | Approved | `4f495e4` | Passed independent review and verification |
 | [4. Parallel execution](04-workers.md) | Approved | `d0cf3a0` | Maintainer accepted the unchecked Name sort slowdown |
-| [5. Filtering and ranking](05-filter.md) | Approved | — | Maintainer accepted the measured filter and ranking slowdowns |
-| [6. Ordering](06-order.md) | Pending | — | — |
+| [5. Filtering and ranking](05-filter.md) | Approved | `0f682ab` | Maintainer accepted the measured filter and ranking slowdowns |
+| [6. Ordering](06-order.md) | Approved | — | Maintainer accepted the single-thread sort slowdowns |
 | [7. Best name matches](07-strip.md) | Pending | — | — |
 | [8. Filename-only search](08-filename.md) | Pending | — | — |
 
@@ -77,8 +77,21 @@ An empty query emits a contiguous range. Metadata alone uses a flat scan. Text s
 
 The local report and file hashes are in `build-filelist-stage5-b53affa0/report.md` and `build-filelist-stage5-b53affa0/candidate.sha256`. These artifacts are outside Git.
 
+## Stage 6 · Ordering rows and directory names
+
+The sorter gathers keys, packs numeric keys when their varying span fits beside the global row, orders blocks and merges them into a separate row vector. Folder ordering uses directory ranks and folded names. Directory sorting needs only the stores and directory records, so it can run before ranks exist. The runner still owns the final ticket check and swap. No public API or UI changed.
+
+- **Behavior.** Three new cases passed 262,284 assertions against the original. They cover reversed equal keys, high IDs, known zero permissions, unknown metadata and the 64-to-65-bit packing boundary. The Size-to-Folder trace put row 6 ahead of row 7 across the 16,384-row merge boundary despite equal folded names and reversed input. Both builds matched the original ranks, row vectors, tiers and strips in a separate probe with 72 re-sorts. The reviewer independently checked 212,992 prefix splits.
+- **Memory and cancellation.** Single-thread large allocations for 131,073 rows peaked at 2,097,168 bytes for packed keys and 4,194,336 for records, matching the original. The probe excludes input and smaller allocations such as each radix worker's 512 KiB scratch. Cancelling during output allocation preserved the caller's permutation. Both builds cancelled all 108 timed jobs.
+- **Verification.** Both clean builds and the working tree passed Release CTest 12/12. Each clean build passed 34 focused tests and five Qt date cases, ASan and UBSan 10/10 plus 34 focused, and targeted TSan 2/2 plus 12 cancellation cases. Formatting passed. Clang-tidy was clean. Numeric keys now reject unsupported instantiations at compile time. Two local cppcheck suppressions document template calls the analyzer missed. The remaining 22 findings match the baseline.
+- **Performance.** All 324 primary benchmark launches agreed on counts and 73.7 MB of index memory. With polling, index construction improved 14.0–14.1%, shuffled Name at eight threads improved 15.5–16.5% and Folder after Size improved 5.2–8.2% across thread counts. Sparse Folder showed no credible slowdown. The unchecked single-thread Name ascending case flagged in Stage 4 now improved 7.1–8.7%.
+- **Tradeoff.** With polling on, single-thread ascending Name slowed 4.4–5.7%, Size 4.0–5.7%, Links 3.9–7.7%, Owner 4.0–6.9% and descending Permissions 4.1–4.3%. Size and Links also slowed without polling. Against Stage 5, checked single-thread Size rose 3.5–4.2% and Links 4.9–6.9%. Across 96 direct launches no ranked filter slowdown was significant against Stage 5 with polling on or off. Name strip selection improved 14.7% for a and 28% for .iso in that comparison.
+- **Review.** The independent reviewer found no outstanding correctness or memory issue. A separate bounded merge loop retained the Size and Links slowdowns and was excluded. The maintainer approved manifest `1e7ccbb1` with the measured single-thread tradeoff.
+
+The local report and file hashes are in `build-filelist-stage6-1e7ccbb1/report.md` and `build-filelist-stage6-1e7ccbb1/candidate.sha256`. These artifacts are outside Git.
+
 ## Handoff and updates
 
-Supply the operator's [standard packet](packet.md), all twelve approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 6. Recheck the accepted Stage 4 unchecked Name slowdown. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
+Supply the operator's [standard packet](packet.md), all fourteen approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 7. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
 
 After each review, update the table and append a short stage record covering decisions, findings and fixes, [verification results](verification.md), performance changes and any approved deviations. Record human approval separately from the reviewer's recommendation. Add the commit ID once available. Keep raw logs and private builds outside Git.

@@ -1,83 +1,88 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
-#include "direntry.h"
 #include "filequeryrunner.h"
 
 namespace ldirstat {
 
-// A uid or gid; unknown (mode 0: not stat'ed) last in both directions. (uint32_t)-1 is never an owner,
-// so known ids stay below UINT32_MAX and the key fits 32 bits.
-template<bool kDescending> uint64_t idKey(const DirEntry &entry, uint32_t id) {
-    if (entry.mode == 0) return UINT32_MAX;
-    return kDescending ? UINT32_MAX - 1 - id : id;
+// UINT32_MAX is reserved on Linux. Keep that sentinel last even for descending IDs.
+template<bool descending> uint64_t idKey(const DirEntry &entry, uint32_t id) {
+    if (!entry.mode) return UINT32_MAX;
+    return descending ? UINT32_MAX - 1 - id : id;
 }
 
-// Sort keys of the File List, shared by the row sort and the strip selection so both order ties alike.
-// Numeric keys are mapped so that ascending (key, row) order is the requested order.
-template<SortKey kKey, bool kDescending> uint64_t numericKey(const DirEntry &entry) {
-    if constexpr (kKey == SortKey::Size) {
-        return kDescending ? ~entry.allocatedSize : entry.allocatedSize;
-    } else if constexpr (kKey == SortKey::Modified) {
+template<SortKey key, bool descending> uint64_t numericKey(const DirEntry &entry) {
+    if constexpr (key == SortKey::Size) {
+        return descending ? ~entry.allocatedSize : entry.allocatedSize;
+    } else if constexpr (key == SortKey::Links) {
+        return descending ? ~entry.hardLinks : entry.hardLinks;
+    } else if constexpr (key == SortKey::Modified) {
+        // Zero wraps to UINT32_MAX in either mapping. Every known minute maps below it.
         const uint32_t minutes = entry.modifiedMinutes();
-        if (minutes == 0) return UINT32_MAX; // unknown: last in both directions
-        return kDescending ? uint32_t(~minutes) : minutes - 1;
-    } else if constexpr (kKey == SortKey::Links) {
-        return kDescending ? uint32_t(~entry.hardLinks) : entry.hardLinks;
-    } else if constexpr (kKey == SortKey::Owner) {
-        return idKey<kDescending>(entry, entry.uid);
-    } else if constexpr (kKey == SortKey::Group) {
-        return idKey<kDescending>(entry, entry.gid);
-    } else if constexpr (kKey == SortKey::Permissions) {
-        constexpr uint32_t kBits = 07777;
-        if (entry.mode == 0) return kBits + 1; // unknown: last in both directions
-        const uint32_t bits = entry.mode & kBits;
-        return kDescending ? kBits - bits : bits;
+        return descending ? ~minutes : minutes - 1u;
+    } else if constexpr (key == SortKey::Owner) {
+        return idKey<descending>(entry, entry.uid);
+    } else if constexpr (key == SortKey::Group) {
+        return idKey<descending>(entry, entry.gid);
+    } else if constexpr (key == SortKey::Permissions) {
+        if (!entry.mode) return 010000u;
+        const uint32_t bits = entry.mode & 07777u;
+        return descending ? 07777u - bits : bits;
     } else {
-        (void)entry;
+        static_assert(key == SortKey::None);
         return 0;
     }
 }
 
-// The first 8 folded bytes of a name, big-endian, zero padded.
-inline uint64_t foldedPrefixKey(std::string_view name) {
-    uint64_t key = 0;
-    for (size_t i = 0; i < 8; ++i)
-        key = key << 8u | (i < name.size() ? static_cast<uint8_t>(foldAscii(name[i])) : 0u);
-    return key;
-}
-
-// The first 4 folded bytes of a name, big-endian, zero padded.
-inline uint32_t foldedPrefix4(std::string_view name) {
-    uint32_t key = 0;
-    for (size_t i = 0; i < 4; ++i)
-        key = key << 8u | (i < name.size() ? static_cast<uint8_t>(foldAscii(name[i])) : 0u);
-    return key;
-}
-
-// Where the name compare continues after a key tie: the Name key holds 8 name bytes, the Folder key 4.
 inline constexpr size_t kNameTailFrom = 8;
 inline constexpr size_t kFolderTailFrom = 4;
 
-// Folder key: the folder rank of the file's directory, then the first 4 folded bytes of its name.
-template<bool kDescending> uint64_t folderKey(uint32_t rank, std::string_view name) {
-    const uint64_t key = uint64_t(rank) << 32u | foldedPrefix4(name);
-    return kDescending ? ~key : key;
+namespace detail {
+
+template<class Word> Word foldedPrefix(std::string_view name) {
+    Word prefix = 0;
+    for (size_t i = 0; i < sizeof(Word); ++i) {
+        prefix <<= 8;
+        if (i < name.size()) prefix |= static_cast<uint8_t>(name[i]);
+    }
+
+    // Test 'A' <= byte < 'Z' + 1 in parallel. Clearing the high bits prevents
+    // carries between bytes. Only originally ASCII bytes may acquire bit 5.
+    constexpr Word ones = ~Word{0} / 255;
+    constexpr Word high = ones * 128;
+    const Word ascii = prefix & ~high;
+    const Word atLeastA = ascii + ones * (128 - 'A');
+    const Word pastZ = ascii + ones * (128 - 'Z' - 1);
+    const Word upper = high & ~prefix & atLeastA & ~pastZ;
+    return prefix | (upper >> 2);
 }
 
-// Compares folded names whose prefix keys of `from` bytes are equal.
+} // namespace detail
+
+inline uint64_t foldedPrefixKey(std::string_view name) {
+    return detail::foldedPrefix<uint64_t>(name);
+}
+inline uint32_t foldedPrefix4(std::string_view name) {
+    return detail::foldedPrefix<uint32_t>(name);
+}
+
+template<bool descending> uint64_t folderKey(uint32_t rank, std::string_view name) {
+    const uint64_t key = (uint64_t{rank} << 32) | foldedPrefix4(name);
+    return descending ? ~key : key;
+}
+
 inline int compareFoldedTail(std::string_view a, std::string_view b, size_t from) {
     const size_t common = std::min(a.size(), b.size());
-    for (size_t i = std::min(common, from); i < common; ++i) {
-        const auto ca = static_cast<uint8_t>(foldAscii(a[i]));
-        const auto cb = static_cast<uint8_t>(foldAscii(b[i]));
-        if (ca != cb) return ca < cb ? -1 : 1;
+    for (size_t i = from; i < common; ++i) {
+        const auto x = static_cast<uint8_t>(foldAscii(a[i]));
+        const auto y = static_cast<uint8_t>(foldAscii(b[i]));
+        if (x != y) return x - y;
     }
-    if (a.size() == b.size()) return 0;
-    return a.size() < b.size() ? -1 : 1;
+    return (a.size() > b.size()) - (a.size() < b.size());
 }
 
 } // namespace ldirstat

@@ -2749,3 +2749,91 @@ TEST_CASE("ranking: matched build ancestor spans chunks and ends before a short 
         }
     }
 }
+
+TEST_CASE("sort: boundaries - equal keys always break ties by ascending global row") {
+    Tree tree("/equal");
+    for (unsigned i = 0; i < 10; ++i)
+        tree.file(tree.root, i % 2 ? "dup" : "DUP", UINT64_MAX);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
+    for (const SortKey key : {SortKey::None,
+                              SortKey::Size,
+                              SortKey::Name,
+                              SortKey::Folder,
+                              SortKey::Modified,
+                              SortKey::Links,
+                              SortKey::Permissions,
+                              SortKey::Owner,
+                              SortKey::Group}) {
+        for (const bool descending : {false, true}) {
+            request.sort = {key, descending};
+            std::vector<uint32_t> rows{9, 4, 2};
+            REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+            CHECK(rows == std::vector<uint32_t>{2, 4, 9});
+        }
+    }
+}
+
+TEST_CASE("sort: boundaries - known zero permissions and high metadata alongside missing values") {
+    Tree tree("/metadata");
+    tree.file(tree.root, "unknown");
+    DirEntry &high = tree.entries[tree.file(tree.root, "high", UINT64_MAX, UINT32_MAX, UINT32_MAX)];
+    high.mode = S_IFREG;
+    high.uid = UINT32_MAX - 1;
+    high.gid = UINT32_MAX - 1;
+    tree.entries[tree.file(tree.root, "root", 1, 1)].mode = S_IFREG | 07777;
+    tree.file(tree.root, "missing");
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
+    for (const SortKey key :
+         {SortKey::Size, SortKey::Links, SortKey::Modified, SortKey::Owner, SortKey::Group, SortKey::Permissions}) {
+        for (const bool descending : {false, true}) {
+            request.sort = {key, descending};
+            std::vector<uint32_t> rows{3, 0, 1, 2};
+            const auto expected = referenceSort(tree, *index, rows, request.sort);
+            REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+            CHECK(rows == expected);
+        }
+    }
+}
+
+TEST_CASE("sort: boundaries - sparse high rows and tied blocks at the packing limit") {
+    // 18 row bits leave 46 key bits. Only the last row introduces the top varying bit.
+    constexpr uint32_t last = 2 * 65536;
+    for (const int topBit : {50, 51}) {
+        CAPTURE(topBit);
+        Tree tree("/blocks");
+        for (uint32_t row = 0; row <= last; ++row) {
+            const uint64_t size = row == last ? uint64_t{1} << topBit : (row % 2) << 5;
+            tree.file(tree.root, "same", size);
+        }
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+        REQUIRE(index);
+        std::vector<uint32_t> all(index->fileCount());
+        std::iota(all.begin(), all.end(), 0u);
+        std::atomic<uint64_t> current{0};
+        for (const bool descending : {false, true}) {
+            const SortSpec sort{SortKey::Size, descending};
+            const auto expected = referenceSort(tree, *index, all, sort);
+            for (const int threads : {1, 8}) {
+                QueryRequest request = makeRequest(tree, *index, 0, nullptr, threads);
+                request.sort = sort;
+                request.cancel = {&current, 0};
+                REQUIRE(runFileQuery(request).rows == expected);
+                std::vector<uint32_t> rows(all.rbegin(), all.rend());
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(rows == expected);
+
+                rows = {last, 65537, 65536, 1, 0};
+                const auto sparse = referenceSort(tree, *index, rows, sort);
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                CHECK(rows == sparse);
+                rows = {65538, 65536, 2, 0};
+                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                CHECK(rows == std::vector<uint32_t>{0, 2, 65536, 65538});
+            }
+        }
+    }
+}
