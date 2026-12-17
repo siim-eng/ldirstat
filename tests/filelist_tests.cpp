@@ -2924,3 +2924,487 @@ TEST_CASE("cancellation: strip discards all local winners when a large selection
         CHECK(selectStrip(result.ranking, request).empty());
     }
 }
+
+namespace {
+
+// Independent name-only reference scan. Applies the same regular-file rule as referenceMatchesEntry:
+// non-regular entries match when no entry filter is active and are excluded once Type or Modified is set.
+std::vector<uint32_t> referenceFileNameFilter(const Tree &tree,
+                                              const FileIndex &index,
+                                              uint32_t rootDir,
+                                              const FileQuery &query) {
+    std::vector<uint32_t> rows;
+    const FileIndex::RowRange range = index.rowsUnder(rootDir, ListMode::Files);
+    for (uint32_t row = range.begin; row < range.end; ++row) {
+        const EntryRef ref = index.fileRef(row);
+        if (!referenceMatchesEntry(tree.entries[ref], query)) continue;
+        if (!query.terms.empty()) {
+            const std::string name = folded(tree.nameOf(ref));
+            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const QueryTerm &term) {
+                return name.find(term.text) != std::string::npos;
+            });
+            if (!all) continue;
+        }
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+FileQuery fileNameQuery(std::string_view text,
+                        TypeFilter typeFilter = TypeFilter::none(),
+                        std::optional<ModifiedTimeRange> modifiedTime = std::nullopt) {
+    FileQuery query = parseFileQuery(text).query;
+    query.typeFilter = typeFilter;
+    query.modifiedTime = modifiedTime;
+    query.scope = TextScope::FileName;
+    return query;
+}
+
+} // namespace
+
+TEST_CASE("filter: filename semantics, dotfiles, versioned suffixes, slash terms and non-regular entries") {
+    // Scope alone is not a predicate.
+    {
+        FileQuery scopeOnly;
+        scopeOnly.scope = TextScope::FileName;
+        CHECK(scopeOnly.empty());
+        CHECK_FALSE(scopeOnly.hasText());
+        CHECK_FALSE(scopeOnly.hasEntryFilter());
+        CHECK_FALSE(scopeOnly.needsNames());
+    }
+
+    Tree tree("/workspace");
+    const EntryRef buildDir = tree.dir(tree.root, "build");
+    tree.file(buildDir, "other", 100, 500);
+    tree.file(buildDir, "BUILD", 200, 500);
+    const EntryRef srcDir = tree.dir(tree.root, "src");
+    tree.file(srcDir, "build.ninja", 5000, 500);
+    tree.file(srcDir, "main.cpp", 300, 500);
+    const EntryRef coreDir = tree.dir(srcDir, "core");
+    tree.file(coreDir, "fileindex.cpp", 2000, 500);
+    const EntryRef otherDir = tree.dir(tree.root, "other");
+    tree.file(otherDir, "src-main.cpp", 400, 500);
+    const EntryRef homeDir = tree.dir(tree.root, "home");
+    tree.file(homeDir, ".bashrc", 50, 500);
+    const EntryRef libDir = tree.dir(tree.root, "lib");
+    tree.file(libDir, "lib.so.6.1", 1000, 500);
+    // Matching symlink and FIFO (EntryType::Other) plus a regular file with unknown modified time (0).
+    tree.file(srcDir, "build-link", 0, 500, 1, EntryType::Symlink);
+    tree.file(srcDir, "build-fifo", 0, 500, 1, EntryType::Other);
+    tree.file(srcDir, "build-unknown.txt", 120, 0);
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+
+    auto runNamePaths = [&](const FileQuery &query, bool rank) {
+        QueryRequest request = makeRequest(tree, *index, 0, &query, 1);
+        request.rankMatches = rank;
+        const QueryResult result = runFileQuery(request);
+        REQUIRE_FALSE(result.cancelled);
+        REQUIRE_FALSE(result.invalid);
+        CHECK(result.rows == referenceFileNameFilter(tree, *index, 0, query));
+        std::set<std::string> paths;
+        for (const uint32_t row : result.rows)
+            paths.insert(tree.relativePath(index->fileRef(row), tree.root));
+        return std::pair{paths, result};
+    };
+
+    // Single term "build": build/other excluded; BUILD -> NameIs; build.ninja, symlink, FIFO, unknown-time -> NameContains.
+    {
+        const FileQuery query = fileNameQuery("build");
+        const auto [plainPaths, plain] = runNamePaths(query, false);
+        const auto [rankedPaths, ranked] = runNamePaths(query, true);
+        const std::set<std::string> expected{
+            "build/BUILD",
+            "src/build.ninja",
+            "src/build-link",
+            "src/build-fifo",
+            "src/build-unknown.txt",
+        };
+        CHECK(plainPaths == expected);
+        CHECK(rankedPaths == expected);
+        CHECK(plain.rows == ranked.rows);
+        CHECK(tierAt(tree, *index, ranked, "build/BUILD") == MatchTier::NameIs);
+        CHECK(tierAt(tree, *index, ranked, "src/build.ninja") == MatchTier::NameContains);
+        CHECK(tierAt(tree, *index, ranked, "src/build-link") == MatchTier::NameContains);
+        CHECK(tierAt(tree, *index, ranked, "src/build-fifo") == MatchTier::NameContains);
+        CHECK(ranked.ranking.tierCount[static_cast<size_t>(MatchTier::NameIs)] == 1);
+        CHECK(ranked.ranking.tierCount[static_cast<size_t>(MatchTier::NameContains)] == 4);
+        CHECK(ranked.ranking.tierCount[static_cast<size_t>(MatchTier::SomeInName)] == 0);
+        CHECK(ranked.ranking.tierCount[static_cast<size_t>(MatchTier::ViaFolders)] == 0);
+    }
+
+    // Activating Type or Modified excludes non-regular entries (symlink and FIFO) and unknown timestamps (0).
+    {
+        const FileQuery withType = fileNameQuery("build", TypeFilter::byCategory(FileCategory::Unknown));
+        const auto [typePlain, rTypePlain] = runNamePaths(withType, false);
+        const auto [typeRanked, rTypeRanked] = runNamePaths(withType, true);
+        CHECK(typePlain == std::set<std::string>{"build/BUILD", "src/build.ninja"});
+        CHECK(typeRanked == typePlain);
+        CHECK(rTypePlain.rows == rTypeRanked.rows);
+
+        const FileQuery withMod = fileNameQuery("build", TypeFilter::none(), ModifiedTimeRange{0, 1000});
+        const auto [modPlain, rModPlain] = runNamePaths(withMod, false);
+        const auto [modRanked, rModRanked] = runNamePaths(withMod, true);
+        CHECK(modPlain == std::set<std::string>{"build/BUILD", "src/build.ninja"});
+        CHECK(modRanked == modPlain);
+        CHECK(rModPlain.rows == rModRanked.rows);
+    }
+
+    // Multi-word "src main": src/main.cpp excluded, other/src-main.cpp included.
+    {
+        const FileQuery query = fileNameQuery("src main");
+        const auto [plainPaths, plain] = runNamePaths(query, false);
+        const auto [rankedPaths, ranked] = runNamePaths(query, true);
+        CHECK(plainPaths == std::set<std::string>{"other/src-main.cpp"});
+        CHECK(rankedPaths == plainPaths);
+        CHECK(tierAt(tree, *index, ranked, "other/src-main.cpp") == MatchTier::NameContains);
+    }
+
+    // Slash terms return empty with zero ranking entries.
+    for (const std::string_view text : {"c/core/f", "/", "build/BUILD", "build /"}) {
+        CAPTURE(text);
+        const FileQuery query = fileNameQuery(text);
+        for (const bool rank : {false, true}) {
+            const auto [paths, result] = runNamePaths(query, rank);
+            CHECK(paths.empty());
+            CHECK(result.ranking.empty());
+            CHECK(result.ranking.tierCount == MatchRanking{}.tierCount);
+        }
+    }
+
+    // Dotfiles and versioned shared-library suffixes preserve exact-match classification.
+    {
+        const FileQuery dotfile = fileNameQuery("bashrc");
+        const auto [paths, ranked] = runNamePaths(dotfile, true);
+        CHECK(paths == std::set<std::string>{"home/.bashrc"});
+        CHECK(tierAt(tree, *index, ranked, "home/.bashrc") == MatchTier::NameIs);
+    }
+    {
+        const FileQuery suffix = fileNameQuery(".so");
+        const auto [paths, ranked] = runNamePaths(suffix, true);
+        CHECK(paths == std::set<std::string>{"lib/lib.so.6.1"});
+        CHECK(tierAt(tree, *index, ranked, "lib/lib.so.6.1") == MatchTier::NameIs);
+    }
+}
+
+TEST_CASE("filter: filename parity across nested roots, threads, metadata filters and ranking") {
+    // 100,000 files >= 3 * kMinWorkPerThread so multi-worker scheduling runs 4 workers (16 chunks).
+    RandomTree tree(2000, 100000, 41);
+    // Add matching symlink and FIFO entries under both the root and a nested directory.
+    const EntryRef extraDir = tree.dir(tree.root, "extra-nonreg");
+    tree.file(tree.root, "common-prefix-sym", 0, 5'000'000, 1, EntryType::Symlink);
+    tree.file(extraDir, "common-prefix-fifo", 0, 5'000'000, 1, EntryType::Other);
+    tree.file(extraDir, "common-prefix-zero.cpp", 4096, 0, 1, EntryType::File);
+
+    static constexpr std::array<FileType, 6> kTypes{
+        FileType::Unknown,
+        FileType::ExtCpp,
+        FileType::ExtH,
+        FileType::ExtMp4,
+        FileType::ExtPng,
+        FileType::Cache,
+    };
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    for (uint32_t row = 0; row < index->fileCount(); ++row) {
+        DirEntry &entry = tree.entries[index->fileRef(row)];
+        if (entry.isFile()) entry.fileType = kTypes[row % kTypes.size()];
+    }
+
+    // Pick a nested root with a nontrivial subtree.
+    uint32_t nestedRoot = 1;
+    for (uint32_t d = 1; d < index->dirCount(); ++d) {
+        if (index->rowsUnder(d, ListMode::Files).size() > index->rowsUnder(nestedRoot, ListMode::Files).size()) nestedRoot = d;
+    }
+    REQUIRE(index->rowsUnder(nestedRoot, ListMode::Files).size() > 1000);
+    const uint32_t extraRoot = *index->dirIndexOf(extraDir);
+
+    const std::vector<FileQuery> queries{
+        fileNameQuery("a"),
+        fileNameQuery("zq"),
+        fileNameQuery("common-prefix"),
+        fileNameQuery("x y"),
+        fileNameQuery(".1"),
+        fileNameQuery("a/b"),
+        fileNameQuery("common-prefix", TypeFilter::byCategory(FileCategory::Unknown)),
+        fileNameQuery("common-prefix", TypeFilter::byType(FileType::ExtCpp), ModifiedTimeRange{0, 15'000'000}),
+        fileNameQuery("a", TypeFilter::none(), ModifiedTimeRange{0, 0}),
+        fileNameQuery("common-prefix", TypeFilter::none(), ModifiedTimeRange{1, 15'000'000}),
+    };
+
+    for (const uint32_t rootDir : {0u, nestedRoot, extraRoot}) {
+        CAPTURE(rootDir);
+        for (size_t qi = 0; qi < queries.size(); ++qi) {
+            CAPTURE(qi);
+            const FileQuery &query = queries[qi];
+            const std::vector<uint32_t> expected = referenceFileNameFilter(tree, *index, rootDir, query);
+
+            QueryRequest serialOffReq = makeRequest(tree, *index, rootDir, &query, 1);
+            const QueryResult serialOff = runFileQuery(serialOffReq);
+            REQUIRE_FALSE(serialOff.cancelled);
+            REQUIRE_FALSE(serialOff.invalid);
+            REQUIRE(serialOff.rows == expected);
+            CHECK(serialOff.ranking.empty());
+
+            QueryRequest serialOnReq = serialOffReq;
+            serialOnReq.rankMatches = true;
+            const QueryResult serialOn = runFileQuery(serialOnReq);
+            REQUIRE_FALSE(serialOn.cancelled);
+            REQUIRE_FALSE(serialOn.invalid);
+            REQUIRE(serialOn.rows == expected);
+            REQUIRE(serialOn.ranking.nameHits == expected);
+            REQUIRE(serialOn.ranking.nameHitTiers.size() == expected.size());
+            CHECK(serialOn.ranking.tierCount[static_cast<size_t>(MatchTier::SomeInName)] == 0);
+            CHECK(serialOn.ranking.tierCount[static_cast<size_t>(MatchTier::ViaFolders)] == 0);
+            CHECK(serialOn.ranking.tierCount[static_cast<size_t>(MatchTier::NameIs)]
+                      + serialOn.ranking.tierCount[static_cast<size_t>(MatchTier::NameContains)]
+                  == expected.size());
+
+            // Spot-check classifyFileRow agreement with ranked tiers on every hit for small results or sampled hits.
+            const size_t step = std::max<size_t>(1, expected.size() / 64);
+            for (size_t i = 0; i < expected.size(); i += step) {
+                std::array<TermHit, kMaxTextTerms> hits{};
+                const MatchTier tier = classifyFileRow(query, "", tree.nameOf(index->fileRef(expected[i])), hits);
+                REQUIRE(static_cast<uint8_t>(tier) == serialOn.ranking.nameHitTiers[i]);
+            }
+
+            for (const int threads : {2, 4}) {
+                CAPTURE(threads);
+                const QueryResult parallelOff = runFileQuery(makeRequest(tree, *index, rootDir, &query, threads));
+                REQUIRE_FALSE(parallelOff.cancelled);
+                REQUIRE(parallelOff.rows == expected);
+
+                QueryRequest parallelOnReq = makeRequest(tree, *index, rootDir, &query, threads);
+                parallelOnReq.rankMatches = true;
+                const QueryResult parallelOn = runFileQuery(parallelOnReq);
+                REQUIRE_FALSE(parallelOn.cancelled);
+                REQUIRE(parallelOn.rows == expected);
+                CHECK(parallelOn.ranking.nameHits == serialOn.ranking.nameHits);
+                CHECK(parallelOn.ranking.nameHitTiers == serialOn.ranking.nameHitTiers);
+                CHECK(parallelOn.ranking.tierCount == serialOn.ranking.tierCount);
+            }
+        }
+    }
+}
+
+TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRow and invalid scope") {
+    // Mixed-tier fixture: larger partial match (src/build.ninja) precedes exact matches under Size desc.
+    Tree tree("/proj");
+    const EntryRef src = tree.dir(tree.root, "src");
+    tree.file(src, "build.ninja", 50'000, 100);
+    const EntryRef build = tree.dir(tree.root, "build");
+    tree.file(build, "other", 99'000, 100);
+    tree.file(build, "BUILD", 1'000, 100);
+    const EntryRef aDir = tree.dir(tree.root, "a");
+    tree.file(aDir, "build", 1'000, 100); // same size and folded name as build/BUILD; higher row
+    const EntryRef zDir = tree.dir(tree.root, "z");
+    tree.file(zDir, "BUILD", 1'000, 100); // highest row among the three tied NameIs matches
+
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 77);
+    REQUIRE(index);
+
+    const FileQuery mixedQuery = fileNameQuery("build");
+    const SortSpec bySizeDesc{SortKey::Size, true};
+    const QueryResult mixed = rankedQuery(tree, *index, 0, mixedQuery, 1, bySizeDesc);
+    using V = std::vector<std::string>;
+    CHECK(pathsOf(tree, *index, mixed.rows) == V{"src/build.ninja", "build/BUILD", "a/build", "z/BUILD"});
+    CHECK(mixed.ranking.tierCount == std::array<uint32_t, kMatchTierCount>{3, 1, 0, 0});
+    CHECK(mixed.ranking.tierCount[static_cast<size_t>(MatchTier::SomeInName)] == 0);
+    CHECK(mixed.ranking.tierCount[static_cast<size_t>(MatchTier::ViaFolders)] == 0);
+
+    {
+        QueryRequest req = makeRequest(tree, *index, 0, &mixedQuery, 1);
+        req.sort = bySizeDesc;
+        const std::vector<uint32_t> strip = selectStrip(mixed.ranking, req);
+        CHECK(pathsOf(tree, *index, strip) == V{"build/BUILD", "a/build", "z/BUILD", "src/build.ninja"});
+        CHECK(stripVisible(mixed.ranking, mixed.rows, strip));
+    }
+
+    // Ties on Name and Size always break by ascending row in both sort directions.
+    for (const SortSpec sort : {SortSpec{SortKey::Size, false}, SortSpec{SortKey::Name, false}, SortSpec{SortKey::Name, true}}) {
+        const QueryResult res = rankedQuery(tree, *index, 0, mixedQuery, 1, sort);
+        QueryRequest req = makeRequest(tree, *index, 0, &mixedQuery, 1);
+        req.sort = sort;
+        const std::vector<uint32_t> strip = selectStrip(res.ranking, req);
+        CHECK(pathsOf(tree, *index, strip) == V{"build/BUILD", "a/build", "z/BUILD", "src/build.ninja"});
+    }
+
+    // Single-tier fixtures: strip is hidden even when multiple rows match.
+    {
+        Tree single("/single");
+        single.file(single.root, "one-build.ninja", 100);
+        single.file(single.root, "two-build.ninja", 200);
+        const auto singleIdx = FileIndex::build(single.entries, single.names, single.root, 1);
+        REQUIRE(singleIdx);
+        const FileQuery q = fileNameQuery("build");
+        const QueryResult res = rankedQuery(single, *singleIdx, 0, q, 1, bySizeDesc);
+        CHECK(res.ranking.tierCount == std::array<uint32_t, kMatchTierCount>{0, 2, 0, 0});
+        QueryRequest req = makeRequest(single, *singleIdx, 0, &q, 1);
+        req.sort = bySizeDesc;
+        const std::vector<uint32_t> strip = selectStrip(res.ranking, req);
+        CHECK_FALSE(stripVisible(res.ranking, res.rows, strip));
+    }
+
+    // classifyFileRow in FileName scope: folder spans stay empty, UTF-8 folder length shifts name spans accurately.
+    {
+        const FileQuery q = fileNameQuery("file core");
+        std::array<TermHit, 3> hits{};
+        hits[0].folder = {1, 2};
+        hits[1].folder = {3, 4};
+        hits[2].folder = {5, 6};
+        // "\xC3\x84/core" is 7 bytes ("Ä" = 2 bytes + "/core" = 5 bytes); offset to name is 8 bytes.
+        const std::string_view utf8Folder = "\xC3\x84/core";
+        REQUIRE(utf8Folder.size() == 7);
+        CHECK(classifyFileRow(q, utf8Folder, "FileIndex", std::span(hits).first(2)) == MatchTier::SomeInName);
+        CHECK(hits[0].kind == TermHit::Kind::Contains);
+        CHECK(hits[0].name.begin == 8);
+        CHECK(hits[0].name.end == 12);
+        CHECK(hits[0].folder.empty());
+        CHECK(hits[1].kind == TermHit::Kind::None);
+        CHECK(hits[1].name.empty());
+        CHECK(hits[1].folder.empty());
+        // Beyond the passed span is untouched.
+        CHECK(hits[2].folder.begin == 5);
+        CHECK(hits[2].folder.end == 6);
+
+        // Empty folder: 0-based byte offsets in name, exact match with UTF-8.
+        const FileQuery exactUtf8 = fileNameQuery("\xC3\x84PFEL");
+        std::array<TermHit, 1> utf8Hit{};
+        utf8Hit[0].folder = {1, 2};
+        CHECK(classifyFileRow(exactUtf8, "", "\xC3\x84pfel", utf8Hit) == MatchTier::NameIs);
+        CHECK(utf8Hit[0].kind == TermHit::Kind::Exact);
+        CHECK(utf8Hit[0].name.begin == 0);
+        CHECK(utf8Hit[0].name.end == 6);
+        CHECK(utf8Hit[0].folder.empty());
+
+        // Non-empty UTF-8 folder + UTF-8 name.
+        CHECK(classifyFileRow(exactUtf8, utf8Folder, "\xC3\x84pfel", utf8Hit) == MatchTier::NameIs);
+        CHECK(utf8Hit[0].name.begin == 8);
+        CHECK(utf8Hit[0].name.end == 14);
+        CHECK(utf8Hit[0].folder.empty());
+
+        // Slash term in FileName scope yields no hit.
+        const FileQuery slashQ = fileNameQuery("core/file");
+        CHECK(classifyFileRow(slashQ, utf8Folder, "FileIndex", utf8Hit) == MatchTier::ViaFolders);
+        CHECK(utf8Hit[0].kind == TermHit::Kind::None);
+        CHECK(utf8Hit[0].name.empty());
+        CHECK(utf8Hit[0].folder.empty());
+    }
+
+    // Invalid TextScope is rejected while retaining the index generation (and takes precedence over a stale ticket).
+    {
+        FileQuery badScope = parseFileQuery("build").query;
+        badScope.scope = static_cast<TextScope>(99);
+        const std::atomic<uint64_t> current{5};
+        for (const uint64_t ticket : {5u, 4u}) {
+            QueryRequest req = makeRequest(tree, *index, 0, &badScope, 1);
+            req.rankMatches = true;
+            req.cancel = {&current, ticket};
+            const QueryResult res = runFileQuery(req);
+            CHECK(res.invalid);
+            CHECK_FALSE(res.cancelled);
+            CHECK(res.generation == 77);
+            CHECK(res.rows.empty());
+            CHECK(res.ranking.empty());
+        }
+
+        // Also invalid when terms are empty.
+        FileQuery badEmptyScope;
+        badEmptyScope.scope = static_cast<TextScope>(2);
+        const QueryResult resEmpty = runFileQuery(makeRequest(tree, *index, 0, &badEmptyScope, 1));
+        CHECK(resEmpty.invalid);
+        CHECK_FALSE(resEmpty.cancelled);
+        CHECK(resEmpty.generation == 77);
+    }
+}
+
+TEST_CASE("cancellation: filename stale ticket on entry and mid-scan cancellation") {
+    // Stale ticket on entry, including slash-term early exit, ranked and unranked.
+    {
+        RepoTree tree;
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 31);
+        REQUIRE(index);
+        const std::atomic<uint64_t> current{3};
+        const CancelTicket live{&current, 3};
+        const CancelTicket stale{&current, 2};
+
+        for (const std::string_view text : {"opus", "c/core/f", "/"}) {
+            CAPTURE(text);
+            const FileQuery query = fileNameQuery(text);
+            for (const bool rank : {false, true}) {
+                CAPTURE(rank);
+                for (const int threads : {1, 4}) {
+                    QueryRequest req = makeRequest(tree, *index, 0, &query, threads);
+                    req.rankMatches = rank;
+                    req.cancel = live;
+                    const QueryResult ok = runFileQuery(req);
+                    CHECK_FALSE(ok.cancelled);
+                    CHECK_FALSE(ok.invalid);
+                    CHECK(ok.generation == 31);
+
+                    req.cancel = stale;
+                    const QueryResult cancelled = runFileQuery(req);
+                    CHECK(cancelled.cancelled);
+                    CHECK_FALSE(cancelled.invalid);
+                    CHECK(cancelled.generation == 31);
+                    CHECK(cancelled.rows.empty());
+                    CHECK(cancelled.ranking.empty());
+                    CHECK(cancelled.ranking.tierCount == MatchRanking{}.tierCount);
+                }
+            }
+        }
+    }
+
+    // Mid-scan cancellation (ranked and unranked, 1 and 4 workers).
+    {
+        RandomTree tree(20000, 800000, 43);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+        REQUIRE(index);
+        const FileQuery query = fileNameQuery("a b c d e f g h");
+        const int threadsBefore = processThreadCount();
+        using Clock = std::chrono::steady_clock;
+
+        auto runBumped = [&](auto job, std::chrono::microseconds delay) {
+            std::atomic<uint64_t> current{0};
+            const CancelTicket ticket{&current, 0};
+            std::jthread bumper([&] {
+                std::this_thread::sleep_for(delay);
+                current.fetch_add(1, std::memory_order_relaxed);
+            });
+            return job(ticket);
+        };
+
+        for (const bool rank : {false, true}) {
+            CAPTURE(rank);
+            for (const int threads : {1, 4}) {
+                CAPTURE(threads);
+                QueryRequest req = makeRequest(tree, *index, 0, &query, threads);
+                req.rankMatches = rank;
+                auto fullTime = std::chrono::microseconds::max();
+                for (int rep = 0; rep < 2; ++rep) {
+                    const auto start = Clock::now();
+                    REQUIRE_FALSE(runFileQuery(req).cancelled);
+                    fullTime = std::min(fullTime, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start));
+                }
+                MESSAGE("filename filter rank=" << rank << " threads=" << threads << " full run " << fullTime.count() << " us");
+                bool sawCancel = false;
+                for (int attempt = 0; attempt < 8 && !sawCancel; ++attempt) {
+                    const auto delay = std::max(std::chrono::microseconds(50), fullTime / (5 + attempt));
+                    const QueryResult res = runBumped([&](CancelTicket ticket) {
+                        req.cancel = ticket;
+                        return runFileQuery(req);
+                    }, delay);
+                    if (res.cancelled) {
+                        CHECK(res.rows.empty());
+                        CHECK(res.ranking.empty());
+                        CHECK(res.ranking.tierCount == MatchRanking{}.tierCount);
+                        sawCancel = true;
+                    }
+                    CHECK(processThreadCount() == threadsBefore);
+                }
+                CHECK(sawCancel);
+            }
+        }
+    }
+}

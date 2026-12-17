@@ -54,6 +54,7 @@ bool sameSort(SortSpec a, SortSpec b) {
 
 bool sameQuery(const FileQuery &a, const FileQuery &b) {
     if (a.typeFilter != b.typeFilter || a.modifiedTime != b.modifiedTime) return false;
+    if (!a.terms.empty() && a.scope != b.scope) return false;
     return std::equal(a.terms.begin(), a.terms.end(), b.terms.begin(), b.terms.end(), [](const QueryTerm &x, const QueryTerm &y) {
         return x.kind == y.kind && x.text == y.text;
     });
@@ -105,6 +106,9 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
     searchEdit_->setClearButtonEnabled(true);
     searchEdit_->setPlaceholderText(tr("Search paths (all words must match)"));
     searchLayout->addWidget(searchEdit_, 1);
+    filenameOnlyCheck_ = new QCheckBox(tr("Filename only"), this);
+    filenameOnlyCheck_->setChecked(false);
+    searchLayout->addWidget(filenameOnlyCheck_);
     typeButton_ = new QToolButton(this);
     modifiedButton_ = new QToolButton(this);
     for (QToolButton *button : {typeButton_, modifiedButton_}) {
@@ -196,6 +200,12 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
     connect(searchEdit_, &QLineEdit::textChanged, debounceTimer_, qOverload<>(&QTimer::start));
     connect(debounceTimer_, &QTimer::timeout, this, [this]() { applyQuery(false); });
     connect(searchEdit_, &QLineEdit::returnPressed, this, [this]() {
+        debounceTimer_->stop();
+        applyQuery(false);
+    });
+    connect(filenameOnlyCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        searchEdit_->setPlaceholderText(checked ? tr("Search filenames (all words must match)")
+                                                : tr("Search paths (all words must match)"));
         debounceTimer_->stop();
         applyQuery(false);
     });
@@ -355,6 +365,7 @@ void FileListWindow::applyQuery(bool force) {
 
     parsed.query.typeFilter = typeFilter_;
     parsed.query.modifiedTime = modifiedTime_;
+    parsed.query.scope = filenameOnlyCheck_->isChecked() ? TextScope::FileName : TextScope::RelativePath;
 
     if (!force && queryApplied_ && sameQuery(parsed.query, query_)) return;
     query_ = std::move(parsed.query);

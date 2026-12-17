@@ -90,6 +90,7 @@ private:
     QLabel *rootLabel_ = nullptr;
     FileListModel *model_ = nullptr;
     QLineEdit *searchEdit_ = nullptr;
+    QCheckBox *filenameOnlyCheck_ = nullptr; // "Filename only": FileQuery::scope
     QToolButton *typeButton_ = nullptr;
     QMenu *typeMenu_ = nullptr;
     FileTypePicker *typePicker_ = nullptr;

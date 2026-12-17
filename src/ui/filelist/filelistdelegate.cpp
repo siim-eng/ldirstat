@@ -50,10 +50,12 @@ std::vector<FileListDelegate::Range> FileListDelegate::highlights(const QModelIn
     const FileQuery &query = *model_->snapshot()->query;
     const bool nameCell = index.column() == FileListModel::NameColumn;
     if (query.empty() || (!nameCell && index.column() != FileListModel::FolderColumn)) return {};
+    const bool filenameOnly = query.scope == TextScope::FileName;
+    if (filenameOnly && !nameCell) return {};
     const std::optional<uint32_t> row = model_->fileRowAt(index.row());
     if (!row) return {};
 
-    const std::string folder = model_->folderPathUtf8(*row);
+    const std::string folder = filenameOnly ? std::string{} : model_->folderPathUtf8(*row);
     const std::string_view name = model_->fileName(*row);
     std::array<TermHit, kMaxTextTerms> hits{};
     classifyFileRow(query, folder, name, hits);

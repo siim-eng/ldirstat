@@ -9,11 +9,15 @@ MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, st
     const size_t count = std::min({query.terms.size(), hits.size(), kMaxTextTerms});
     if (count == 0) return MatchTier::ViaFolders;
 
+    const bool fileName = query.scope == TextScope::FileName;
+    const uint32_t shift = fileName && !relFolder.empty() ? static_cast<uint32_t>(relFolder.size() + 1) : 0;
+    const std::string_view searchFolder = fileName ? std::string_view{} : relFolder;
+
     std::string path;
-    path.reserve(relFolder.size() + (relFolder.empty() ? 0 : 1) + name.size());
-    for (char c : relFolder)
+    path.reserve(searchFolder.size() + (searchFolder.empty() ? 0 : 1) + name.size());
+    for (char c : searchFolder)
         path.push_back(foldAscii(c));
-    if (!relFolder.empty()) path.push_back('/');
+    if (!searchFolder.empty()) path.push_back('/');
     const size_t nameStart = path.size();
     for (char c : name)
         path.push_back(foldAscii(c));
@@ -28,6 +32,11 @@ MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, st
         hit = nameHit(term, path, nameStart);
         if (hit.inName()) inName |= 1u << i;
         if (hit.kind == TermHit::Kind::Exact) exact |= 1u << i;
+        if (shift != 0 && !hit.name.empty()) {
+            hit.name.begin += shift;
+            hit.name.end += shift;
+        }
+        if (folder.empty()) continue;
 
         const size_t pos = folder.find(term.text);
         if (pos == std::string_view::npos) continue;

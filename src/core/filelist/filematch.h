@@ -116,6 +116,7 @@ constexpr MatchTier tierOf(uint32_t inName, uint32_t exact, uint32_t all) {
     return exact == all ? MatchTier::NameIs : MatchTier::NameContains;
 }
 
+// Classifies up to hits.size() terms; FileName scope searches only name, leaves folder spans empty, and keeps relative-path offsets.
 MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, std::string_view name, std::span<TermHit> hits);
 
 } // namespace ldirstat

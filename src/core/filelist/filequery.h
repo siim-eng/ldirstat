@@ -68,10 +68,16 @@ struct QueryDiagnostic {
     std::string message;
 };
 
+enum class TextScope : uint8_t {
+    RelativePath,
+    FileName,
+};
+
 struct FileQuery {
     std::vector<QueryTerm> terms;
     TypeFilter typeFilter;
     std::optional<ModifiedTimeRange> modifiedTime;
+    TextScope scope = TextScope::RelativePath;
 
     bool hasText() const { return !terms.empty(); }
     bool hasEntryFilter() const { return typeFilter.active() || modifiedTime.has_value(); }

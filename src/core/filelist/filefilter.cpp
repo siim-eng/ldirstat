@@ -8,6 +8,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -319,13 +320,66 @@ private:
 
 // Keep classification and subtree skipping out of each other's inner loops.
 template<bool kEnabled, bool kRank>
-bool scanPaths(const QueryRequest &request, const Metadata &metadata, uint32_t threads, std::vector<Chunk> &chunks) {
-    const Terms terms(*request.query);
+bool scanPaths(const QueryRequest &request,
+               const Terms &terms,
+               const Metadata &metadata,
+               uint32_t threads,
+               std::vector<Chunk> &chunks) {
     auto makeWorker = [&](uint32_t) {
         return PathWorker<kEnabled, kRank>(request, terms, metadata);
     };
     auto scan = [&](size_t i, auto &worker) {
         return worker.scan(chunks[i]);
+    };
+    return runTasks<kEnabled>(threads, chunks.size(), request.cancel, makeWorker, scan);
+}
+
+template<bool kEnabled, bool kRank>
+bool scanFileNames(const QueryRequest &request,
+                   const Terms &terms,
+                   const Metadata &metadata,
+                   uint32_t threads,
+                   std::vector<Chunk> &chunks) {
+    struct Worker {
+        explicit Worker(CancelTicket cancel)
+            : poll(cancel) {}
+        CancelPoll<kEnabled> poll;
+        std::string folded;
+    };
+
+    const auto refs = request.index->fileRefs();
+    const auto &entries = *request.entries;
+    const auto &names = *request.names;
+    auto makeWorker = [&](uint32_t) {
+        return Worker(request.cancel);
+    };
+    auto scan = [&](size_t i, Worker &worker) {
+        auto &chunk = chunks[i];
+        Matches matches(chunk.files.size(), kRank);
+        const bool ok = forEachPolledSlice(chunk.files.begin, chunk.files.end, worker.poll, [&](uint32_t begin, uint32_t end) {
+            for (uint32_t row = begin; row < end; ++row) {
+                const DirEntry &entry = entries[refs[row]];
+                if (metadata.active && !metadata.accepts(entry)) continue;
+                const auto name = names.getUnlocked(entry.name);
+                if (worker.folded.size() < name.size()) worker.folded.resize(name.size());
+                std::transform(name.begin(), name.end(), worker.folded.begin(), foldAscii);
+                const std::string_view folded(worker.folded.data(), name.size());
+                if constexpr (kRank) {
+                    const auto tier = terms.classify(folded, 0, 0);
+                    if (!tier) continue;
+                    const auto byte = static_cast<uint8_t>(*tier);
+                    matches.ranking.nameHits.push_back(row);
+                    matches.ranking.nameHitTiers.push_back(byte);
+                    ++matches.ranking.tierCount[byte];
+                } else {
+                    if (terms.matchingTerms(folded, 0, 0, true) != terms.all) continue;
+                }
+                matches.rows.push_back(row);
+            }
+        });
+        if (!ok) return false;
+        chunk.matches = std::move(matches);
+        return true;
     };
     return runTasks<kEnabled>(threads, chunks.size(), request.cancel, makeWorker, scan);
 }
@@ -392,18 +446,30 @@ bool filterRows(const QueryRequest &request, bool rank, std::vector<uint32_t> &r
         }
 
         const Metadata metadata(*request.query);
-        const bool path = request.query->hasText();
+        const bool hasText = request.query->hasText();
+        const bool fileName = hasText && request.query->scope == TextScope::FileName;
+        const bool path = hasText && !fileName;
+        const Terms terms(*request.query);
+        if (fileName) {
+            for (uint32_t i = 0; i < terms.count; ++i) {
+                if (terms.words[i].lastSlash != NameTerm::kNoSlash) return !poll.cancelled();
+            }
+        }
+
         std::vector<Chunk> chunks;
         uint32_t threads = 0;
         if (!splitWork(request, path, chunks, threads, poll)) return false;
-        if (!path) {
-            if (!scanMetadata<kEnabled>(request, metadata, threads, chunks)) return false;
-        } else if (rank) {
-            if (!scanPaths<kEnabled, true>(request, metadata, threads, chunks)) return false;
+        bool ok = false;
+        if (!hasText) {
+            ok = scanMetadata<kEnabled>(request, metadata, threads, chunks);
+        } else if (fileName) {
+            ok = rank ? scanFileNames<kEnabled, true>(request, terms, metadata, threads, chunks)
+                      : scanFileNames<kEnabled, false>(request, terms, metadata, threads, chunks);
         } else {
-            if (!scanPaths<kEnabled, false>(request, metadata, threads, chunks)) return false;
+            ok = rank ? scanPaths<kEnabled, true>(request, terms, metadata, threads, chunks)
+                      : scanPaths<kEnabled, false>(request, terms, metadata, threads, chunks);
         }
-        return joinChunks(chunks, rank, rows, ranking, poll);
+        return ok && joinChunks(chunks, rank, rows, ranking, poll);
     };
     return request.cancel.enabled() ? filter(CancelPoll<true>(request.cancel)) : filter(CancelPoll<false>(request.cancel));
 }

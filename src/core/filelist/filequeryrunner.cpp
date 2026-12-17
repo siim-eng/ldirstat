@@ -18,6 +18,7 @@ bool validRequest(const QueryRequest &request) {
         if (term.kind != QueryTerm::Kind::Text || term.text.empty()) return false;
     }
 
+    if (query.scope != TextScope::RelativePath && query.scope != TextScope::FileName) return false;
     if (query.modifiedTime && query.modifiedTime->minMinutes > query.modifiedTime->maxMinutes) return false;
     const TypeFilter &filter = query.typeFilter;
     switch (filter.kind) {
