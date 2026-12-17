@@ -96,8 +96,9 @@ bool mergeTask(std::span<const Item> left,
     const Item *b = right.data() + (offset - begin);
     const Item *bEnd = right.data() + (offset + out.size() - end);
 
+    constexpr uint32_t slice = std::is_same_v<Item, uint64_t> ? kRowSlice : kCancelCheckInterval;
     CancelPoll<kEnabled> poll(cancel);
-    return forEachPolledSlice(0, static_cast<uint32_t>(out.size()), poll, [&](uint32_t i, uint32_t stop) {
+    return forEachPolledSlice<kEnabled, slice>(0, static_cast<uint32_t>(out.size()), poll, [&](uint32_t i, uint32_t stop) {
         while (i < stop && a != aEnd && b != bEnd) {
             const bool takeLeft = less(*a, *b);
             out[i++] = project<Out>(takeLeft ? *a : *b, rowMask);
@@ -135,29 +136,39 @@ bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing,
     }))
         return false;
 
+    std::array<unsigned, 8> shifts{};
+    size_t passes = 0;
+    for (unsigned shift = 0; varying; varying >>= 8, shift += 8) {
+        if (varying & 255) shifts[passes++] = shift;
+    }
+    if (passes == 0) return true;
+
+    // Count all varying bytes in one pass over the block so later passes only scatter.
+    std::array<std::array<uint32_t, 256>, 8> histograms{};
+    if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t i = begin; i < end; ++i) {
+            const uint64_t value = keys[i];
+            for (size_t p = 0; p < passes; ++p)
+                ++histograms[p][static_cast<uint8_t>(value >> shifts[p])];
+        }
+    }))
+        return false;
+
     uint64_t *source = keys;
     uint64_t *target = scratch;
-    for (unsigned shift = 0; varying; varying >>= 8, shift += 8) {
-        if (!(varying & 255)) continue;
-        auto bucket = [shift](uint64_t value) {
-            return static_cast<uint8_t>(value >> shift);
-        };
-        std::array<uint32_t, 256> offsets{};
-        if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
-            for (uint32_t i = begin; i < end; ++i)
-                ++offsets[bucket(source[i])];
-        }))
-            return false;
+    for (size_t p = 0; p < passes; ++p) {
+        auto &offsets = histograms[p];
         uint32_t next = 0;
         for (auto &offset : offsets) {
             const uint32_t length = offset;
             offset = next;
             next += length;
         }
+        const unsigned shift = shifts[p];
         if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
             for (uint32_t i = begin; i < end; ++i) {
                 const uint64_t value = source[i];
-                target[offsets[bucket(value)]++] = value;
+                target[offsets[static_cast<uint8_t>(value >> shift)]++] = value;
             }
         }))
             return false;

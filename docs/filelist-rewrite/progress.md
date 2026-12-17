@@ -12,8 +12,8 @@ The [rewrite plan](../filelist-rewrite-plan.md) and briefs were committed in `35
 | [3. Query and re-sort entry points](03-runner.md) | Approved | `4f495e4` | Passed independent review and verification |
 | [4. Parallel execution](04-workers.md) | Approved | `d0cf3a0` | Maintainer accepted the unchecked Name sort slowdown |
 | [5. Filtering and ranking](05-filter.md) | Approved | `0f682ab` | Maintainer accepted the measured filter and ranking slowdowns |
-| [6. Ordering](06-order.md) | Approved | — | Maintainer accepted the single-thread sort slowdowns |
-| [7. Best name matches](07-strip.md) | Pending | — | — |
+| [6. Ordering](06-order.md) | Approved | `338637b` | Maintainer accepted the single-thread sort slowdowns |
+| [7. Best name matches](07-strip.md) | Awaiting human decision | — | Review complete. Size strip selection for `a` took 2.1 ms longer with polling |
 | [8. Filename-only search](08-filename.md) | Pending | — | — |
 
 ## Stage 1 · Query and match rules
@@ -90,8 +90,22 @@ The sorter gathers keys, packs numeric keys when their varying span fits beside 
 
 The local report and file hashes are in `build-filelist-stage6-1e7ccbb1/report.md` and `build-filelist-stage6-1e7ccbb1/candidate.sha256`. These artifacts are outside Git.
 
+## Stage 7 · Best name matches and final integration
+
+The strip takes the best five name hits from the saved ranking. Each worker keeps a sorted list of at most five winners and one insertion slot. Once full, it skips strictly worse tiers before reading entries or names. Equal tiers compete using the main column order, including folded tails and ascending row ties. After all workers join, the first list becomes the merge destination. Visibility remains a separate decision. No UI, public interface, build or benchmark changes were needed.
+
+- **Behavior.** The five added cases passed 131,151 assertions against the original. Re-picking with no query changed the ProjectsTree strip from [8,2,9,0] by descending Size to [2,8,0,9] by ascending Folder. Three equal-tier winners across two partitions came out [65535,32767,65534]. A stale one-hit selection can return [9] before polling. A large selection that observes cancellation discards all winners.
+- **Publication.** An offscreen Folder click changed [5,3,6,4,2] to [3,5,2,4,6] while keeping the same query, ranking and 249 bytes. The filter count stayed at three. A successful nonempty strip superseded before delivery could change neither the view nor the highlights. Both builds rejected late publications after close and reopened on a fresh generation.
+- **Storage.** In an eight-worker fixture with five exact hits first in each partition, 262,144 hits needed 40 entry and 40 name reads. Total requested C++ allocation during selection fell from 3,164 to 1,540 bytes and stayed there at 1,048,576 hits. Cancellation at entry read 128 returned no partial winners.
+- **Verification.** Both clean builds began with an empty File List directory and used only the 16 replacement files. Both and the working tree passed Release CTest 12/12 and formatting. Each clean build passed 28 focused tests, five Qt date cases, ASan and UBSan 10/10 plus 27 focused, and targeted TSan 2/2 plus 14 cancellation cases. Narrow clang-tidy was clean and cppcheck matched the 22 original findings.
+- **Cumulative performance.** All 196 primary launches matched counts and 73.7 MB of index memory. Both builds cancelled all 108 timed jobs. With polling, index construction improved 12.7–13.7% and Name strip selection improved 16.1–17.4% for `a` and 26.1–26.2% for `.iso` against the original. Ranked filtering for `a` on one thread rose 2.9–3.3% and descending Owner on one thread rose 4.1–5.1%. Those timers exercise previously approved code.
+- **Stage 6 comparison.** With 4,341,815 name hits for `a` and polling enabled, eight-worker Size strip selection rose from 16.4 to 17.8 ms in five pairs and from 15.6 to 17.7 ms in twelve more (+13.5%, z +2.54). The latter was slower in ten pairs. Direct Name results were inconclusive. A disposable experiment separating rejection from sorted insertion retained a 10.1% Size slowdown with polling and was excluded.
+- **Review.** The implementer initialized the strip limit to clear a new cppcheck diagnostic. The reviewer spotted a portability issue with taking the address of a standard library member. The implementer replaced it with a direct call inside a predicate and the reviewer confirmed the fix. At the UI limit of five, one insertion shifts at most 80 bytes on this build. A caller requesting an unusually large strip can incur a longer shift between cancellation checks.
+
+The independent reviewer found no remaining correctness or cancellation blocker. Manifest `393f9513` awaits explicit human acceptance of the Size cost or a request for revision. The local report, full timing tables and hashes are in `build-filelist-stage7-393f9513/report.md`, `build-filelist-stage7-393f9513/timings.md` and `build-filelist-stage7-393f9513/filelist.sha256`. These artifacts are outside Git.
+
 ## Handoff and updates
 
-Supply the operator's [standard packet](packet.md), all fourteen approved File List files and the cumulative `tests/filelist_tests.cpp` for Stage 7. Keep all unreplaced File List sources, Git history and removed-code diffs out of both role exports. Retain the disposable publication probe for Stages 7 and 8.
+Wait for explicit approval of Stage 7 before starting [filename-only search](08-filename.md). Then supply the [standard packet](packet.md), all sixteen approved File List files, cumulative tests, UI callers, publication probe and verification evidence. Keep Git history and removed-code diffs out of both role exports.
 
 After each review, update the table and append a short stage record covering decisions, findings and fixes, [verification results](verification.md), performance changes and any approved deviations. Record human approval separately from the reviewer's recommendation. Add the commit ID once available. Keep raw logs and private builds outside Git.

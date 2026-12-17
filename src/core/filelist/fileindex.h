@@ -73,7 +73,7 @@ private:
         : generation_(generation) {}
 
     template<bool kEnabled> bool collectRows(const DirEntryStore &entries, EntryRef scanRoot, CancelPoll<kEnabled> &poll);
-    template<bool kEnabled> bool buildLookup(CancelPoll<kEnabled> &poll);
+    template<bool kEnabled> bool buildLookup(CancelTicket cancel, CancelPoll<kEnabled> &poll);
     template<bool kEnabled>
     bool buildRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel, CancelPoll<kEnabled> &poll);
 

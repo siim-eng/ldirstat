@@ -2837,3 +2837,90 @@ TEST_CASE("sort: boundaries - sparse high rows and tied blocks at the packing li
         }
     }
 }
+
+TEST_CASE("strip: re-pick from saved ranking with no query, missing stores and size limits") {
+    ProjectsTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const auto result = rankedQuery(tree, *index, 0, parseFileQuery("ldirstat").query, 1, {SortKey::Size, true});
+    const auto &ranking = result.ranking;
+    REQUIRE(ranking.nameHits == std::vector<uint32_t>{0, 2, 8, 9});
+    QueryRequest request = makeRequest(tree, *index, 0, nullptr, 8);
+    request.sort = {SortKey::Size, true};
+    CHECK(selectStrip(ranking, request, 0).empty());
+    CHECK(selectStrip({}, request).empty());
+    CHECK(selectStrip(ranking, request) == std::vector<uint32_t>{8, 2, 9, 0});
+    request.sort = {SortKey::Folder, false};
+    CHECK(selectStrip(ranking, request, 20) == std::vector<uint32_t>{2, 8, 0, 9});
+    CHECK(ranking.nameHits == std::vector<uint32_t>{0, 2, 8, 9});
+
+    auto missing = request;
+    missing.index = nullptr;
+    CHECK(selectStrip(ranking, missing).empty());
+    missing = request;
+    missing.entries = nullptr;
+    CHECK(selectStrip(ranking, missing).empty());
+    missing = request;
+    missing.names = nullptr;
+    CHECK(selectStrip(ranking, missing).empty());
+}
+
+TEST_CASE("strip: equal tiers with the same folded prefix can displace earlier winners across partitions") {
+    Tree tree("/tails");
+    for (uint32_t row = 0; row < 65536; ++row) {
+        const auto tail = row == 32767 ? "a" : row == 65534 ? "A" : row == 65535 ? "0" : "z";
+        tree.file(tree.root, std::string("longname") + tail);
+    }
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const auto result = rankedQuery(tree, *index, 0, parseFileQuery("longname").query, 1);
+    REQUIRE(result.ranking.nameHits.size() == 65536);
+    for (const int threads : {1, 8}) {
+        auto request = makeRequest(tree, *index, 0, nullptr, threads);
+        request.sort = {SortKey::Name, false};
+        CHECK(selectStrip(result.ranking, request, 3) == std::vector<uint32_t>{65535, 32767, 65534});
+    }
+}
+
+TEST_CASE("strip: a mixed name and folder ranking hides only the identical prefix") {
+    MatchRanking ranking;
+    const std::array<uint32_t, 2> main{7, 3};
+    const std::array<uint32_t, 2> reversed{3, 7};
+    ranking.tierCount = {0, 2, 0, 1};
+    CHECK_FALSE(stripVisible(ranking, main, main));
+    CHECK(stripVisible(ranking, main, reversed));
+    ranking.tierCount = {0, 2, 0, 0};
+    CHECK_FALSE(stripVisible(ranking, main, main));
+    CHECK_FALSE(stripVisible(ranking, main, reversed));
+}
+
+TEST_CASE("cancellation: strip can finish a single hit before polling a stale ticket") {
+    ProjectsTree tree;
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const auto result = rankedQuery(tree, *index, 0, parseFileQuery(".appimage").query, 1);
+    REQUIRE(result.ranking.nameHits == std::vector<uint32_t>{9});
+    std::atomic<uint64_t> current{2};
+    auto request = makeRequest(tree, *index, 0, nullptr, 8);
+    request.cancel = {&current, 1};
+    CHECK(selectStrip(result.ranking, request) == std::vector<uint32_t>{9});
+}
+
+TEST_CASE("cancellation: strip discards all local winners when a large selection sees a stale ticket") {
+    Tree tree("/many");
+    for (uint32_t row = 0; row < 65536; ++row)
+        tree.file(tree.root, row < 5 ? "match" : "match.log", row);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    REQUIRE(index);
+    const auto result = rankedQuery(tree, *index, 0, parseFileQuery("match").query, 1);
+    REQUIRE(result.ranking.nameHits.size() == 65536);
+    std::atomic<uint64_t> current{2};
+    for (const int threads : {1, 8}) {
+        auto request = makeRequest(tree, *index, 0, nullptr, threads);
+        request.sort = {SortKey::Size, true};
+        request.cancel = {&current, 2};
+        CHECK(selectStrip(result.ranking, request) == std::vector<uint32_t>{4, 3, 2, 1, 0});
+        request.cancel = {&current, 1};
+        CHECK(selectStrip(result.ranking, request).empty());
+    }
+}

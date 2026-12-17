@@ -1,153 +1,168 @@
 #include "filestrip.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "fileparallel.h"
 #include "filesortkeys.h"
 
-#include <algorithm>
-#include <atomic>
-#include <thread>
-
 namespace ldirstat {
-
 namespace {
 
-// Fewer hits than this per thread run on fewer threads (the runner's rule).
-constexpr size_t kMinHitsPerThread = size_t(1) << 15u;
-
 struct Candidate {
-    uint8_t tier = 0;
-    uint64_t key = 0; // the sort key, mapped so that ascending is the requested order
-    uint32_t row = 0;
-    EntryRef ref;
+    uint64_t key;
+    uint32_t row;
+    uint8_t tier;
 };
 
-// (tier, sort key, row), with the key mapping of the row sort (filesortkeys.h).
-class StripOrder {
-public:
-    explicit StripOrder(const QueryRequest &request)
-        : request_(request),
-          files_(request.index->fileRefs()) {}
+using Winners = std::vector<Candidate>;
 
-    Candidate candidate(uint32_t row, uint8_t tier) const {
-        const EntryRef ref = files_[row];
-        return {tier, keyOf(row, ref), row, ref};
-    }
+struct StripOrder {
+    const QueryRequest &request;
+    std::span<const EntryRef> files;
+    size_t k = 0;
+
+    std::string_view name(uint32_t row) const { return request.names->getUnlocked((*request.entries)[files[row]].name); }
 
     bool operator()(const Candidate &a, const Candidate &b) const {
         if (a.tier != b.tier) return a.tier < b.tier;
         if (a.key != b.key) return a.key < b.key;
-        const SortKey key = request_.sort.key;
-        if (key == SortKey::Name || key == SortKey::Folder) {
-            const int c =
-                compareFoldedTail(nameOf(a.ref), nameOf(b.ref), key == SortKey::Folder ? kFolderTailFrom : kNameTailFrom);
-            if (c != 0) return request_.sort.descending ? c > 0 : c < 0;
+        const SortSpec sort = request.sort;
+        if (sort.key == SortKey::Name || sort.key == SortKey::Folder) {
+            const size_t from = sort.key == SortKey::Name ? kNameTailFrom : kFolderTailFrom;
+            const int tail = compareFoldedTail(name(a.row), name(b.row), from);
+            if (tail) return sort.descending ? tail > 0 : tail < 0;
         }
         return a.row < b.row;
     }
 
-private:
-    std::string_view nameOf(EntryRef ref) const { return request_.names->getUnlocked((*request_.entries)[ref].name); }
-
-    // Folder: a plain O(log D) directory lookup. The strip sees name hits only, and this order is shared
-    // by every worker, so there is no cursor.
-    uint64_t keyOf(uint32_t row, EntryRef ref) const {
-        const DirEntry &entry = (*request_.entries)[ref];
-        const bool descending = request_.sort.descending;
-        switch (request_.sort.key) {
-        case SortKey::None: return 0;
-        case SortKey::Name: {
-            const uint64_t key = foldedPrefixKey(nameOf(ref));
-            return descending ? ~key : key;
-        }
-        case SortKey::Size: return descending ? numericKey<SortKey::Size, true>(entry) : numericKey<SortKey::Size, false>(entry);
-        case SortKey::Modified:
-            return descending ? numericKey<SortKey::Modified, true>(entry) : numericKey<SortKey::Modified, false>(entry);
-        case SortKey::Links:
-            return descending ? numericKey<SortKey::Links, true>(entry) : numericKey<SortKey::Links, false>(entry);
-        case SortKey::Owner:
-            return descending ? numericKey<SortKey::Owner, true>(entry) : numericKey<SortKey::Owner, false>(entry);
-        case SortKey::Group:
-            return descending ? numericKey<SortKey::Group, true>(entry) : numericKey<SortKey::Group, false>(entry);
-        case SortKey::Permissions:
-            return descending ? numericKey<SortKey::Permissions, true>(entry) : numericKey<SortKey::Permissions, false>(entry);
-        case SortKey::Folder: {
-            const uint32_t rank = request_.index->dirRank(request_.index->dirOfFile(row));
-            return descending ? folderKey<true>(rank, nameOf(ref)) : folderKey<false>(rank, nameOf(ref));
-        }
-        }
-        return 0;
+    bool insert(Winners &best, const Candidate &hit) const {
+        if (best.size() == k && !(*this)(hit, best.back())) return false;
+        const auto pos = std::lower_bound(best.begin(), best.end(), hit, *this);
+        best.insert(pos, hit);
+        if (best.size() > k) best.pop_back();
+        return true;
     }
-
-    const QueryRequest &request_;
-    std::span<const EntryRef> files_;
 };
 
-// Keeps the best k candidates of hits [begin, end) in `best`, sorted. `best` must have room for k + 1, so
-// nothing here allocates. Returns false when cancelled.
-bool collectBest(const MatchRanking &ranking,
-                 size_t begin,
-                 size_t end,
-                 const StripOrder &less,
-                 size_t k,
-                 CancelTicket cancel,
-                 std::vector<Candidate> &best) {
-    CancelPoll<true> poll(cancel);
-    for (size_t i = begin; i < end; ++i) {
-        if (poll.charge(1)) return false;
-        const uint8_t tier = ranking.nameHitTiers[i];
-        // Most hits lose on the tier alone, before their entry is read.
-        if (best.size() == k && tier > best.back().tier) continue;
-        const Candidate candidate = less.candidate(ranking.nameHits[i], tier);
-        if (best.size() == k && !less(candidate, best.back())) continue;
-        best.insert(std::upper_bound(best.begin(), best.end(), candidate, less), candidate);
-        if (best.size() > k) best.pop_back();
+template<SortKey column, bool descending>
+uint64_t readKey([[maybe_unused]] const FileIndex &index,
+                 [[maybe_unused]] std::span<const EntryRef> files,
+                 [[maybe_unused]] const DirEntryStore &entries,
+                 [[maybe_unused]] const NameStore &names,
+                 [[maybe_unused]] uint32_t row) {
+    if constexpr (column == SortKey::None) {
+        return 0;
+    } else {
+        const DirEntry &entry = entries[files[row]];
+        if constexpr (column == SortKey::Name) {
+            const uint64_t prefix = foldedPrefixKey(names.getUnlocked(entry.name));
+            return descending ? ~prefix : prefix;
+        } else if constexpr (column == SortKey::Folder) {
+            return folderKey<descending>(index.dirRank(index.dirOfFile(row)), names.getUnlocked(entry.name));
+        } else {
+            return numericKey<column, descending>(entry);
+        }
     }
-    return true;
+}
+
+template<bool kEnabled, SortKey column, bool descending>
+Winners scanColumn(const MatchRanking &ranking, const StripOrder &order, uint32_t begin, uint32_t end) {
+    Winners best;
+    // The first worker's list also holds the final result after the join.
+    best.reserve((begin == 0 ? order.k : std::min<size_t>(order.k, end - begin)) + 1);
+    const auto &index = *order.request.index;
+    const auto files = order.files;
+    const auto &entries = *order.request.entries;
+    const auto &names = *order.request.names;
+    const uint8_t *tiers = ranking.nameHitTiers.data();
+    const uint32_t *rows = ranking.nameHits.data();
+    const size_t k = order.k;
+
+    CancelPoll<kEnabled> poll(order.request.cancel);
+    const bool complete = detail::forEachPolledSlice(begin, end, poll, [&](uint32_t first, uint32_t last) {
+        for (uint32_t i = first; i < last; ++i) {
+            const uint8_t tier = tiers[i];
+            const bool full = best.size() == k;
+            // Only a strictly worse tier can be rejected without a column lookup.
+            if (full && tier > best.back().tier) continue;
+            const uint32_t row = rows[i];
+            const uint64_t key = readKey<column, descending>(index, files, entries, names, row);
+            if (full && tier == best.back().tier && key > best.back().key) continue;
+            order.insert(best, {key, row, tier});
+        }
+    });
+    if (!complete) return {};
+    return best;
+}
+
+template<bool kEnabled, bool descending>
+Winners scanHits(const MatchRanking &ranking, const StripOrder &order, uint32_t begin, uint32_t end) {
+    switch (order.request.sort.key) {
+    case SortKey::Name: return scanColumn<kEnabled, SortKey::Name, descending>(ranking, order, begin, end);
+    case SortKey::Size: return scanColumn<kEnabled, SortKey::Size, descending>(ranking, order, begin, end);
+    case SortKey::Modified: return scanColumn<kEnabled, SortKey::Modified, descending>(ranking, order, begin, end);
+    case SortKey::Links: return scanColumn<kEnabled, SortKey::Links, descending>(ranking, order, begin, end);
+    case SortKey::Owner: return scanColumn<kEnabled, SortKey::Owner, descending>(ranking, order, begin, end);
+    case SortKey::Group: return scanColumn<kEnabled, SortKey::Group, descending>(ranking, order, begin, end);
+    case SortKey::Permissions: return scanColumn<kEnabled, SortKey::Permissions, descending>(ranking, order, begin, end);
+    case SortKey::Folder: return scanColumn<kEnabled, SortKey::Folder, descending>(ranking, order, begin, end);
+    default: return scanColumn<kEnabled, SortKey::None, false>(ranking, order, begin, end);
+    }
+}
+
+template<bool kEnabled> std::vector<uint32_t> select(const MatchRanking &ranking, const StripOrder &order) {
+    const uint64_t count = ranking.nameHits.size();
+    const auto groups = static_cast<uint32_t>(count / detail::kMinWorkPerThread);
+    const auto limit = static_cast<uint32_t>(std::max(1, order.request.threadCount));
+    const uint32_t workers = std::clamp(groups, 1u, limit);
+    std::vector<Winners> local(workers);
+    const bool descending = order.request.sort.descending;
+    detail::runWorkers(workers, [&](uint32_t worker) {
+        const auto begin = static_cast<uint32_t>(count * worker / workers);
+        const auto end = static_cast<uint32_t>(count * (worker + 1) / workers);
+        local[worker] = descending ? scanHits<kEnabled, true>(ranking, order, begin, end)
+                                   : scanHits<kEnabled, false>(ranking, order, begin, end);
+    });
+
+    // Every partition has hits and k is positive, so an empty result means cancellation.
+    // A hit outside its local top k already has k better hits in that partition alone.
+    if (std::ranges::any_of(local, [](const Winners &hits) { return hits.empty(); })) return {};
+    CancelPoll<kEnabled> poll(order.request.cancel);
+    auto &best = local.front();
+    for (uint32_t worker = 1; worker < workers; ++worker) {
+        for (const auto &hit : local[worker]) {
+            if (poll.charge(1)) return {};
+            if (!order.insert(best, hit)) break; // The rest of this sorted list is no better.
+        }
+    }
+
+    std::vector<uint32_t> rows;
+    rows.reserve(best.size());
+    for (const auto &hit : best) {
+        if (poll.charge(1)) return {};
+        rows.push_back(hit.row);
+    }
+    return rows;
 }
 
 } // namespace
 
 std::vector<uint32_t> selectStrip(const MatchRanking &ranking, const QueryRequest &request, size_t k) {
-    if (k == 0 || ranking.nameHits.empty() || request.index == nullptr || request.entries == nullptr || request.names == nullptr)
-        return {};
-    // Each thread keeps the top k of one range of hits; the best k of those are the strip.
-    const size_t n = ranking.nameHits.size();
-    const size_t threads = std::clamp<size_t>(n / kMinHitsPerThread, 1, static_cast<size_t>(std::max(request.threadCount, 1)));
-    const StripOrder less(request);
-    std::vector<std::vector<Candidate>> best(threads);
-    for (std::vector<Candidate> &part : best)
-        part.reserve(k + 1);
-    std::atomic<bool> cancelled{false};
-    auto collect = [&](size_t part) {
-        if (!collectBest(ranking, n * part / threads, n * (part + 1) / threads, less, k, request.cancel, best[part]))
-            cancelled.store(true, std::memory_order_relaxed);
-    };
-    {
-        std::vector<std::jthread> workers;
-        workers.reserve(threads - 1);
-        for (size_t part = 1; part < threads; ++part)
-            workers.emplace_back(collect, part);
-        collect(0);
-    }
-    if (cancelled.load(std::memory_order_relaxed)) return {};
-
-    std::vector<Candidate> merged;
-    merged.reserve(threads * k);
-    for (const std::vector<Candidate> &part : best)
-        merged.insert(merged.end(), part.begin(), part.end());
-    std::sort(merged.begin(), merged.end(), less);
-    std::vector<uint32_t> rows(std::min(k, merged.size()));
-    std::transform(merged.begin(),
-                   merged.begin() + static_cast<std::ptrdiff_t>(rows.size()),
-                   rows.begin(),
-                   [](const Candidate &c) { return c.row; });
-    return rows;
+    if (!request.index || !request.entries || !request.names || !k || ranking.empty()) return {};
+    const StripOrder order{request, request.index->fileRefs(), std::min(k, ranking.nameHits.size())};
+    return request.cancel.enabled() ? select<true>(ranking, order) : select<false>(ranking, order);
 }
 
 bool stripVisible(const MatchRanking &ranking, std::span<const uint32_t> mainRows, std::span<const uint32_t> strip) {
-    const auto tiers = std::count_if(ranking.tierCount.begin(), ranking.tierCount.end(), [](uint32_t n) { return n != 0; });
-    if (tiers < 2 || strip.empty()) return false;
-    const bool repeatsHead = mainRows.size() >= strip.size() && std::equal(strip.begin(), strip.end(), mainRows.begin());
-    return !repeatsHead;
+    if (strip.empty()) return false;
+    const auto tiers = std::ranges::count_if(ranking.tierCount, [](uint32_t count) { return count != 0; });
+    if (tiers < 2) return false;
+    return mainRows.size() < strip.size() || !std::equal(strip.begin(), strip.end(), mainRows.begin());
 }
 
 } // namespace ldirstat

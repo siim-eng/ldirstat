@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <memory>
 
+#include "fileparallel.h"
 #include "filesort.h"
 
 namespace ldirstat {
@@ -13,12 +14,7 @@ namespace {
 template<class T, bool kEnabled> bool reallocateRows(std::vector<T> &rows, size_t capacity, CancelPoll<kEnabled> &poll) {
     std::vector<T> replacement;
     replacement.reserve(capacity);
-    const size_t slice = kEnabled ? kCancelCheckInterval : rows.size();
-    for (size_t pos = 0; pos < rows.size(); pos += slice) {
-        if (poll.cancelled()) return false;
-        const size_t end = std::min(pos + slice, rows.size());
-        replacement.insert(replacement.end(), rows.data() + pos, rows.data() + end);
-    }
+    if (!detail::appendRows(replacement, rows, poll)) return false;
     rows.swap(replacement);
     return !poll.cancelled();
 }
@@ -32,15 +28,6 @@ template<class T, bool kEnabled> bool append(std::vector<T> &rows, T value, Canc
     }
     rows.push_back(value);
     return true;
-}
-
-template<bool kEnabled> bool zeroFill(std::vector<uint32_t> &values, size_t count, CancelPoll<kEnabled> &poll) {
-    values.reserve(count);
-    while (values.size() < count) {
-        if (poll.cancelled()) return false;
-        values.resize(std::min(count, values.size() + kCancelCheckInterval));
-    }
-    return !poll.cancelled();
 }
 
 } // namespace
@@ -61,7 +48,7 @@ std::unique_ptr<FileIndex> FileIndex::build(const DirEntryStore &entries,
         if (files.capacity() - files.size() > files.size() / 8 + 1024) {
             if (!reallocateRows(files, files.size(), poll)) return false;
         }
-        return index->buildLookup(poll) && index->buildRanks(entries, names, cancel, poll);
+        return index->buildLookup(cancel, poll) && index->buildRanks(entries, names, cancel, poll);
     };
     const bool complete = cancel.enabled() ? populate(CancelPoll<true>(cancel)) : populate(CancelPoll<false>(cancel));
     // The owner can change the atomic ticket during the build.
@@ -117,11 +104,11 @@ template<bool kEnabled> bool FileIndex::collectRows(const DirEntryStore &entries
     return true;
 }
 
-template<bool kEnabled> bool FileIndex::buildLookup(CancelPoll<kEnabled> &poll) {
+template<bool kEnabled> bool FileIndex::buildLookup(CancelTicket cancel, CancelPoll<kEnabled> &poll) {
     constexpr uint32_t buckets = 1u << 16;
     constexpr uint32_t mask = buckets - 1;
     std::vector<uint32_t> counts;
-    if (!zeroFill(counts, 2 * buckets, poll)) return false;
+    if (!detail::allocateRows<kEnabled>(counts, 2 * buckets, cancel)) return false;
     uint32_t *low = counts.data();
     uint32_t *high = low + buckets;
     lookup_.reserve(dirCount());
@@ -167,7 +154,9 @@ bool FileIndex::buildRanks(const DirEntryStore &entries,
     // Accumulate offsets per parent in name order. Each sibling reserves its entire subtree,
     // so the stable grouping needs no second copy of the sorted directory list.
     std::vector<uint32_t> preceding;
-    if (!zeroFill(preceding, dirCount(), poll) || !zeroFill(ranks_, dirCount(), poll)) return false;
+    if (!detail::allocateRows<kEnabled>(preceding, dirCount(), cancel)
+        || !detail::allocateRows<kEnabled>(ranks_, dirCount(), cancel))
+        return false;
     for (const uint32_t d : byName) {
         if (poll.charge(1)) return false;
         const DirRow &row = dirs_[d];

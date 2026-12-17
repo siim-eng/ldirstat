@@ -275,28 +275,34 @@ private:
         const auto refs = request_.index->fileRefs();
         const auto &entries = *request_.entries;
         const auto &names = *request_.names;
-        for (uint32_t row = dir.fileBegin; row < dir.directFileEnd; ++row) {
-            if (poll_.charge(1)) return false;
-            const DirEntry &entry = entries[refs[row]];
-            if (metadata_.active && !metadata_.accepts(entry)) continue;
-            const auto name = names.getUnlocked(entry.name);
-            const size_t length = folder.length + name.size();
-            if (length > capacity_ && !grow(folder.length, length)) return false;
-            std::transform(name.begin(), name.end(), path_.get() + folder.length, foldAscii);
-            const std::string_view path(path_.get(), length);
-            if constexpr (kRank) {
-                const auto tier = terms_.classify(path, folder.length, folder.mask);
-                if (!tier) continue;
-                if (*tier != MatchTier::ViaFolders) {
-                    const auto byte = static_cast<uint8_t>(*tier);
-                    matches.ranking.nameHits.push_back(row);
-                    matches.ranking.nameHitTiers.push_back(byte);
-                    ++matches.ranking.tierCount[byte];
+        for (uint32_t slice = dir.fileBegin; slice < dir.directFileEnd;) {
+            const uint32_t count =
+                kEnabled ? std::min(kCancelCheckInterval, dir.directFileEnd - slice) : dir.directFileEnd - slice;
+            if (poll_.charge(count)) return false;
+            const uint32_t end = slice + count;
+            for (uint32_t row = slice; row < end; ++row) {
+                const DirEntry &entry = entries[refs[row]];
+                if (metadata_.active && !metadata_.accepts(entry)) continue;
+                const auto name = names.getUnlocked(entry.name);
+                const size_t length = folder.length + name.size();
+                if (length > capacity_ && !grow(folder.length, length)) return false;
+                std::transform(name.begin(), name.end(), path_.get() + folder.length, foldAscii);
+                const std::string_view path(path_.get(), length);
+                if constexpr (kRank) {
+                    const auto tier = terms_.classify(path, folder.length, folder.mask);
+                    if (!tier) continue;
+                    if (*tier != MatchTier::ViaFolders) {
+                        const auto byte = static_cast<uint8_t>(*tier);
+                        matches.ranking.nameHits.push_back(row);
+                        matches.ranking.nameHitTiers.push_back(byte);
+                        ++matches.ranking.tierCount[byte];
+                    }
+                } else {
+                    if (terms_.matchingTerms(path, folder.length, folder.mask, true) != terms_.all) continue;
                 }
-            } else {
-                if (terms_.matchingTerms(path, folder.length, folder.mask, true) != terms_.all) continue;
+                matches.rows.push_back(row);
             }
-            matches.rows.push_back(row);
+            slice = end;
         }
         return true;
     }

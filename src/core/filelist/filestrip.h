@@ -9,14 +9,13 @@
 
 namespace ldirstat {
 
-// Default number of rows in the "Best name matches" strip.
 inline constexpr size_t kStripSize = 5;
 
-// Select up to k name hits, best tier first. Within a tier, use the main list's sort order and row tie-break.
-// Reads the index and stores through request. Returns an empty strip if a worker observes cancellation.
+// Reuse the preorder name hits even when re-sorting without a query. Cancellation
+// observed during selection discards the strip. Short scans can finish before polling.
 std::vector<uint32_t> selectStrip(const MatchRanking &ranking, const QueryRequest &request, size_t k = kStripSize);
 
-// Display rule: at least two tiers are non-empty, and the strip does not repeat the head of the main list.
+// Strip rows also remain in the main list. Hide a strip that repeats its prefix.
 bool stripVisible(const MatchRanking &ranking, std::span<const uint32_t> mainRows, std::span<const uint32_t> strip);
 
 } // namespace ldirstat
