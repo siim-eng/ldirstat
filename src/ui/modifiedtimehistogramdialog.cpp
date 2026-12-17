@@ -532,7 +532,6 @@ std::shared_ptr<HistogramDialogState> createHistogramDialogState(const DirEntryS
 }
 
 void configureDialogShell(ModifiedTimeHistogramDialog *dialog, const QString &directoryPath) {
-    dialog->setModal(true);
     dialog->setWindowTitle(QObject::tr("Modified Time Histogram - %1").arg(directoryPath));
     dialog->resize(980, 760);
 }
@@ -665,7 +664,7 @@ void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
                                    const std::shared_ptr<HistogramDialogState> &state,
                                    EntryRef dirRef,
                                    const HistogramDialogWidgets &widgets,
-                                   const std::function<void(ModifiedTimeRange)> &onAcceptRange) {
+                                   const std::function<void(ModifiedTimeRange)> &onFindRange) {
     QLabel *rangeLabel = widgets.selectedRangeLabel;
     QTimer *timer = widgets.debounceTimer;
     QObject::connect(widgets.rangeSlider, &RangeSlider::rangeChanged, dialog, [state, rangeLabel, timer](int lower, int upper) {
@@ -678,16 +677,14 @@ void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
     QObject::connect(widgets.debounceTimer, &QTimer::timeout, dialog, [state, dirRef, widgets]() {
         applyHistogramDialogState(state, dirRef, widgets);
     });
+    QObject::connect(dialog, &QDialog::finished, timer, &QTimer::stop);
 
     ModifiedTimeHistogramWidget *histogramWidget = widgets.histogramWidget;
     QObject::connect(widgets.metricCombo, qOverload<int>(&QComboBox::currentIndexChanged), dialog, [histogramWidget](int index) {
         histogramWidget->setMetricMode(metricModeForIndex(index));
     });
 
-    histogramWidget->setOnBinFindRequested([timer, onAcceptRange](ModifiedTimeRange range) {
-        timer->stop();
-        onAcceptRange(range);
-    });
+    histogramWidget->setOnBinFindRequested(onFindRange);
 }
 
 } // namespace
@@ -729,18 +726,15 @@ ModifiedTimeHistogramDialog::ModifiedTimeHistogramDialog(const DirEntryStore &st
                                                          EntryRef dirRef,
                                                          const ThemeColors &themeColors,
                                                          QWidget *parent)
-    : QDialog(parent) {
+    : QDialog(parent, Qt::Window) {
     const auto state = createHistogramDialogState(store, dirRef);
     const QString directoryPath = QDir::toNativeSeparators(entryFullPath(store, names, dirRef));
     configureDialogShell(this, directoryPath);
     const HistogramDialogWidgets widgets = buildHistogramDialogWidgets(this, directoryPath, themeColors, *state);
-    connectHistogramDialogSignals(this, state, dirRef, widgets, [this](ModifiedTimeRange range) { acceptBinRange(range); });
+    connectHistogramDialogSignals(this, state, dirRef, widgets, [this](ModifiedTimeRange range) {
+        emit findFilesRequested(range);
+    });
     applyHistogramDialogState(state, dirRef, widgets);
-}
-
-void ModifiedTimeHistogramDialog::acceptBinRange(ModifiedTimeRange range) {
-    selectedModifiedRange_ = range;
-    accept();
 }
 
 } // namespace ldirstat

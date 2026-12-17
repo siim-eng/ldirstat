@@ -15,12 +15,15 @@
 #include <QDateTime>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QPointer>
 #include <QTableView>
+#include <QTimer>
 #include <QToolButton>
 
 #include <chrono>
 #include <cstdint>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -68,7 +71,7 @@ TEST_CASE("formatHistogramBucketDuration formats days, hours, and minutes cleanl
     CHECK(formatHistogramBucketDuration(24ULL * (1 * 1440 + 23 * 60 + 55) + 1) == QStringLiteral("~2 days"));
 }
 
-TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, checks exact range and size") {
+TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, stays open, and checks exact range and size") {
     const uint32_t now = currentEpochMinutes();
     REQUIRE(now > 24 * 1440);
 
@@ -84,6 +87,9 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, check
 
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
     ModifiedTimeHistogramDialog dialog(tree.entries, tree.names, tree.root, colors);
+    dialog.show();
+    QCoreApplication::processEvents();
+    CHECK_FALSE(dialog.isModal());
 
     auto *slider = dialog.findChild<RangeSlider *>();
     REQUIRE(slider != nullptr);
@@ -104,16 +110,25 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, check
     for (int i = 1; i < 23; ++i)
         CHECK_FALSE(buttons[i]->isEnabled());
 
-    CHECK_FALSE(dialog.selectedModifiedRange().has_value());
+    std::vector<ModifiedTimeRange> requested;
+    QObject::connect(&dialog, &ModifiedTimeHistogramDialog::findFilesRequested, [&](ModifiedTimeRange range) {
+        requested.push_back(range);
+    });
 
     buttons[0]->click();
-    CHECK(dialog.result() == QDialog::Accepted);
-    REQUIRE(dialog.selectedModifiedRange().has_value());
-    CHECK(*dialog.selectedModifiedRange() == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
+    CHECK(dialog.isVisible());
+    REQUIRE(requested.size() == 1);
+    CHECK(requested[0] == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
+
+    // Can open another bin from the same histogram without reopening it.
+    buttons[23]->click();
+    CHECK(dialog.isVisible());
+    REQUIRE(requested.size() == 2);
+    CHECK(requested[1] == ModifiedTimeRange{expectedBins[23].startMinutes, expectedBins[23].endMinutes});
 
     // Open FileListWindow with the chosen bucket range and verify exact count and byte total parity with bin 0.
     FileListHub hub(tree.entries, tree.names, nullptr);
-    hub.openWindow(tree.root, tree.root, TypeFilter::none(), dialog.selectedModifiedRange());
+    hub.openWindow(tree.root, tree.root, TypeFilter::none(), requested[0]);
     FileListWindow *window = findOpenFileListWindow();
     REQUIRE(window != nullptr);
 
@@ -131,7 +146,7 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, check
     QCoreApplication::processEvents();
 }
 
-TEST_CASE("ModifiedTimeHistogramDialog activates focused row button on Return/Enter instead of closing") {
+TEST_CASE("ModifiedTimeHistogramDialog activates focused row button on Return/Enter without closing") {
     const uint32_t now = currentEpochMinutes();
     REQUIRE(now > 24 * 1440);
 
@@ -145,6 +160,11 @@ TEST_CASE("ModifiedTimeHistogramDialog activates focused row button on Return/En
         ModifiedTimeHistogramDialog dialog(tree.entries, tree.names, tree.root, colors);
         dialog.show();
         QCoreApplication::processEvents();
+
+        std::vector<ModifiedTimeRange> requested;
+        QObject::connect(&dialog, &ModifiedTimeHistogramDialog::findFilesRequested, [&](ModifiedTimeRange range) {
+            requested.push_back(range);
+        });
 
         auto *slider = dialog.findChild<RangeSlider *>();
         REQUIRE(slider != nullptr);
@@ -161,9 +181,9 @@ TEST_CASE("ModifiedTimeHistogramDialog activates focused row button on Return/En
         QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
         QApplication::sendEvent(buttons[0], &press);
 
-        CHECK(dialog.result() == QDialog::Accepted);
-        REQUIRE(dialog.selectedModifiedRange().has_value());
-        CHECK(*dialog.selectedModifiedRange() == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
+        CHECK(dialog.isVisible());
+        REQUIRE(requested.size() == 1);
+        CHECK(requested.front() == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
     }
 }
 
@@ -173,6 +193,9 @@ TEST_CASE("ModifiedTimeHistogramDialog disables all row buttons when no known ti
 
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
     ModifiedTimeHistogramDialog dialog(tree.entries, tree.names, tree.root, colors);
+
+    int requestedCount = 0;
+    QObject::connect(&dialog, &ModifiedTimeHistogramDialog::findFilesRequested, [&](ModifiedTimeRange) { ++requestedCount; });
 
     const QLabel *summary = findSummaryLabel(dialog);
     REQUIRE(summary != nullptr);
@@ -184,7 +207,68 @@ TEST_CASE("ModifiedTimeHistogramDialog disables all row buttons when no known ti
         CHECK_FALSE(button->isEnabled());
 
     dialog.reject();
-    CHECK_FALSE(dialog.selectedModifiedRange().has_value());
+    CHECK(requestedCount == 0);
+}
+
+TEST_CASE("FileListHub returns focus to histogram and stops its slider timer on closeAll before stores clear") {
+    const uint32_t now = currentEpochMinutes();
+    REQUIRE(now > 24 * 1440);
+
+    const uint32_t start = now - 24 * 1440;
+    DialogTestTree tree("/archive");
+    tree.file(tree.root, "first.txt", 4096, start);
+    tree.file(tree.root, "last.txt", 2048, now);
+
+    const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
+    FileListHub hub(tree.entries, tree.names, nullptr);
+
+    QPointer<ModifiedTimeHistogramDialog> dialog = new ModifiedTimeHistogramDialog(tree.entries, tree.names, tree.root, colors);
+    hub.trackWindow(dialog);
+    QObject::connect(dialog, &ModifiedTimeHistogramDialog::findFilesRequested, &hub, [&](ModifiedTimeRange range) {
+        hub.openWindow(tree.root, tree.root, TypeFilter::none(), range, dialog);
+    });
+    dialog->showMaximized();
+    dialog->activateWindow();
+    QCoreApplication::processEvents();
+
+    const QList<QToolButton *> buttons = dialog->findChildren<QToolButton *>();
+    REQUIRE(buttons.size() == static_cast<int>(kModifiedTimeHistogramBinCount));
+    REQUIRE(buttons[0]->isEnabled());
+
+    // Escape should restore the minimized histogram to its previous maximized state.
+    buttons[0]->click();
+    QCoreApplication::processEvents();
+    CHECK(dialog->isVisible());
+    FileListWindow *window = findOpenFileListWindow();
+    REQUIRE(window != nullptr);
+    CHECK(QApplication::activeWindow() == window);
+
+    dialog->showMinimized();
+    QCoreApplication::processEvents();
+    REQUIRE(dialog->isMinimized());
+    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(window, &escape);
+    QCoreApplication::processEvents();
+    REQUIRE(dialog != nullptr);
+    CHECK(dialog->isVisible());
+    CHECK_FALSE(dialog->isMinimized());
+    CHECK(dialog->isMaximized());
+    CHECK(QApplication::activeWindow() == dialog.data());
+
+    // The timer must stop before closeAll() returns, even if Qt defers deleting the dialog.
+    auto *slider = dialog->findChild<RangeSlider *>();
+    REQUIRE(slider != nullptr);
+    slider->setLowerValue(slider->upperValue() - 24 * 60);
+    QPointer<QTimer> timer = dialog->findChild<QTimer *>(Qt::FindDirectChildrenOnly);
+    REQUIRE((timer && timer->isActive()));
+
+    hub.closeAll();
+    CHECK_FALSE((timer && timer->isActive()));
+    tree.entries.clear();
+    tree.names.clear();
+
+    QCoreApplication::processEvents();
+    CHECK(dialog == nullptr);
 }
 
 TEST_CASE("ModifiedTimeHistogramDialog updates bucket duration label when slider range changes") {

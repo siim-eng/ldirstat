@@ -114,7 +114,10 @@ private:
     bool canListFiles(EntryRef dir) const;
     void openFileList(EntryRef ref,
                       TypeFilter initialTypeFilter = TypeFilter::none(),
-                      std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
+                      std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
+                      QWidget *returnTo = nullptr);
+    void openCategoryStats(EntryRef ref);
+    void openModifiedTimeHistogram(EntryRef ref);
     QString pathForEntry(EntryRef ref) const;
 
     QThread *scanThread_ = nullptr;

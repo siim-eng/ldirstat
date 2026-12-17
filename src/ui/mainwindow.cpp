@@ -359,16 +359,8 @@ void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
 
     menu->addSeparator();
     menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
-    menu->addAction(tr("File Category Statistics…"), this, [this, ref]() {
-        FileCategoryStatsDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
-        if (dialog.exec() == QDialog::Accepted) openFileList(ref, dialog.selectedTypeFilter());
-    });
-    menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() {
-        ModifiedTimeHistogramDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
-        if (dialog.exec() == QDialog::Accepted && dialog.selectedModifiedRange()) {
-            openFileList(ref, TypeFilter::none(), dialog.selectedModifiedRange());
-        }
-    });
+    menu->addAction(tr("File Category Statistics…"), this, [this, ref]() { openCategoryStats(ref); });
+    menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() { openModifiedTimeHistogram(ref); });
 }
 
 void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList) {
@@ -408,8 +400,31 @@ bool MainWindow::canListFiles(EntryRef dir) const {
     return entryStore_[dir].type == EntryType::Directory;
 }
 
-void MainWindow::openFileList(EntryRef ref, TypeFilter initialTypeFilter, std::optional<ModifiedTimeRange> initialModifiedTime) {
-    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter, initialModifiedTime);
+void MainWindow::openFileList(EntryRef ref,
+                              TypeFilter initialTypeFilter,
+                              std::optional<ModifiedTimeRange> initialModifiedTime,
+                              QWidget *returnTo) {
+    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter, initialModifiedTime, returnTo);
+}
+
+void MainWindow::openCategoryStats(EntryRef ref) {
+    if (!canListFiles(ref)) return;
+    auto *dialog = new FileCategoryStatsDialog(entryStore_, nameStore_, ref, themeColors_);
+    fileListHub_->trackWindow(dialog);
+    connect(dialog, &FileCategoryStatsDialog::findFilesRequested, this, [this, ref, dialog](TypeFilter filter) {
+        openFileList(ref, filter, std::nullopt, dialog);
+    });
+    dialog->show();
+}
+
+void MainWindow::openModifiedTimeHistogram(EntryRef ref) {
+    if (!canListFiles(ref)) return;
+    auto *dialog = new ModifiedTimeHistogramDialog(entryStore_, nameStore_, ref, themeColors_);
+    fileListHub_->trackWindow(dialog);
+    connect(dialog, &ModifiedTimeHistogramDialog::findFilesRequested, this, [this, ref, dialog](ModifiedTimeRange range) {
+        openFileList(ref, TypeFilter::none(), range, dialog);
+    });
+    dialog->show();
 }
 
 void MainWindow::findFiles() {

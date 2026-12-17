@@ -19,22 +19,27 @@ FileListHub::FileListHub(const DirEntryStore &entries, const NameStore &names, Q
 
 FileListHub::~FileListHub() {
     closeAll();
-    for (const QPointer<FileListWindow> &window : created_)
+    for (const QPointer<QWidget> &window : created_)
         delete window.data();
 }
 
 void FileListHub::openWindow(EntryRef scanRoot,
                              EntryRef root,
                              TypeFilter initialTypeFilter,
-                             std::optional<ModifiedTimeRange> initialModifiedTime) {
-    if (FileListWindow *window = createWindow(scanRoot, root, initialTypeFilter, initialModifiedTime)) window->show();
+                             std::optional<ModifiedTimeRange> initialModifiedTime,
+                             QWidget *returnTo) {
+    if (FileListWindow *window = createWindow(scanRoot, root, initialTypeFilter, initialModifiedTime, returnTo)) {
+        window->show();
+        window->raise();
+        window->activateWindow();
+    }
 }
 
 void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
-    const auto open = std::find_if(windows_.rbegin(), windows_.rend(), [root](const FileListWindow *window) {
-        return window->root() == root && window->isVisible();
+    const auto open = std::find_if(windows_.rbegin(), windows_.rend(), [root](const OpenWindow &entry) {
+        return entry.window->root() == root && entry.window->isVisible();
     });
-    FileListWindow *window = open != windows_.rend() ? *open : createWindow(scanRoot, root);
+    FileListWindow *window = open != windows_.rend() ? open->window : createWindow(scanRoot, root);
     if (!window) return;
 
     if (window->isMinimized())
@@ -46,10 +51,23 @@ void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
     window->focusSearch();
 }
 
+void FileListHub::trackWindow(QWidget *window) {
+    if (!window) return;
+    window->setAttribute(Qt::WA_DeleteOnClose);
+    // Closing the main window quits the application even while these windows are open.
+    window->setAttribute(Qt::WA_QuitOnClose, false);
+
+    auxWindows_.erase(std::remove(auxWindows_.begin(), auxWindows_.end(), nullptr), auxWindows_.end());
+    created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
+    auxWindows_.emplace_back(window);
+    created_.emplace_back(window);
+}
+
 FileListWindow *FileListHub::createWindow(EntryRef scanRoot,
                                           EntryRef root,
                                           TypeFilter initialTypeFilter,
-                                          std::optional<ModifiedTimeRange> initialModifiedTime) {
+                                          std::optional<ModifiedTimeRange> initialModifiedTime,
+                                          QWidget *returnTo) {
     if (!scanRoot.valid() || !root.valid()) return nullptr;
     if (!index_ && !indexBuilding_) {
         scanRoot_ = scanRoot;
@@ -58,7 +76,7 @@ FileListWindow *FileListHub::createWindow(EntryRef scanRoot,
 
     created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
     auto *window = new FileListWindow(this, root, initialTypeFilter, initialModifiedTime);
-    windows_.push_back(window);
+    windows_.push_back({window, returnTo});
     created_.emplace_back(window);
     return window;
 }
@@ -85,16 +103,21 @@ void FileListHub::ensureIndex() {
 void FileListHub::closeAll() {
     // Cancel first so every job stops at its next check, then join them all.
     ++indexCancel_;
-    for (FileListWindow *window : windows_)
-        window->cancelJobs();
+    for (const OpenWindow &entry : windows_)
+        entry.window->cancelJobs();
     for (Job &job : jobs_)
         job.thread.join();
     jobs_.clear();
 
-    const std::vector<FileListWindow *> windows = std::exchange(windows_, {});
-    for (FileListWindow *window : windows) {
-        window->detachFromHub();
-        window->close();
+    const std::vector<OpenWindow> windows = std::exchange(windows_, {});
+    for (const OpenWindow &entry : windows) {
+        entry.window->detachFromHub();
+        entry.window->close();
+    }
+
+    const std::vector<QPointer<QWidget>> auxWindows = std::exchange(auxWindows_, {});
+    for (const QPointer<QWidget> &window : auxWindows) {
+        if (window) window->close();
     }
 
     index_.reset();
@@ -137,7 +160,17 @@ void FileListHub::finishJob(uint64_t id, const std::function<void()> &done) {
 }
 
 void FileListHub::windowDestroyed(FileListWindow *window) {
-    windows_.erase(std::remove(windows_.begin(), windows_.end(), window), windows_.end());
+    const auto it =
+        std::find_if(windows_.begin(), windows_.end(), [window](const OpenWindow &entry) { return entry.window == window; });
+    if (it == windows_.end()) return;
+    const QPointer<QWidget> returnTo = it->returnTo;
+    windows_.erase(it);
+
+    if (returnTo && returnTo->isVisible()) {
+        if (returnTo->isMinimized()) returnTo->setWindowState(returnTo->windowState() & ~Qt::WindowMinimized);
+        returnTo->raise();
+        returnTo->activateWindow();
+    }
 }
 
 } // namespace ldirstat

@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QWidget>
 
 #include <atomic>
 #include <cstdint>
@@ -21,11 +22,12 @@ namespace ldirstat {
 class FileListWindow;
 
 // Owns the FileIndex shared by every File List window and runs their worker jobs (index build, filter,
-// sort). Owned by MainWindow, GUI thread only. The windows are top-level windows without a parent, so the
-// main window can be raised above them; the hub deletes those still alive when it is destroyed.
+// sort). Owned by MainWindow, GUI thread only. File List and tracked scan windows (statistics, histogram)
+// are top-level windows without a parent, so the main window can be raised above them; the hub deletes
+// those still alive when it is destroyed.
 //
-// Single-writer rule: no job may read the stores while they change. Before any store mutation MainWindow
-// calls closeAll(), which cancels and joins every job, closes every window and drops the index.
+// Single-writer rule: no job or window may read the stores while they change. Before any store mutation
+// MainWindow calls closeAll(), which cancels and joins every job, closes every window and drops the index.
 class FileListHub : public QObject {
     Q_OBJECT
 
@@ -34,12 +36,18 @@ public:
     ~FileListHub() override;
 
     // Opens a new File List window listing the files under `root`, a directory inside the scan at scanRoot.
+    // When `returnTo` is set and still open when the window closes, it is raised back to the front.
     void openWindow(EntryRef scanRoot,
                     EntryRef root,
                     TypeFilter initialTypeFilter = TypeFilter::none(),
-                    std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
+                    std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
+                    QWidget *returnTo = nullptr);
     // Raises the newest open window listing `root`, or opens one, and focuses its search field.
     void showWindow(EntryRef scanRoot, EntryRef root);
+
+    // Takes ownership of a parentless scan-bound window (statistics, histogram): configures delete/quit
+    // attributes, closes it in closeAll(), and deletes it in ~FileListHub() if still alive at exit.
+    void trackWindow(QWidget *window);
 
     // Show in Main Window: emits showEntryRequested(ref) for a file of a window's result.
     void requestShowEntry(EntryRef ref) { emit showEntryRequested(ref); }
@@ -77,10 +85,16 @@ private:
         std::thread thread;
     };
 
+    struct OpenWindow {
+        FileListWindow *window = nullptr;
+        QPointer<QWidget> returnTo;
+    };
+
     FileListWindow *createWindow(EntryRef scanRoot,
                                  EntryRef root,
                                  TypeFilter initialTypeFilter = TypeFilter::none(),
-                                 std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt);
+                                 std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
+                                 QWidget *returnTo = nullptr);
     void finishJob(uint64_t id, const std::function<void()> &done);
 
     const DirEntryStore &entries_;
@@ -89,10 +103,11 @@ private:
 
     std::vector<Job> jobs_;
     uint64_t nextJobId_ = 0;
-    std::vector<FileListWindow *> windows_; // open and attached, oldest first
-    // Every window created and not yet deleted, closed ones included: a closed window is deleted later by
-    // the event loop, which no longer runs when the hub is destroyed at exit.
-    std::vector<QPointer<FileListWindow>> created_;
+    std::vector<OpenWindow> windows_;           // open and attached File List windows, oldest first
+    std::vector<QPointer<QWidget>> auxWindows_; // open scan-bound windows closed by closeAll()
+    // Every window owned by the hub and not yet deleted, closed ones included: a closed window is deleted
+    // later by the event loop, which no longer runs when the hub is destroyed at exit.
+    std::vector<QPointer<QWidget>> created_;
 
     EntryRef scanRoot_ = kNoEntry;
     std::shared_ptr<const FileIndex> index_;

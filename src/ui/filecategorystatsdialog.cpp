@@ -86,7 +86,7 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
                                                  EntryRef dirRef,
                                                  const ThemeColors &themeColors,
                                                  QWidget *parent)
-    : QDialog(parent) {
+    : QDialog(parent, Qt::Window) {
     FileCategoryCounter counter(store);
     counter.countTree(dirRef);
 
@@ -100,7 +100,6 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
 
     const QString directoryPath = QDir::toNativeSeparators(entryFullPath(store, names, dirRef));
 
-    setModal(true);
     setWindowTitle(tr("File Category Statistics - %1").arg(directoryPath));
 
     auto *layout = new QVBoxLayout(this);
@@ -208,8 +207,7 @@ void FileCategoryStatsDialog::updateFindFilesButton() {
 void FileCategoryStatsDialog::launchItem(const QTreeWidgetItem *item) {
     const TypeFilter filter = filterOf(item);
     if (!filter.active()) return;
-    selectedFilter_ = filter;
-    accept();
+    emit findFilesRequested(filter);
 }
 
 void FileCategoryStatsDialog::showContextMenu(QPoint pos) {

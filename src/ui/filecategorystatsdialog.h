@@ -24,8 +24,8 @@ public:
                                      const ThemeColors &themeColors,
                                      QWidget *parent = nullptr);
 
-    // The category or file type chosen with Find Files, or TypeFilter::none() when closed.
-    TypeFilter selectedTypeFilter() const { return selectedFilter_; }
+signals:
+    void findFilesRequested(TypeFilter filter);
 
 private:
     QTreeWidgetItem *selectedRow() const;
@@ -35,7 +35,6 @@ private:
 
     QTreeWidget *tree_ = nullptr;
     QPushButton *findFilesButton_ = nullptr;
-    TypeFilter selectedFilter_ = TypeFilter::none();
 };
 
 } // namespace ldirstat

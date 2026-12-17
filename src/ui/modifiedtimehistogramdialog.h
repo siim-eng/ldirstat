@@ -4,7 +4,6 @@
 #include <QString>
 
 #include <cstdint>
-#include <optional>
 
 #include "direntry.h"
 #include "direntrystore.h"
@@ -27,13 +26,8 @@ public:
                                          const ThemeColors &themeColors,
                                          QWidget *parent = nullptr);
 
-    // The exact inclusive minute range chosen with a row's Find Files button, or nullopt when closed.
-    std::optional<ModifiedTimeRange> selectedModifiedRange() const { return selectedModifiedRange_; }
-
-private:
-    void acceptBinRange(ModifiedTimeRange range);
-
-    std::optional<ModifiedTimeRange> selectedModifiedRange_;
+signals:
+    void findFilesRequested(ModifiedTimeRange range);
 };
 
 } // namespace ldirstat
