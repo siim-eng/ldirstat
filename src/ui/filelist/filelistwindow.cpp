@@ -98,29 +98,33 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
     rootLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     rootLabel_->setToolTip(QStringLiteral("<p style='white-space:pre'>%1</p>").arg(rootPath_.toHtmlEscaped()));
     rootLabel_->installEventFilter(this);
-    layout->addWidget(rootLabel_);
+    auto *pathLayout = new QHBoxLayout;
+    pathLayout->addWidget(rootLabel_, 1);
     updateRootLabel();
 
-    auto *searchLayout = new QHBoxLayout;
-    searchEdit_ = new QLineEdit(this);
-    searchEdit_->setClearButtonEnabled(true);
-    searchEdit_->setPlaceholderText(tr("Search paths (all words must match)"));
-    searchLayout->addWidget(searchEdit_, 1);
-    filenameOnlyCheck_ = new QCheckBox(tr("Filename only"), this);
-    filenameOnlyCheck_->setChecked(false);
-    searchLayout->addWidget(filenameOnlyCheck_);
     typeButton_ = new QToolButton(this);
     modifiedButton_ = new QToolButton(this);
     for (QToolButton *button : {typeButton_, modifiedButton_}) {
         button->setPopupMode(QToolButton::InstantPopup);
         button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         button->setIconSize(QSize(12, 12));
-        searchLayout->addWidget(button);
+        pathLayout->addWidget(button);
     }
     buildTypeMenu();
     buildModifiedMenu();
     updateFilterButtons();
-    rankCheck_ = new QCheckBox(tr("Best name matches"), this);
+    layout->addLayout(pathLayout);
+
+    auto *searchLayout = new QHBoxLayout;
+    searchEdit_ = new QLineEdit(this);
+    searchEdit_->setClearButtonEnabled(true);
+    searchEdit_->setPlaceholderText(tr("Search paths (all words must match)"));
+    searchEdit_->setFocus();
+    searchLayout->addWidget(searchEdit_, 1);
+    filenameOnlyCheck_ = new QCheckBox(tr("Filename only"), this);
+    filenameOnlyCheck_->setChecked(false);
+    searchLayout->addWidget(filenameOnlyCheck_);
+    rankCheck_ = new QCheckBox(tr("Best matches"), this);
     rankCheck_->setChecked(true);
     rankCheck_->setToolTip(tr("Show the files whose names match best above the list"));
     searchLayout->addWidget(rankCheck_);
@@ -479,13 +483,13 @@ void FileListWindow::updateFilterButtons() {
     const QString clearHint = tr("Delete clears the filter.");
     switch (typeFilter_.kind) {
     case TypeFilter::Kind::None:
-        typeButton_->setText(tr("Type: Any"));
+        typeButton_->setText(tr("Type"));
         typeButton_->setIcon({});
         typeButton_->setToolTip(tr("Show only the regular files of one category or file type"));
         break;
     case TypeFilter::Kind::Category: {
         const QString category = QString::fromUtf8(FileCategorizer::displayCategoryName(typeFilter_.category));
-        typeButton_->setText(tr("Type: %1").arg(category));
+        typeButton_->setText(category);
         typeButton_->setIcon(colorSwatchIcon(colors.colorForFileCategory(typeFilter_.category), border, devicePixelRatioF()));
         typeButton_->setToolTip(tr("Regular files of every type in the %1 category\n%2").arg(category, clearHint));
         break;
@@ -494,21 +498,26 @@ void FileListWindow::updateFilterButtons() {
         const FileCategory categoryId = FileCategorizer::categoryForType(typeFilter_.fileType);
         const QString category = QString::fromUtf8(FileCategorizer::displayCategoryName(categoryId));
         const QString type = formatFileTypeLabel(typeFilter_.fileType);
-        typeButton_->setText(tr("Type: %1").arg(type));
+        typeButton_->setText(type);
         typeButton_->setIcon(colorSwatchIcon(colors.colorForFileCategory(categoryId), border, devicePixelRatioF()));
         typeButton_->setToolTip(tr("Regular files of type %1 (%2 category)\n%3").arg(type, category, clearHint));
         break;
     }
     }
 
+    typeButton_->setAccessibleName(typeFilter_.kind == TypeFilter::Kind::None ? tr("Type")
+                                                                              : tr("Type: %1").arg(typeButton_->text()));
+
     if (!modifiedTime_) {
-        modifiedButton_->setText(tr("Modified: %1").arg(modifiedPresetLabel(ModifiedPreset::Any)));
+        modifiedButton_->setText(tr("Modified"));
+        modifiedButton_->setAccessibleName(tr("Modified"));
         modifiedButton_->setToolTip(tr("Show only the regular files modified in a time range"));
         return;
     }
-    const QString label =
-        modifiedPreset_ == ModifiedPreset::Custom ? formatModifiedRange(*modifiedTime_) : modifiedPresetLabel(modifiedPreset_);
-    modifiedButton_->setText(tr("Modified: %1").arg(label));
+    const bool custom = modifiedPreset_ == ModifiedPreset::Custom;
+    modifiedButton_->setText(custom ? tr("Custom range") : modifiedPresetLabel(modifiedPreset_));
+    modifiedButton_->setAccessibleName(
+        tr("Modified: %1").arg(custom ? formatModifiedRange(*modifiedTime_) : modifiedButton_->text()));
     modifiedButton_->setToolTip(tr("%1 (regular files only)\n%2").arg(describeModifiedRange(*modifiedTime_), clearHint));
 }
 

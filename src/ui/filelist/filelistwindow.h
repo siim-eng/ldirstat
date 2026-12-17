@@ -96,7 +96,7 @@ private:
     FileTypePicker *typePicker_ = nullptr;
     QToolButton *modifiedButton_ = nullptr;
     QMenu *modifiedMenu_ = nullptr;
-    QCheckBox *rankCheck_ = nullptr; // "Best name matches": QueryRequest::rankMatches
+    QCheckBox *rankCheck_ = nullptr; // "Best matches": QueryRequest::rankMatches
     QLabel *diagnosticLabel_ = nullptr;
     QTableView *table_ = nullptr;
     QAction *showAction_ = nullptr; // Show in Main Window for the current row: Enter
