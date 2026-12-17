@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "direntrystore.h"
+#include "filelist/filequery.h"
 #include "filesystem.h"
 #include "namestore.h"
 #include "scanner.h"
@@ -110,7 +111,7 @@ private:
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToEntry(EntryRef ref);
     bool canListFiles(EntryRef dir) const;
-    void openFileList(EntryRef ref);
+    void openFileList(EntryRef ref, TypeFilter initialTypeFilter = TypeFilter::none());
     QString pathForEntry(EntryRef ref) const;
 
     QThread *scanThread_ = nullptr;

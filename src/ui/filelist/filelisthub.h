@@ -12,6 +12,7 @@
 
 #include "direntrystore.h"
 #include "filelist/fileindex.h"
+#include "filelist/filequery.h"
 #include "namestore.h"
 
 namespace ldirstat {
@@ -32,7 +33,7 @@ public:
     ~FileListHub() override;
 
     // Opens a new File List window listing the files under `root`, a directory inside the scan at scanRoot.
-    void openWindow(EntryRef scanRoot, EntryRef root);
+    void openWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
     // Raises the newest open window listing `root`, or opens one, and focuses its search field.
     void showWindow(EntryRef scanRoot, EntryRef root);
 
@@ -72,7 +73,7 @@ private:
         std::thread thread;
     };
 
-    FileListWindow *createWindow(EntryRef scanRoot, EntryRef root);
+    FileListWindow *createWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
     void finishJob(uint64_t id, const std::function<void()> &done);
 
     const DirEntryStore &entries_;

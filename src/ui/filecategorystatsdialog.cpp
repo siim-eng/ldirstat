@@ -3,12 +3,15 @@
 #include "entrytooltip.h"
 
 #include <QAbstractItemView>
+#include <QAction>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMenu>
+#include <QPushButton>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QVBoxLayout>
@@ -18,6 +21,9 @@
 namespace ldirstat {
 
 namespace {
+
+constexpr int kLabelColumn = 1;
+constexpr int kFilterRole = Qt::UserRole;
 
 QString formatCategorySize(uint64_t bytes) {
     auto formatUnit = [](double value, const char *suffix) {
@@ -40,15 +46,15 @@ QString formatCategorySize(uint64_t bytes) {
     return formatUnit(gb, "GB");
 }
 
-QWidget *createColorSwatchWidget(const QColor &color, const QString &toolTip, QWidget *parent) {
+QWidget *createColorSwatchWidget(const QColor &color, QWidget *parent) {
     auto *container = new QWidget(parent);
+    container->setAttribute(Qt::WA_TransparentForMouseEvents);
     auto *layout = new QHBoxLayout(container);
     layout->setContentsMargins(7, 4, 7, 4);
     layout->setSpacing(0);
 
     auto *swatch = new QFrame(container);
     swatch->setFixedSize(18, 11);
-    swatch->setToolTip(toolTip);
     swatch->setStyleSheet(
         QStringLiteral("background-color: %1; border: 1px solid palette(mid); border-radius: 2px;").arg(color.name()));
     layout->addWidget(swatch, 0, Qt::AlignCenter);
@@ -56,11 +62,17 @@ QWidget *createColorSwatchWidget(const QColor &color, const QString &toolTip, QW
     return container;
 }
 
-void populateStatsRow(QTreeWidgetItem *item, const QString &label, uint64_t count, uint64_t totalSize) {
-    item->setFlags(Qt::ItemIsEnabled);
+TypeFilter filterOf(const QTreeWidgetItem *item) {
+    return item ? item->data(kLabelColumn, kFilterRole).value<TypeFilter>() : TypeFilter::none();
+}
+
+void populateStatsRow(QTreeWidgetItem *item, const QString &label, uint64_t count, uint64_t totalSize, TypeFilter filter) {
+    item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
     item->setToolTip(0, label);
-    item->setToolTip(1, label);
-    item->setText(1, label);
+    item->setToolTip(kLabelColumn, label);
+    item->setText(kLabelColumn, label);
+    // A row without files has nothing to find.
+    item->setData(kLabelColumn, kFilterRole, QVariant::fromValue(count > 0 ? filter : TypeFilter::none()));
     item->setText(2, QString::number(count));
     item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
     item->setText(3, formatCategorySize(totalSize));
@@ -102,29 +114,33 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
     summaryLabel->setWordWrap(true);
     layout->addWidget(summaryLabel);
 
-    auto *tree = new QTreeWidget(this);
-    tree->setColumnCount(4);
-    tree->setHeaderLabels({tr("Color"), tr("Category / File Type"), tr("Files"), tr("Total Size")});
-    tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    tree->setSelectionMode(QAbstractItemView::NoSelection);
-    tree->setFocusPolicy(Qt::NoFocus);
-    tree->setAlternatingRowColors(true);
-    tree->setUniformRowHeights(true);
-    tree->header()->setStretchLastSection(false);
-    tree->header()->setSectionResizeMode(0, QHeaderView::Fixed);
-    tree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
-    tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    tree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    tree->setColumnWidth(0, 36);
+    tree_ = new QTreeWidget(this);
+    tree_->setColumnCount(4);
+    tree_->setHeaderLabels({tr("Color"), tr("Category / File Type"), tr("Files"), tr("Total Size")});
+    tree_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tree_->setSelectionMode(QAbstractItemView::SingleSelection);
+    tree_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    tree_->setAllColumnsShowFocus(true);
+    tree_->setAlternatingRowColors(true);
+    tree_->setUniformRowHeights(true);
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    tree_->header()->setStretchLastSection(false);
+    tree_->header()->setSectionResizeMode(0, QHeaderView::Fixed);
+    tree_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    tree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    tree_->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    tree_->setColumnWidth(0, 36);
 
+    QTreeWidgetItem *firstPopulated = nullptr;
     const auto &typeItems = counter.typeItems();
     for (const FileCategoryCounter::Item &item : items) {
         const QString categoryLabel = QString::fromUtf8(FileCategorizer::displayCategoryName(item.category));
         const QColor categoryColor = themeColors.colorForFileCategory(item.category);
 
-        auto *categoryItem = new QTreeWidgetItem(tree);
-        populateStatsRow(categoryItem, categoryLabel, item.count, item.totalSize);
-        tree->setItemWidget(categoryItem, 0, createColorSwatchWidget(categoryColor, categoryLabel, tree));
+        auto *categoryItem = new QTreeWidgetItem(tree_);
+        populateStatsRow(categoryItem, categoryLabel, item.count, item.totalSize, TypeFilter::byCategory(item.category));
+        tree_->setItemWidget(categoryItem, 0, createColorSwatchWidget(categoryColor, tree_));
+        if (!firstPopulated && item.count > 0) firstPopulated = categoryItem;
 
         std::vector<FileCategoryCounter::TypeItem> childItems;
         childItems.reserve(typeItems.size());
@@ -144,18 +160,67 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
 
         for (const FileCategoryCounter::TypeItem &typeItem : childItems) {
             auto *typeRow = new QTreeWidgetItem(categoryItem);
-            populateStatsRow(typeRow, formatFileTypeLabel(typeItem.type), typeItem.count, typeItem.totalSize);
+            populateStatsRow(typeRow,
+                             formatFileTypeLabel(typeItem.type),
+                             typeItem.count,
+                             typeItem.totalSize,
+                             TypeFilter::byType(typeItem.type));
         }
     }
 
-    tree->collapseAll();
-    layout->addWidget(tree);
+    tree_->collapseAll();
+    if (firstPopulated) tree_->setCurrentItem(firstPopulated);
+    layout->addWidget(tree_);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    findFilesButton_ = buttons->addButton(tr("Find Files"), QDialogButtonBox::AcceptRole);
+    findFilesButton_->setDefault(true);
+    connect(findFilesButton_, &QPushButton::clicked, this, [this]() { launchItem(selectedRow()); });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
 
+    connect(tree_, &QTreeWidget::itemSelectionChanged, this, &FileCategoryStatsDialog::updateFindFilesButton);
+    connect(tree_, &QWidget::customContextMenuRequested, this, &FileCategoryStatsDialog::showContextMenu);
+    updateFindFilesButton();
+    tree_->setFocus();
+
     resize(560, 440);
+}
+
+QTreeWidgetItem *FileCategoryStatsDialog::selectedRow() const {
+    const QList<QTreeWidgetItem *> selected = tree_->selectedItems();
+    return selected.isEmpty() ? nullptr : selected.front();
+}
+
+void FileCategoryStatsDialog::updateFindFilesButton() {
+    const QTreeWidgetItem *row = selectedRow();
+    const bool actionable = filterOf(row).active();
+    findFilesButton_->setEnabled(actionable);
+    if (actionable) {
+        findFilesButton_->setToolTip(tr("Open Find Files filtered to the selected category or file type"));
+    } else if (row) {
+        findFilesButton_->setToolTip(tr("No files in the selected category"));
+    } else {
+        findFilesButton_->setToolTip(tr("Select a category or file type with files"));
+    }
+}
+
+void FileCategoryStatsDialog::launchItem(const QTreeWidgetItem *item) {
+    const TypeFilter filter = filterOf(item);
+    if (!filter.active()) return;
+    selectedFilter_ = filter;
+    accept();
+}
+
+void FileCategoryStatsDialog::showContextMenu(QPoint pos) {
+    QTreeWidgetItem *item = tree_->itemAt(pos);
+    if (!item) return;
+    tree_->setCurrentItem(item);
+
+    QMenu menu(this);
+    QAction *findAction = menu.addAction(tr("Find Files…"));
+    findAction->setEnabled(filterOf(item).active());
+    if (menu.exec(tree_->viewport()->mapToGlobal(pos)) == findAction) launchItem(item);
 }
 
 } // namespace ldirstat

@@ -361,7 +361,7 @@ void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
     menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
     menu->addAction(tr("File Category Statistics…"), this, [this, ref]() {
         FileCategoryStatsDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
-        dialog.exec();
+        if (dialog.exec() == QDialog::Accepted) openFileList(ref, dialog.selectedTypeFilter());
     });
     menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() {
         ModifiedTimeHistogramDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
@@ -406,8 +406,8 @@ bool MainWindow::canListFiles(EntryRef dir) const {
     return entryStore_[dir].type == EntryType::Directory;
 }
 
-void MainWindow::openFileList(EntryRef ref) {
-    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref);
+void MainWindow::openFileList(EntryRef ref, TypeFilter initialTypeFilter) {
+    if (canListFiles(ref)) fileListHub_->openWindow(currentRoot_, ref, initialTypeFilter);
 }
 
 void MainWindow::findFiles() {

@@ -27,8 +27,7 @@ namespace ldirstat {
 
 namespace {
 
-constexpr int kKindRole = Qt::UserRole;
-constexpr int kValueRole = Qt::UserRole + 1;
+constexpr int kFilterRole = Qt::UserRole;
 
 enum Column : uint8_t {
     LabelColumn,
@@ -38,23 +37,13 @@ enum Column : uint8_t {
 };
 
 TypeFilter filterOf(const QTreeWidgetItem *item) {
-    const auto kind = static_cast<TypeFilter::Kind>(item->data(LabelColumn, kKindRole).toInt());
-    const auto value = static_cast<uint16_t>(item->data(LabelColumn, kValueRole).toUInt());
-    switch (kind) {
-    case TypeFilter::Kind::Category: return TypeFilter::byCategory(static_cast<FileCategory>(value));
-    case TypeFilter::Kind::FileType: return TypeFilter::byType(static_cast<FileType>(value));
-    case TypeFilter::Kind::None: break;
-    }
-    return TypeFilter::none();
+    return item->data(LabelColumn, kFilterRole).value<TypeFilter>();
 }
 
 QTreeWidgetItem *makeRow(const QString &label, TypeFilter filter) {
     auto *item = new QTreeWidgetItem;
     item->setText(LabelColumn, label);
-    item->setData(LabelColumn, kKindRole, static_cast<int>(filter.kind));
-    const auto value = filter.kind == TypeFilter::Kind::FileType ? static_cast<uint16_t>(filter.fileType)
-                                                                 : static_cast<uint16_t>(filter.category);
-    item->setData(LabelColumn, kValueRole, value);
+    item->setData(LabelColumn, kFilterRole, QVariant::fromValue(filter));
     return item;
 }
 

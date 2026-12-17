@@ -39,7 +39,7 @@ class FileListWindow : public QWidget {
     Q_OBJECT
 
 public:
-    FileListWindow(FileListHub *hub, EntryRef root);
+    FileListWindow(FileListHub *hub, EntryRef root, TypeFilter initialTypeFilter = TypeFilter::none());
     ~FileListWindow() override;
 
     EntryRef root() const { return root_; }

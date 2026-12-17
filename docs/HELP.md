@@ -118,6 +118,7 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 - Categories are grouped by file type, such as archives, documents, images, source files, and videos
 - Each top-level row shows the file count and total size for that category
 - Expand a category to see the individual file types that contribute to it
+- Select a category or file type and choose **Find Files** to list those files
 - The color swatch matches the colors used elsewhere in the app for file categories
 
 ### Modified Time Histogram

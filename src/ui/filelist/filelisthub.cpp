@@ -23,8 +23,8 @@ FileListHub::~FileListHub() {
         delete window.data();
 }
 
-void FileListHub::openWindow(EntryRef scanRoot, EntryRef root) {
-    if (FileListWindow *window = createWindow(scanRoot, root)) window->show();
+void FileListHub::openWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter) {
+    if (FileListWindow *window = createWindow(scanRoot, root, initialTypeFilter)) window->show();
 }
 
 void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
@@ -43,7 +43,7 @@ void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
     window->focusSearch();
 }
 
-FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root) {
+FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root, TypeFilter initialTypeFilter) {
     if (!scanRoot.valid() || !root.valid()) return nullptr;
     if (!index_ && !indexBuilding_) {
         scanRoot_ = scanRoot;
@@ -51,7 +51,7 @@ FileListWindow *FileListHub::createWindow(EntryRef scanRoot, EntryRef root) {
     }
 
     created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
-    auto *window = new FileListWindow(this, root);
+    auto *window = new FileListWindow(this, root, initialTypeFilter);
     windows_.push_back(window);
     created_.emplace_back(window);
     return window;
