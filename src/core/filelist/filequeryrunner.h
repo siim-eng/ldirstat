@@ -11,6 +11,8 @@
 
 namespace ldirstat {
 
+// Unknown values (Modified 0; Owner, Group, or Permissions with mode 0) sort last in both directions.
+// Ties always break by ascending row.
 enum class SortKey : uint8_t {
     None,
     Name,
@@ -29,6 +31,7 @@ struct SortSpec {
 };
 
 // All pointers, including the ticket counter, are borrowed until the synchronous call returns.
+// Stores must stay unchanged while the job runs (workers call NameStore::getUnlocked()).
 struct QueryRequest {
     const FileIndex *index = nullptr;
     const DirEntryStore *entries = nullptr;

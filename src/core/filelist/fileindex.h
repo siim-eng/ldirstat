@@ -20,6 +20,7 @@ enum class ListMode : uint8_t {
 };
 
 // One immutable preorder for a finished scan. All windows use the same global file rows.
+// Stores must not mutate while a job runs; any later store mutation makes the index stale.
 class FileIndex {
 public:
     static constexpr uint32_t kNoDir = std::numeric_limits<uint32_t>::max();

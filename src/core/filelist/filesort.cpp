@@ -21,6 +21,7 @@ namespace {
 using Rows = std::vector<uint32_t>;
 constexpr size_t kTaskSize = 16384;
 constexpr size_t kRadixBlock = 65536;
+static_assert(kRadixBlock % kTaskSize == 0);
 
 size_t blocks(size_t count, size_t width) {
     return (count + width - 1) / width;
@@ -34,6 +35,7 @@ struct Record {
     uint32_t ref;
 };
 static_assert(sizeof(Record) == 16);
+static_assert(std::is_trivially_default_constructible_v<Record>);
 
 struct RecordLess {
     const DirEntryStore *entries = nullptr;
@@ -128,17 +130,25 @@ bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing,
     const auto count = static_cast<uint32_t>(rows.size());
     const uint64_t first = packing.pack(keys[0], rows[0]);
     uint64_t varying = 0;
+    uint32_t previousRow = rows[0];
+    bool ascendingRows = true;
     if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
         for (uint32_t i = begin; i < end; ++i) {
-            keys[i] = packing.pack(keys[i], rows[i]);
+            const uint32_t row = rows[i];
+            ascendingRows &= row >= previousRow;
+            previousRow = row;
+            keys[i] = packing.pack(keys[i], row);
             varying |= keys[i] ^ first;
         }
     }))
         return false;
 
+    // Stable passes over the key digits keep already-ascending rows in order.
+    const auto start = ascendingRows ? static_cast<unsigned>(packing.rowBits) : 0u;
+    varying >>= start;
     std::array<unsigned, 8> shifts{};
     size_t passes = 0;
-    for (unsigned shift = 0; varying; varying >>= 8, shift += 8) {
+    for (unsigned shift = start; varying; varying >>= 8, shift += 8) {
         if (varying & 255) shifts[passes++] = shift;
     }
     if (passes == 0) return true;

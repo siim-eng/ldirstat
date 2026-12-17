@@ -100,19 +100,7 @@ template<bool kEnabled, class T> bool appendRows(std::vector<T> &out, const std:
 template<bool kEnabled>
 bool appendRowRange(std::vector<uint32_t> &out, uint32_t begin, uint32_t end, CancelPoll<kEnabled> &poll) {
     if (begin >= end) return true;
-    const size_t required = out.size() + (end - begin);
-    if (required > out.capacity()) {
-        // A subtree may exceed the estimate. Grow geometrically and poll while moving the existing prefix.
-        const size_t capacity = std::max(required, out.size() * 2);
-        if constexpr (kEnabled) {
-            std::vector<uint32_t> grown;
-            grown.reserve(capacity);
-            if (!appendRows(grown, out, poll)) return false;
-            out.swap(grown);
-        } else {
-            out.reserve(capacity);
-        }
-    }
+    out.reserve(out.size() + (end - begin));
     return forEachPolledSlice<kEnabled, kRowSlice>(begin, end, poll, [&](uint32_t first, uint32_t last) {
         const size_t offset = out.size();
         out.resize(offset + (last - first));
