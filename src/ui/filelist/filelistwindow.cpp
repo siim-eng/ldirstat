@@ -81,9 +81,10 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
       hub_(hub),
       root_(root) {
     setAttribute(Qt::WA_DeleteOnClose);
-    // Closing the main window quits the application even while File Lists are open.
+    // Closing the main window quits the application even while search windows are open.
     setAttribute(Qt::WA_QuitOnClose, false);
-    setWindowTitle(tr("File List"));
+    rootPath_ = entryFullPath(hub_->entries(), hub_->names(), root_);
+    setWindowTitle(tr("Find Files — %1").arg(rootPath_));
     auto *closeShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this, this, &QWidget::close);
     closeShortcut->setAutoRepeat(false);
     new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this, this, &FileListWindow::focusSearch);
@@ -91,7 +92,6 @@ FileListWindow::FileListWindow(FileListHub *hub, EntryRef root)
     auto *layout = new QVBoxLayout(this);
 
     // File names are not markup, and a long path must not widen the window: elide it to the label's width.
-    rootPath_ = entryFullPath(hub_->entries(), hub_->names(), root_);
     rootLabel_ = new QLabel(this);
     rootLabel_->setTextFormat(Qt::PlainText);
     rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);

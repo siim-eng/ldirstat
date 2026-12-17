@@ -12,6 +12,7 @@
 
 class QAction;
 class QHBoxLayout;
+class QMenu;
 class QProcess;
 class QStackedWidget;
 class QSplitter;
@@ -72,9 +73,9 @@ private slots:
     void mountAndScan(const QString &devicePath);
     void showEntryContextMenu(EntryRef ref, QPoint globalPos);
     void showDirListContextMenu(EntryRef ref, QPoint globalPos);
-    // Ctrl+F: the File List of the whole scan, its search field focused.
+    // Ctrl+F opens Find Files for the whole scan and focuses the search field.
     void findFiles();
-    // Show in Main Window from a File List: raise this window and select ref in its parent directory.
+    // Show in Main Window from Find Files: raise this window and select ref in its parent directory.
     void showFileListEntry(EntryRef ref);
 
 private:
@@ -105,6 +106,7 @@ private:
     void showTruncatedScanWarning();
     void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);
+    void addDirectoryActions(QMenu *menu, EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToEntry(EntryRef ref);
     bool canListFiles(EntryRef dir) const;

@@ -12,6 +12,7 @@ class QScrollArea;
 class QHBoxLayout;
 class QFocusEvent;
 class QKeyEvent;
+class QMenu;
 class QResizeEvent;
 
 namespace ldirstat {
@@ -39,6 +40,7 @@ protected:
 signals:
     void directorySelected(ldirstat::EntryRef ref);
     void entrySelected(ldirstat::EntryRef ref);
+    void directoryMenuCreated(QMenu *menu, ldirstat::EntryRef ref);
     void contextMenuRequested(ldirstat::EntryRef ref, QPoint globalPos);
 
 private slots:

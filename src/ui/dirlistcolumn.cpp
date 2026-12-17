@@ -1,8 +1,6 @@
 #include "dirlistcolumn.h"
 #include "entrytooltip.h"
-#include "filecategorystatsdialog.h"
 #include "iconutil.h"
-#include "modifiedtimehistogramdialog.h"
 
 #include <QEvent>
 #include <QHelpEvent>
@@ -101,43 +99,28 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
     filterEdit_->setPlaceholderText(tr("Filter"));
     filterEdit_->installEventFilter(this);
 
-    filterMenuButton_ = new QToolButton(this);
-    filterMenuButton_->setFocusPolicy(Qt::NoFocus);
-    filterMenuButton_->setPopupMode(QToolButton::InstantPopup);
-    filterMenuButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    filterMenuButton_->setIcon(themedIcon(this, QStringLiteral("open-menu-symbolic"), QStyle::SP_ArrowDown));
-    filterMenuButton_->setToolTip(tr("Filter/Selection Actions"));
-    filterMenuButton_->installEventFilter(this);
+    directoryMenuButton_ = new QToolButton(this);
+    directoryMenuButton_->setFocusPolicy(Qt::NoFocus);
+    directoryMenuButton_->setPopupMode(QToolButton::InstantPopup);
+    directoryMenuButton_->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    directoryMenuButton_->setIcon(themedIcon(this, QStringLiteral("open-menu-symbolic"), QStyle::SP_ArrowDown));
+    directoryMenuButton_->setToolTip(tr("Directory Actions"));
+    directoryMenuButton_->installEventFilter(this);
 
-    filterMenu_ = new QMenu(filterMenuButton_);
-    filterMenuButton_->setMenu(filterMenu_);
+    directoryMenu_ = new QMenu(directoryMenuButton_);
+    directoryMenuButton_->setMenu(directoryMenu_);
 
-    QAction *selectAllAction = filterMenu_->addAction(tr("Select All"));
-    QAction *clearFilterAction = filterMenu_->addAction(tr("Clear Filter"));
-    QAction *invertSelectionAction = filterMenu_->addAction(tr("Invert Selection"));
-    filterMenu_->addSeparator();
-    QAction *fileCategoryStatsAction = filterMenu_->addAction(tr("File Category Statistics..."));
-    QAction *modifiedTimeHistogramAction = filterMenu_->addAction(tr("Modified Time Histogram..."));
-
-    connect(selectAllAction, &QAction::triggered, this, [this]() {
+    directoryMenu_->addAction(tr("Select All"), this, [this]() {
         emit activated();
         selectAllVisible();
     });
-    connect(clearFilterAction, &QAction::triggered, this, [this]() {
-        emit activated();
-        clearFilter();
-    });
-    connect(invertSelectionAction, &QAction::triggered, this, [this]() {
+    directoryMenu_->addAction(tr("Invert Selection"), this, [this]() {
         emit activated();
         invertVisibleSelection();
     });
-    connect(fileCategoryStatsAction, &QAction::triggered, this, [this]() {
+    directoryMenu_->addAction(tr("Clear Filter"), this, [this]() {
         emit activated();
-        showFileCategoryStatsDialog();
-    });
-    connect(modifiedTimeHistogramAction, &QAction::triggered, this, [this]() {
-        emit activated();
-        showModifiedTimeHistogramDialog();
+        clearFilter();
     });
 
     filterTimer_ = new QTimer(this);
@@ -157,7 +140,7 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
 }
 
 bool DirListColumn::eventFilter(QObject *watched, QEvent *event) {
-    if (watched == filterEdit_ || watched == filterMenuButton_) {
+    if (watched == filterEdit_ || watched == directoryMenuButton_) {
         switch (event->type()) {
         case QEvent::FocusIn:
         case QEvent::MouseButtonPress: emit activated(); break;
@@ -270,16 +253,6 @@ void DirListColumn::applyFilter() {
     update();
 
     if (focusedRef() != previousFocus) emitFocusChanged();
-}
-
-void DirListColumn::showFileCategoryStatsDialog() {
-    FileCategoryStatsDialog dialog(store_, names_, dirRef_, themeColors_, window());
-    dialog.exec();
-}
-
-void DirListColumn::showModifiedTimeHistogramDialog() {
-    ModifiedTimeHistogramDialog dialog(store_, names_, dirRef_, themeColors_, window());
-    dialog.exec();
 }
 
 void DirListColumn::rebuild(uint64_t rootSize) {
@@ -584,13 +557,13 @@ void DirListColumn::layoutChildWidgets() {
     const int scrollBarWidth = scrollBar_->isVisible() ? scrollBar_->sizeHint().width() : 0;
     const int contentWidth = width() - scrollBarWidth;
     const int filterHeight = filterEdit_->sizeHint().height();
-    const int buttonWidth = filterMenuButton_->sizeHint().width();
+    const int buttonWidth = directoryMenuButton_->sizeHint().width();
     const int filterY = height() - kFilterBottomPadding - filterHeight;
     const int buttonX = std::max(kLeftPadding, contentWidth - kPadding - buttonWidth);
     const int editWidth = std::max(0, buttonX - kFilterButtonGap - kLeftPadding);
 
     filterEdit_->setGeometry(kLeftPadding, filterY, editWidth, filterHeight);
-    filterMenuButton_->setGeometry(buttonX, filterY, buttonWidth, filterHeight);
+    directoryMenuButton_->setGeometry(buttonX, filterY, buttonWidth, filterHeight);
 }
 
 void DirListColumn::applyMouseSelection(int childIndex, Qt::KeyboardModifiers modifiers, bool preserveSelection) {

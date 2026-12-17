@@ -4,8 +4,10 @@
 
 #include "dirlistview.h"
 #include "entrytooltip.h"
+#include "filecategorystatsdialog.h"
 #include "filelist/filelisthub.h"
 #include "graphwidget.h"
+#include "modifiedtimehistogramdialog.h"
 #include "recentdirectories.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
@@ -352,6 +354,21 @@ void MainWindow::startContinueScan(EntryRef ref) {
     scanThread_->start();
 }
 
+void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
+    if (entryStore_[ref].type != EntryType::Directory) return;
+
+    menu->addSeparator();
+    menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
+    menu->addAction(tr("File Category Statistics…"), this, [this, ref]() {
+        FileCategoryStatsDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
+        dialog.exec();
+    });
+    menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() {
+        ModifiedTimeHistogramDialog dialog(entryStore_, nameStore_, ref, themeColors_, this);
+        dialog.exec();
+    });
+}
+
 void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList) {
     if (!ref.valid()) return;
 
@@ -364,9 +381,6 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
             openEntryTerminal(ref);
         });
         menu.addAction(copyEntryPathAction_->icon(), copyEntryPathAction_->text(), this, [this, ref]() { copyEntryPath(ref); });
-        if (entryStore_[ref].type == EntryType::Directory) {
-            menu.addAction(tr("List Files Recursively"), this, [this, ref]() { openFileList(ref); });
-        }
     } else {
         setCurrentEntry(ref);
         syncGraphHighlight();
@@ -374,6 +388,7 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
         menu.addAction(openEntryTerminalAction_);
         menu.addAction(copyEntryPathAction_);
     }
+    addDirectoryActions(&menu, ref);
     if (entryStore_[ref].isMountPoint()) {
         menu.addAction(tr("Continue Scanning at Mount Point"), this, [this, ref]() { startContinueScan(ref); });
     }

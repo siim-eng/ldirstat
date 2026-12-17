@@ -30,7 +30,7 @@ class FileListHub;
 class FileListModel;
 class FileTypePicker;
 
-// Non-modal "File List" window: every file under one directory, with a search field, Type and Modified filters
+// Non-modal "Find Files" window: every file under one directory, with a search field, Type and Modified filters
 // and sortable columns. The filters are typed values next to the path text, never words in the search field.
 // Filtering and sorting run on the hub's workers; only the result of the newest job is published, as one
 // FileListSnapshot (rows, "Best name matches" strip, highlight query and sort indicator together).

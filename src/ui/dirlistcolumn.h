@@ -30,6 +30,7 @@ public:
                            QWidget *parent = nullptr);
 
     EntryRef dirRef() const { return dirRef_; }
+    QMenu *directoryMenu() const { return directoryMenu_; }
     int rowCount() const { return static_cast<int>(visibleRows_.size()); }
     int focusedIndex() const;
     EntryRef focusedRef() const;
@@ -94,8 +95,6 @@ private:
     void buildChildList();
     void rebuildVisibleRows();
     void applyFilter();
-    void showFileCategoryStatsDialog();
-    void showModifiedTimeHistogramDialog();
     int childIndexAtRow(int row) const;
     int childIndexForRef(EntryRef ref) const;
     int hitTestRow(const QPoint &pos) const;
@@ -133,8 +132,8 @@ private:
     bool keyboardActive_ = false;
     QScrollBar *scrollBar_;
     QLineEdit *filterEdit_;
-    QToolButton *filterMenuButton_;
-    QMenu *filterMenu_;
+    QToolButton *directoryMenuButton_;
+    QMenu *directoryMenu_;
     QTimer *filterTimer_;
     QByteArray appliedFilterUtf8_;
     QColor pathHighlightColor_;

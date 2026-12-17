@@ -256,6 +256,7 @@ void MainWindowBuilder::connectCoreSignals(MainWindow *w) {
     QObject::connect(w->flameGraphWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
     QObject::connect(w->headerTreeMapWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
     QObject::connect(w->packedTreeMapWidget_, &GraphWidget::entrySelected, w, &MainWindow::onGraphEntrySelected);
+    QObject::connect(w->dirListView_, &DirListView::directoryMenuCreated, w, &MainWindow::addDirectoryActions);
     QObject::connect(w->dirListView_, &DirListView::contextMenuRequested, w, &MainWindow::showDirListContextMenu);
     QObject::connect(w->flameGraphWidget_, &GraphWidget::contextMenuRequested, w, &MainWindow::showEntryContextMenu);
     QObject::connect(w->headerTreeMapWidget_, &GraphWidget::contextMenuRequested, w, &MainWindow::showEntryContextMenu);

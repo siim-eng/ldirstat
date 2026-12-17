@@ -331,6 +331,7 @@ void DirListView::addColumn(EntryRef dirRef) {
     connect(col, &DirListColumn::activated, this, &DirListView::onColumnActivated);
     connect(col, &DirListColumn::focusChanged, this, &DirListView::onColumnFocusChanged);
     connect(col, &DirListColumn::contextMenuRequested, this, &DirListView::onColumnContextMenuRequested);
+    emit directoryMenuCreated(col->directoryMenu(), dirRef);
 
     syncColumnHeights();
     updateActiveColumnState();
