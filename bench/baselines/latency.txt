@@ -1,0 +1,24 @@
+synthetic tree: 1000000 dirs, 10000000 files, max depth 40, 336 entry pages, 2644 name pages, avg name 15.7 B, 2081 ms
+threads N = 8, reps = 5, kCancelCheckInterval = 64, rankMatches = 0
+
+index: 1000000 dirs, 10000000 files, memoryBytes 73.7 MB (7.02 B per entry)
+
+
+
+cancel latency filter 'zzzq' threads=1 (full run 266.1 ms): median 0.018  min 0.012  max 1.788 ms, cancelled 9/9
+cancel latency filter 'zzzq' threads=8 (full run 49.9 ms): median 0.052  min 0.029  max 0.058 ms, cancelled 8/9
+cancel latency sort size threads=1 (full run 242.0 ms): median 5.265  min 1.321  max 31.553 ms, cancelled 9/9
+cancel latency sort size threads=8 (full run 74.9 ms): median 5.798  min 1.634  max 19.871 ms, cancelled 9/9
+cancel latency sort name threads=1 (full run 857.4 ms): median 8.545  min 3.863  max 32.510 ms, cancelled 9/9
+cancel latency sort name threads=8 (full run 209.6 ms): median 9.517  min 3.582  max 19.265 ms, cancelled 9/9
+cancel latency query '' + sort name threads=8 (full run 213.2 ms): median 11.475  min 3.421  max 17.571 ms, cancelled 9/9
+stale start FileIndex::build: median 0.0000  max 0.0001 ms
+stale start query '' + sort name threads=N: median 0.0000  max 0.0001 ms
+stale start sortFileRows name threads=N: median 0.0000  max 0.0001 ms
+cancel latency FileIndex::build (main tree) (full run 250.7 ms): median 1.891  min 0.302  max 2.776 ms, cancelled 9/9
+cancel latency FileIndex::build (chain of 1 M directories) (full run 112.1 ms): median 0.064  min 0.001  max 0.605 ms, cancelled 9/9
+cancel latency FileIndex::build (one directory with 1 M subdirectories) (full run 107.7 ms): median 0.042  min 0.001  max 0.598 ms, cancelled 9/9
+cancel latency filter '.dat' (one directory, 5 M matches) threads=1 (full run 119.0 ms): median 0.004  min 0.002  max 0.010 ms, cancelled 7/9
+cancel latency filter '.dat' (one directory, 5 M matches) threads=8 (full run 77.7 ms): median 0.002  min 0.002  max 0.136 ms, cancelled 9/9
+
+VmHWM: 1484904 kB

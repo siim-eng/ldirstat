@@ -70,15 +70,21 @@ for example `./build-asan/filelist_tests -tc='sort*'` for a sorting change.
 
 ### Benchmarks
 
-Benchmark changes that can affect core performance, including UI changes that alter how a graph is built.
-Allow up to two minutes per before/after comparison, excluding builds. Use the
-[benchmark commands by code area](docs/agent-tooling.md#recommended-commands-per-code-area).
+- **Skip** benchmarking when a change has no plausible impact on core performance. The correctness
+  and static checks above still apply.
+- **Quick (default)**. Run only the [affected Release commands](bench/baselines/README.md#quick-checks)
+  against the saved reference, including the relevant graph for UI changes that alter graph construction.
+  Aim for 15 seconds per component and 60 seconds total, excluding builds. No baseline build is needed.
+  [Repeat or investigate](bench/baselines/README.md#interpreting-results) slowdowns of 10% or more.
+- **Full**. For optimization work, suspected regressions or explicit requests, use the targeted
+  [before/after comparisons](docs/agent-tooling.md#recommended-commands-per-code-area).
+  Allow up to 120 seconds per comparison, excluding builds.
 
 ## Current behavior to know
 
 - `DirEntry` is 64 bytes (enforced by a `static_assert` in [src/core/direntry.h](src/core/direntry.h)) and `EntryType` includes `MountPoint`
 - `EntryRef` is a packed u32 (`pageId << 15 | index`); `allocatedSize` drives layout, sort and the size column; `apparentSize` is display-only (directory totals use `apparentContribution()`)
-- Benchmarks: `bench/graphbench.sh` (real-code graph builds; `bench/bench.result.txt` holds recorded results)
+- Performance references and machine configuration live in [bench/baselines/](bench/baselines/README.md).
 - Default scans stay on one filesystem; skipped mount points show `mnt`
 - Mount points can be scanned later via **Continue Scanning at Mount Point**
 - `Scanner` supports subtree continuation with `continueScan()`, `commitContinueScan()`, and `revertContinueScan()`

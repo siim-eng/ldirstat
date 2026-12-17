@@ -97,6 +97,10 @@ compile flags. The parallel scan covers widely included headers and changes to t
 
 ## 2. Benchmarks
 
+For routine changes, follow [AGENTS.md](../AGENTS.md#benchmarks) and the
+[quick checks and saved baselines](../bench/baselines/README.md). The measurements and commands
+below cover full comparisons for optimization work, suspected regressions and explicit requests.
+
 ### Every benchmark mode as it was before this change
 
 Single runs, no pinning, wrapped in `timeout`. "Default size" is 10 M files / 1 M dirs for `filelistbench`
@@ -152,6 +156,11 @@ launch of the exact command first, then multiply by 2 × launches before startin
   measured delta can come out a little below 5 %.
 
 ### Recommended commands per code area
+
+Use these for **full comparisons**. The 120-second limit applies to the whole comparison.
+Wrap each `bench/abcompare.sh` invocation in `timeout 120` because its own timeout is per launch.
+The standard packed run exceeded the limit on December 17. Use `--only packed --reps 3` with
+five launches per side if necessary and disclose the reduced repetitions.
 
 See the [2026-12-17 benchmark timings](benchmark-timings.md) for updated comparison costs, including
 metadata filters, additional sort keys and the packed treemap timeout. The table below retains the
@@ -229,7 +238,7 @@ Longer commands for when a human asks for more confidence (beyond the 2-minute b
 - The full file-list suite: `bench/abcompare.sh -n 3 -c 0-7 -t 200 "$base/filelistbench" build/filelistbench`
   (~8 min; add `--rank` for ~8.5 min).
 
-### Rules that follow from the data
+### Rules for full comparisons
 
 1. Measure the narrowest section that runs the changed code, with the launch count from the table. The
    launch count matters more than `--reps`: launch-to-launch variation (memory placement, ASLR,

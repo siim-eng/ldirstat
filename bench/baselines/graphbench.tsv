@@ -1,0 +1,13 @@
+section	metric	median_us	launches	check
+propagate	propagate (once)	51125.655	40	-
+cold,walk	packed root (cold)	76893.49	20	-
+cold,walk	walk	199463.045	20	15843081915107
+packed	packed root	62088.29	10	nodes 59036 hash ca1175c3afc9461d
+packed	packed deep	16381.755	10	nodes 48695 hash 30637543893ce72b
+packed	packed largest	2667.855	10	nodes 28279 hash 148172d90252f037
+header	header root	1278.785	40	nodes 3695 hash 4fdbdae4b60d2922
+header	header deep	2942.88	40	nodes 19946 hash f346121ffdd6d4fe
+header	header largest	1864.525	40	nodes 31261 hash 67193ffce3d40e59
+flame	flame root	8.64	40	nodes 626 hash b65524aebfb60b2c
+flame	flame deep	4.56	40	nodes 340 hash 14ba55086a43a24b
+flame	flame largest	2.24	40	nodes 171 hash b14f03369d8a6178
