@@ -1,108 +1,37 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest/doctest.h"
 
-#include "direntrystore.h"
-#include "filecategorizer.h"
+#include "dialogtesthelpers.h"
+#include "entrytooltip.h"
 #include "filelist/filelisthub.h"
 #include "filelist/filelistwindow.h"
 #include "modifiedtimehistogram.h"
 #include "modifiedtimehistogramdialog.h"
-#include "namestore.h"
 #include "rangeslider.h"
 #include "themecolors.h"
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QTableView>
 #include <QToolButton>
 
 #include <chrono>
 #include <cstdint>
-#include <string_view>
 #include <thread>
-#include <unordered_map>
 
 namespace {
 
 using namespace ldirstat;
-
-struct Tree {
-    DirEntryStore entries;
-    NameStore names;
-    DirEntryStore::AppendCursor entryCursor;
-    NameStore::AppendCursor nameCursor;
-    std::unordered_map<uint32_t, EntryRef> lastChild;
-    EntryRef root;
-
-    explicit Tree(std::string_view rootName) {
-        entryCursor = entries.allocateAppendCursor();
-        nameCursor = names.allocateAppendCursor();
-        root = add(kNoEntry, rootName, EntryType::Directory);
-    }
-
-    EntryRef add(EntryRef parent, std::string_view name, EntryType type) {
-        const EntryRef ref = entries.add(entryCursor);
-        REQUIRE(ref.valid());
-        DirEntry &entry = entries[ref];
-        entry.type = type;
-        entry.name = names.add(nameCursor, name);
-        entry.parent = parent;
-        if (!parent.valid()) return ref;
-        DirEntry &parentEntry = entries[parent];
-        auto it = lastChild.find(parent.value);
-        if (it == lastChild.end())
-            parentEntry.firstChild = ref;
-        else
-            entries[it->second].nextSibling = ref;
-        lastChild[parent.value] = ref;
-        ++parentEntry.childCount;
-        return ref;
-    }
-
-    EntryRef dir(EntryRef parent, std::string_view name) { return add(parent, name, EntryType::Directory); }
-
-    EntryRef file(EntryRef parent,
-                  std::string_view name,
-                  uint64_t size,
-                  uint32_t modifiedMinutes,
-                  EntryType type = EntryType::File) {
-        const EntryRef ref = add(parent, name, type);
-        DirEntry &entry = entries[ref];
-        entry.allocatedSize = size;
-        entry.apparentSize = size;
-        entry.hardLinks = type == EntryType::File ? 1 : 0;
-        entry.setModifiedMinutes(modifiedMinutes);
-        if (type == EntryType::File) entry.fileType = FileCategorizer::categorize(name);
-        return ref;
-    }
-};
+using ldirstat::test::DialogTestTree;
+using ldirstat::test::findOpenFileListWindow;
+using ldirstat::test::waitForPublishedResult;
 
 uint32_t currentEpochMinutes() {
     const qint64 seconds = QDateTime::currentSecsSinceEpoch();
     return seconds > 0 ? static_cast<uint32_t>(seconds / 60) : 0;
-}
-
-FileListWindow *findOpenFileListWindow() {
-    for (QWidget *widget : QApplication::topLevelWidgets()) {
-        if (auto *window = qobject_cast<FileListWindow *>(widget); window && window->isVisible()) return window;
-    }
-    return nullptr;
-}
-
-void waitForPublishedResult(FileListWindow *window) {
-    auto *table = window->findChild<QTableView *>();
-    REQUIRE(table != nullptr);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-        QCoreApplication::processEvents();
-        for (const QLabel *label : window->findChildren<QLabel *>()) {
-            if (label->text().contains(QStringLiteral("shown"))) return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    FAIL("Timed out waiting for FileListWindow to publish results");
 }
 
 const QLabel *findSummaryLabel(const QDialog &dialog) {
@@ -125,21 +54,27 @@ TEST_CASE("formatHistogramBucketDuration formats days, hours, and minutes cleanl
     CHECK(formatHistogramBucketDuration(24 * 45) == QStringLiteral("45 minutes"));
     CHECK(formatHistogramBucketDuration(24 * 60) == QStringLiteral("1 hour"));
     CHECK(formatHistogramBucketDuration(24 * 90) == QStringLiteral("1 hour, 30 minutes"));
+    CHECK(formatHistogramBucketDuration(24 * 90 + 1) == QStringLiteral("~1 hour, 30 minutes"));
     CHECK(formatHistogramBucketDuration(24 * 1440) == QStringLiteral("1 day"));
     CHECK(formatHistogramBucketDuration(24 * (1440 + 60)) == QStringLiteral("1 day, 1 hour"));
     CHECK(formatHistogramBucketDuration(24 * (1440 + 5)) == QStringLiteral("1 day, 5 minutes"));
     CHECK(formatHistogramBucketDuration(24 * (2 * 1440 + 3 * 60 + 4)) == QStringLiteral("2 days, 3 hours, 4 minutes"));
     CHECK(formatHistogramBucketDuration(365ULL * 1440) == QStringLiteral("15 days, 5 hours"));
     CHECK(formatHistogramBucketDuration(1826ULL * 1440) == QStringLiteral("76 days, 2 hours"));
+
+    // Approximate spans >= 1 day omit minutes and round to the nearest hour.
+    CHECK(formatHistogramBucketDuration(24ULL * (76 * 1440 + 2 * 60 + 55) + 1) == QStringLiteral("~76 days, 3 hours"));
+    CHECK(formatHistogramBucketDuration(24ULL * (76 * 1440 + 2 * 60 + 10) + 1) == QStringLiteral("~76 days, 2 hours"));
+    CHECK(formatHistogramBucketDuration(24ULL * (1 * 1440 + 23 * 60 + 55) + 1) == QStringLiteral("~2 days"));
 }
 
-TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons for populated bins and updates top label") {
+TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, checks exact range and size") {
     const uint32_t now = currentEpochMinutes();
     REQUIRE(now > 24 * 1440);
 
     // 24-day span -> 1 day per bin (with oldest-a.txt at `start` so bounds.earliestMinutes == start).
     const uint32_t start = now - 24 * 1440;
-    Tree tree("/archive");
+    DialogTestTree tree("/archive");
     const EntryRef sub = tree.dir(tree.root, "sub");
     tree.file(tree.root, "oldest-a.txt", 4096, start);
     tree.file(sub, "oldest-b.mp4", 8192, start + 20);
@@ -152,7 +87,12 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons for po
 
     auto *slider = dialog.findChild<RangeSlider *>();
     REQUIRE(slider != nullptr);
-    const uint64_t spanMinutes = static_cast<uint64_t>(slider->upperValue() - slider->lowerValue());
+    const uint32_t appliedLower = static_cast<uint32_t>(slider->lowerValue());
+    const uint32_t appliedUpper = static_cast<uint32_t>(slider->upperValue());
+    const ModifiedTimeHistogram expectedBins =
+        ModifiedTimeHistogramBuilder(tree.entries).build(tree.root, appliedLower, appliedUpper);
+
+    const uint64_t spanMinutes = static_cast<uint64_t>(appliedUpper - appliedLower);
     const QLabel *summary = findSummaryLabel(dialog);
     REQUIRE(summary != nullptr);
     CHECK(summary->text().contains(QStringLiteral("(%1 each)").arg(formatHistogramBucketDuration(spanMinutes))));
@@ -169,8 +109,9 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons for po
     buttons[0]->click();
     CHECK(dialog.result() == QDialog::Accepted);
     REQUIRE(dialog.selectedModifiedRange().has_value());
+    CHECK(*dialog.selectedModifiedRange() == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
 
-    // Open FileListWindow with the chosen bucket range and verify exact parity with bin 0 (2 files: oldest-a.txt, oldest-b.mp4).
+    // Open FileListWindow with the chosen bucket range and verify exact count and byte total parity with bin 0.
     FileListHub hub(tree.entries, tree.names, nullptr);
     hub.openWindow(tree.root, tree.root, TypeFilter::none(), dialog.selectedModifiedRange());
     FileListWindow *window = findOpenFileListWindow();
@@ -180,17 +121,54 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons for po
     REQUIRE(filterButtons.size() == 2);
     CHECK(filterButtons[1]->text() == QStringLiteral("Custom range"));
 
-    waitForPublishedResult(window);
+    const QString countsText = waitForPublishedResult(window);
     auto *table = window->findChild<QTableView *>();
     REQUIRE(table != nullptr);
-    CHECK(table->model()->rowCount() == 2);
+    CHECK(table->model()->rowCount() == static_cast<int>(expectedBins[0].fileCount));
+    CHECK(countsText.contains(formatSizePrecise(expectedBins[0].totalSize)));
 
     hub.closeAll();
     QCoreApplication::processEvents();
 }
 
+TEST_CASE("ModifiedTimeHistogramDialog activates focused row button on Return/Enter instead of closing") {
+    const uint32_t now = currentEpochMinutes();
+    REQUIRE(now > 24 * 1440);
+
+    const uint32_t start = now - 24 * 1440;
+    DialogTestTree tree("/archive");
+    tree.file(tree.root, "first.txt", 4096, start);
+    tree.file(tree.root, "last.txt", 2048, now);
+
+    const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
+    for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Enter}) {
+        ModifiedTimeHistogramDialog dialog(tree.entries, tree.names, tree.root, colors);
+        dialog.show();
+        QCoreApplication::processEvents();
+
+        auto *slider = dialog.findChild<RangeSlider *>();
+        REQUIRE(slider != nullptr);
+        const ModifiedTimeHistogram expectedBins =
+            ModifiedTimeHistogramBuilder(tree.entries)
+                .build(tree.root, static_cast<uint32_t>(slider->lowerValue()), static_cast<uint32_t>(slider->upperValue()));
+
+        const QList<QToolButton *> buttons = dialog.findChildren<QToolButton *>();
+        REQUIRE(buttons.size() == static_cast<int>(kModifiedTimeHistogramBinCount));
+        REQUIRE(buttons[0]->isEnabled());
+
+        buttons[0]->setFocus();
+        QCoreApplication::processEvents();
+        QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+        QApplication::sendEvent(buttons[0], &press);
+
+        CHECK(dialog.result() == QDialog::Accepted);
+        REQUIRE(dialog.selectedModifiedRange().has_value());
+        CHECK(*dialog.selectedModifiedRange() == ModifiedTimeRange{expectedBins[0].startMinutes, expectedBins[0].endMinutes});
+    }
+}
+
 TEST_CASE("ModifiedTimeHistogramDialog disables all row buttons when no known timestamps exist") {
-    Tree tree("/empty");
+    DialogTestTree tree("/empty");
     tree.file(tree.root, "unknown.txt", 1024, 0);
 
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
@@ -213,7 +191,7 @@ TEST_CASE("ModifiedTimeHistogramDialog updates bucket duration label when slider
     const uint32_t now = currentEpochMinutes();
     REQUIRE(now > 48 * 60);
 
-    Tree tree("/recent");
+    DialogTestTree tree("/recent");
     tree.file(tree.root, "a.txt", 1024, now - 48 * 60);
     tree.file(tree.root, "b.txt", 1024, now);
 

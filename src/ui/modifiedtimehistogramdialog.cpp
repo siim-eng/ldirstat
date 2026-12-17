@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QEvent>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
@@ -219,16 +220,18 @@ public:
             button->setIconSize(QSize(14, 14));
             button->setEnabled(false);
             connect(button, &QToolButton::clicked, this, [this, i]() {
-                if (onBinFindRequested_) onBinFindRequested_(i);
+                const ModifiedTimeHistogramBin &bin = bins_[i];
+                if (onBinFindRequested_ && bin.hasMinutes && bin.fileCount > 0) {
+                    onBinFindRequested_(ModifiedTimeRange{bin.startMinutes, bin.endMinutes});
+                }
             });
             rowButtons_[i] = button;
         }
+        positionRowButtons();
         updateRowButtons();
     }
 
-    void setOnBinFindRequested(std::function<void(size_t)> callback) { onBinFindRequested_ = std::move(callback); }
-
-    const ModifiedTimeHistogramBin &bin(size_t index) const { return bins_[index]; }
+    void setOnBinFindRequested(std::function<void(ModifiedTimeRange)> callback) { onBinFindRequested_ = std::move(callback); }
 
     void setBins(const ModifiedTimeHistogram &bins) {
         bins_ = bins;
@@ -239,7 +242,6 @@ public:
     void setMetricMode(HistogramMetricMode mode) {
         if (metricMode_ == mode) return;
         metricMode_ = mode;
-        updateRowButtons();
         update();
     }
 
@@ -348,6 +350,18 @@ protected:
         }
     }
 
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            if (auto *button = qobject_cast<QToolButton *>(focusWidget());
+                button && std::find(rowButtons_.begin(), rowButtons_.end(), button) != rowButtons_.end()) {
+                button->click();
+                event->accept();
+                return;
+            }
+        }
+        QWidget::keyPressEvent(event);
+    }
+
     void mouseMoveEvent(QMouseEvent *event) override {
         const int binIndex = hitTest(event->pos());
         if (binIndex < 0) {
@@ -377,10 +391,10 @@ private:
         HistogramLayoutMetrics layout;
         layout.labelWidth = metrics.horizontalAdvance(QStringLiteral("0000-00-00 00:00"));
         layout.delimiterWidth = metrics.horizontalAdvance(QStringLiteral("|"));
+        layout.rowHeight = std::max(18, metrics.height());
+        layout.rowPitch = std::max(24, layout.rowHeight + 6);
         layout.buttonWidth = std::max(22, buttonHint.width());
-        layout.buttonHeight = std::max(20, buttonHint.height());
-        layout.rowHeight = std::max(18, std::max(metrics.height(), layout.buttonHeight));
-        layout.rowPitch = std::max(24, layout.rowHeight + 4);
+        layout.buttonHeight = std::min(layout.rowPitch, std::max(20, buttonHint.height()));
 
         for (const ModifiedTimeHistogramBin &bin : bins_) {
             layout.valueLabelWidth =
@@ -404,7 +418,6 @@ private:
     }
 
     void updateRowButtons() {
-        positionRowButtons();
         for (size_t i = 0; i < rowButtons_.size(); ++i) {
             const ModifiedTimeHistogramBin &bin = bins_[i];
             QToolButton *button = rowButtons_[i];
@@ -471,7 +484,7 @@ private:
     ModifiedTimeHistogram bins_{};
     std::array<QRect, kModifiedTimeHistogramBinCount> barRects_{};
     std::array<QToolButton *, kModifiedTimeHistogramBinCount> rowButtons_{};
-    std::function<void(size_t)> onBinFindRequested_;
+    std::function<void(ModifiedTimeRange)> onBinFindRequested_;
     HistogramMetricMode metricMode_ = HistogramMetricMode::FileCount;
     int hoveredBinIndex_ = -1;
     ThemeColors themeColors_;
@@ -639,9 +652,7 @@ void applyHistogramDialogState(const std::shared_ptr<HistogramDialogState> &stat
         return;
     }
 
-    const uint64_t spanMinutes = state->appliedUpperMinutes >= state->appliedLowerMinutes
-                                     ? static_cast<uint64_t>(state->appliedUpperMinutes - state->appliedLowerMinutes)
-                                     : 0;
+    const uint64_t spanMinutes = static_cast<uint64_t>(state->appliedUpperMinutes - state->appliedLowerMinutes);
     widgets.summaryLabel->setText(
         QObject::tr("Showing %1 bins (%2 each) from %3 to %4 for the current directory and all subdirectories.")
             .arg(kModifiedTimeHistogramBinCount)
@@ -673,11 +684,9 @@ void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
         histogramWidget->setMetricMode(metricModeForIndex(index));
     });
 
-    histogramWidget->setOnBinFindRequested([histogramWidget, timer, onAcceptRange](size_t binIndex) {
-        const ModifiedTimeHistogramBin &bin = histogramWidget->bin(binIndex);
-        if (!bin.hasMinutes || bin.fileCount == 0) return;
+    histogramWidget->setOnBinFindRequested([timer, onAcceptRange](ModifiedTimeRange range) {
         timer->stop();
-        onAcceptRange(ModifiedTimeRange{bin.startMinutes, bin.endMinutes});
+        onAcceptRange(range);
     });
 }
 
@@ -685,15 +694,25 @@ void connectHistogramDialogSignals(ModifiedTimeHistogramDialog *dialog,
 
 QString formatHistogramBucketDuration(uint64_t spanMinutes) {
     constexpr uint64_t kMinutesPerHour = 60;
-    constexpr uint64_t kMinutesPerDay = 24 * kMinutesPerHour;
+    constexpr uint64_t kHoursPerDay = 24;
+    constexpr uint64_t kMinutesPerDay = kHoursPerDay * kMinutesPerHour;
     constexpr uint64_t kBins = kModifiedTimeHistogramBinCount;
 
     const uint64_t bucketMinutes = std::max<uint64_t>(1, (spanMinutes + kBins / 2) / kBins);
     const bool approximate = spanMinutes >= kBins && (spanMinutes % kBins) != 0;
 
-    const uint64_t days = bucketMinutes / kMinutesPerDay;
-    const uint64_t hours = (bucketMinutes % kMinutesPerDay) / kMinutesPerHour;
-    const uint64_t minutes = bucketMinutes % kMinutesPerHour;
+    uint64_t days = 0;
+    uint64_t hours = 0;
+    uint64_t minutes = 0;
+    if (approximate && bucketMinutes >= kMinutesPerDay) {
+        const uint64_t roundedHours = (bucketMinutes + kMinutesPerHour / 2) / kMinutesPerHour;
+        days = roundedHours / kHoursPerDay;
+        hours = roundedHours % kHoursPerDay;
+    } else {
+        days = bucketMinutes / kMinutesPerDay;
+        hours = (bucketMinutes % kMinutesPerDay) / kMinutesPerHour;
+        minutes = bucketMinutes % kMinutesPerHour;
+    }
 
     QStringList parts;
     if (days > 0) parts << (days == 1 ? QObject::tr("1 day") : QObject::tr("%1 days").arg(days));

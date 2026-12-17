@@ -1,13 +1,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest/doctest.h"
 
-#include "direntrystore.h"
+#include "dialogtesthelpers.h"
 #include "entrytooltip.h"
 #include "filecategorizer.h"
 #include "filecategorystatsdialog.h"
 #include "filelist/filelisthub.h"
 #include "filelist/filelistwindow.h"
-#include "namestore.h"
 #include "themecolors.h"
 
 #include <QAbstractButton>
@@ -16,7 +15,6 @@
 #include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QKeyEvent>
-#include <QLabel>
 #include <QMenu>
 #include <QPushButton>
 #include <QTableView>
@@ -25,64 +23,16 @@
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 
-#include <chrono>
-#include <string_view>
-#include <thread>
-#include <unordered_map>
-
 namespace {
 
 using namespace ldirstat;
+using ldirstat::test::DialogTestTree;
+using ldirstat::test::findOpenFileListWindow;
+using ldirstat::test::waitForPublishedResult;
 
-struct Tree {
-    DirEntryStore entries;
-    NameStore names;
-    DirEntryStore::AppendCursor entryCursor;
-    NameStore::AppendCursor nameCursor;
-    std::unordered_map<uint32_t, EntryRef> lastChild;
-    EntryRef root;
-
-    explicit Tree(std::string_view rootName) {
-        entryCursor = entries.allocateAppendCursor();
-        nameCursor = names.allocateAppendCursor();
-        root = add(kNoEntry, rootName, EntryType::Directory);
-    }
-
-    EntryRef add(EntryRef parent, std::string_view name, EntryType type) {
-        const EntryRef ref = entries.add(entryCursor);
-        REQUIRE(ref.valid());
-        DirEntry &entry = entries[ref];
-        entry.type = type;
-        entry.name = names.add(nameCursor, name);
-        entry.parent = parent;
-        if (!parent.valid()) return ref;
-        DirEntry &parentEntry = entries[parent];
-        auto it = lastChild.find(parent.value);
-        if (it == lastChild.end())
-            parentEntry.firstChild = ref;
-        else
-            entries[it->second].nextSibling = ref;
-        lastChild[parent.value] = ref;
-        ++parentEntry.childCount;
-        return ref;
-    }
-
-    EntryRef dir(EntryRef parent, std::string_view name) { return add(parent, name, EntryType::Directory); }
-
-    EntryRef file(EntryRef parent, std::string_view name, uint64_t size, EntryType type = EntryType::File) {
-        const EntryRef ref = add(parent, name, type);
-        DirEntry &entry = entries[ref];
-        entry.allocatedSize = size;
-        entry.apparentSize = size;
-        entry.hardLinks = type == EntryType::File ? 1 : 0;
-        if (type == EntryType::File) entry.fileType = FileCategorizer::categorize(name);
-        return ref;
-    }
-};
-
-struct SampleTree : Tree {
+struct SampleTree : DialogTestTree {
     SampleTree()
-        : Tree("/archive") {
+        : DialogTestTree("/archive") {
         const EntryRef clips = dir(root, "clips");
         file(clips, "master.mp4", 4096);
         file(clips, "take.mkv", 2048);
@@ -106,27 +56,6 @@ QTreeWidgetItem *findTopLevelRow(QTreeWidget *tree, const QString &label) {
         if (item->text(1) == label) return item;
     }
     return nullptr;
-}
-
-FileListWindow *findOpenFileListWindow() {
-    for (QWidget *widget : QApplication::topLevelWidgets()) {
-        if (auto *window = qobject_cast<FileListWindow *>(widget); window && window->isVisible()) return window;
-    }
-    return nullptr;
-}
-
-void waitForPublishedResult(FileListWindow *window) {
-    auto *table = window->findChild<QTableView *>();
-    REQUIRE(table != nullptr);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-        QCoreApplication::processEvents();
-        for (const QLabel *label : window->findChildren<QLabel *>()) {
-            if (label->text().contains(QStringLiteral("shown"))) return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    FAIL("Timed out waiting for FileListWindow to publish results");
 }
 
 } // namespace
@@ -261,7 +190,7 @@ TEST_CASE("FileCategoryStatsDialog context menu launches populated rows and disa
 }
 
 TEST_CASE("FileCategoryStatsDialog disables Find Files when the directory has no regular files") {
-    Tree tree("/empty");
+    DialogTestTree tree("/empty");
     tree.file(tree.root, "only-link", 0, EntryType::Symlink);
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
     FileCategoryStatsDialog dialog(tree.entries, tree.names, tree.root, colors);
