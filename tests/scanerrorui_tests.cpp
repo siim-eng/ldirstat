@@ -107,11 +107,6 @@ TEST_CASE("scan error details reopen after dismissal, navigate to exact rows and
     QApplication::processEvents();
     CHECK_FALSE(bar.action()->isVisible());
     CHECK_FALSE(dialog);
-
-    issues.direct.complete = false;
-    bar.refresh();
-    CHECK(bar.isVisible());
-    CHECK(scanSummary(tree.entries, issues.direct).contains("could not be listed"));
 }
 
 int main(int argc, char **argv) {

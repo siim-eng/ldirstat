@@ -197,8 +197,8 @@ Notes:
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
 | Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
 | Delete on the Type or Modified button in Find Files | Clear that filter |
-| Escape | Close a dialog (does not close the main window) |
-| Ctrl+Q | Quit LDirStat (stops a scan in progress) |
+| Escape or Ctrl+Q in the main window | Quit without confirmation and stop any scan in progress |
+| Escape in Find Files or a dialog | Close only that window |
 
 ## Tips
 

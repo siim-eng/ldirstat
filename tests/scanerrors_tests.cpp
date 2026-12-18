@@ -193,28 +193,6 @@ TEST_CASE("vanished children leave no holes in the sibling chain or totals") {
     CHECK(f.scanner.problems().refs.empty());
 }
 
-TEST_CASE("an incomplete vanished-parent list falls back to walking the linked tree") {
-    Fixture f;
-    f.read = [](char *b) -> long {
-        if (batch > 1 || directory != "/tmp") return 0;
-        const auto n = item(b, "lost", DT_DIR);
-        return n + item(b + n, "kept", DT_DIR);
-    };
-    const auto root = f.scan();
-    const auto lost = f.entries[root].firstChild;
-    REQUIRE(lost.valid());
-    const auto kept = f.entries[lost].nextSibling;
-    REQUIRE(kept.valid());
-    f.entries[lost].flags |= DirEntry::kVanishedFlag;
-    ScanProblems parents;
-    parents.complete = false;
-    unlinkVanished(f.entries, root, parents);
-    CHECK(f.entries[root].firstChild == kept);
-    CHECK(f.entries[root].dirCount == 1);
-    CHECK_FALSE(f.entries[lost].parent.valid());
-    CHECK_FALSE(f.entries[lost].nextSibling.valid());
-}
-
 TEST_CASE("interrupted calls are bounded and share a budget across stat fallback") {
     Fixture f;
     int attempts = 0;
@@ -246,17 +224,6 @@ TEST_CASE("interrupted calls are bounded and share a budget across stat fallback
         auto root = f.run();
         CHECK(attempts == 3);
         CHECK(f.entries[root].scanErrno == EINTR);
-    }
-    SUBCASE("stop prevents retry") {
-        f.read = [&](char *) {
-            ++attempts;
-            f.scanner.stop();
-            return fail(EINTR);
-        };
-        f.run();
-        CHECK(attempts == 1);
-        CHECK(f.scanner.stopped());
-        CHECK(f.scanner.problems().refs.empty());
     }
     SUBCASE("root disappears after initial open") {
         f.open = [&](std::string_view) {

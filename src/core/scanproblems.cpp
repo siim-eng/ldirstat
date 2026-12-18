@@ -2,31 +2,19 @@
 
 #include "direntrystore.h"
 #include <algorithm>
-#include <new>
 #include <utility>
 
 namespace ldirstat {
 
 void ScanProblems::add(EntryRef ref) {
-    if (!complete) return;
-    try {
-        refs.push_back(ref);
-    } catch (const std::bad_alloc &) {
-        complete = false;
-    }
+    refs.push_back(ref);
 }
 
 void ScanProblems::merge(ScanProblems other) {
-    if (!complete) return;
-    complete = other.complete;
     if (refs.empty()) {
         refs = std::move(other.refs);
     } else {
-        try {
-            refs.insert(refs.end(), other.refs.begin(), other.refs.end());
-        } catch (const std::bad_alloc &) {
-            complete = false;
-        }
+        refs.insert(refs.end(), other.refs.begin(), other.refs.end());
     }
 }
 
@@ -71,31 +59,12 @@ void unlinkChildren(DirEntryStore &store, EntryRef parent) {
 
 } // namespace
 
-void unlinkVanished(DirEntryStore &store, EntryRef root, ScanProblems &parents) {
-    if (parents.complete) {
-        auto &refs = parents.refs;
-        std::sort(refs.begin(), refs.end(), [](EntryRef a, EntryRef b) { return a.value < b.value; });
-        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
-        for (EntryRef ref : refs)
-            unlinkChildren(store, ref);
-        return;
-    }
-
-    // No scratch memory left. Follow parent links without allocating a stack.
-    EntryRef ref = root;
-    for (;;) {
-        if (store[ref].firstChild.valid()) {
-            unlinkChildren(store, ref);
-            if (store[ref].firstChild.valid()) {
-                ref = store[ref].firstChild;
-                continue;
-            }
-        }
-        while (ref != root && !store[ref].nextSibling.valid())
-            ref = store[ref].parent;
-        if (ref == root) return;
-        ref = store[ref].nextSibling;
-    }
+void unlinkVanished(DirEntryStore &store, ScanProblems &parents) {
+    auto &refs = parents.refs;
+    std::sort(refs.begin(), refs.end(), [](EntryRef a, EntryRef b) { return a.value < b.value; });
+    refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+    for (EntryRef ref : refs)
+        unlinkChildren(store, ref);
 }
 
 } // namespace ldirstat

@@ -41,10 +41,8 @@ QString formatSize(uint64_t bytes) {
     const double mb = bytes / (1024.0 * 1024.0);
     if (mb < 1024.0) return formatUnit(mb, "MB");
 
-    // Keep even very large lower bounds from rounding up in a double.
-    constexpr uint64_t gb = 1024ULL * 1024 * 1024;
-    if (bytes >= 10 * gb) return QString::number(bytes / gb) + QStringLiteral(" GB");
-    return formatUnit(static_cast<double>(bytes) / gb, "GB");
+    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    return formatUnit(gb, "GB");
 }
 
 QString formatPercent(uint64_t entrySize, uint64_t rootSize) {

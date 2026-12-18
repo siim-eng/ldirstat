@@ -48,7 +48,6 @@ QString scanReason(const DirEntry &entry) {
 }
 
 QString scanSummary(const DirEntryStore &store, const ScanProblems &problems) {
-    if (!problems.complete) return QObject::tr("Scan incomplete. Some problems could not be listed.");
     size_t metadata = 0, unreadable = 0, partial = 0, skipped = 0;
     for (EntryRef ref : problems.refs) {
         switch (store[ref].flags & DirEntry::kDirectProblemMask) {
@@ -153,7 +152,7 @@ void ScanErrorBar::reset() {
 }
 
 void ScanErrorBar::refresh(bool reveal) {
-    if (problems_.complete && problems_.refs.empty()) {
+    if (problems_.refs.empty()) {
         reset();
         return;
     }

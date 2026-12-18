@@ -31,21 +31,21 @@ bool isExecutableByMode(mode_t mode) {
     return S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
 }
 
-template<typename Operation> auto retryInterrupted(const std::atomic<bool> &stop, Operation operation) {
+template<typename Operation> auto retryInterrupted(Operation operation) {
     int retries = 2;
     auto result = operation();
-    while (result < 0 && errno == EINTR && retries > 0 && !stop.load(std::memory_order_relaxed)) {
+    while (result < 0 && errno == EINTR && retries > 0) {
         --retries;
         result = operation();
     }
     return result;
 }
 
-int lookupChild(int fd, const char *name, EntryStat &st, const std::atomic<bool> &stop) {
+int lookupChild(int fd, const char *name, EntryStat &st) {
     // A blocked or unsupported statx switches to fstatat once. Interruption
     // retries share one budget across both calls.
     bool fallback = false;
-    const int result = retryInterrupted(stop, [&] {
+    const int result = retryInterrupted([&] {
         int rc = scanio::statEntry(fd, name, st, fallback);
         if (rc < 0 && !fallback && (errno == ENOSYS || errno == EPERM)) {
             fallback = true;
@@ -56,10 +56,10 @@ int lookupChild(int fd, const char *name, EntryStat &st, const std::atomic<bool>
     return result < 0 ? errno : 0;
 }
 
-int checkRoot(const char *path, struct stat &st, const std::atomic<bool> &stop) {
-    if (retryInterrupted(stop, [&] { return stat(path, &st); }) < 0) return errno;
+int checkRoot(const char *path, struct stat &st) {
+    if (retryInterrupted([&] { return stat(path, &st); }) < 0) return errno;
     if (!S_ISDIR(st.st_mode)) return ENOTDIR;
-    const int fd = retryInterrupted(stop, [&] { return scanio::openDirectory(path); });
+    const int fd = retryInterrupted([&] { return scanio::openDirectory(path); });
     if (fd < 0) return errno;
     close(fd);
     return 0;
@@ -173,7 +173,7 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
 
     clearProblems();
     struct stat rootSt{};
-    rootError_ = checkRoot(rootPath.c_str(), rootSt, stop_);
+    rootError_ = checkRoot(rootPath.c_str(), rootSt);
     if (rootError_ != 0) return kNoEntry;
     rootDev_ = rootSt.st_dev;
 
@@ -215,7 +215,7 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
     std::vector<char> pathBuf(kInitialPathBufSize);
     buildPath(root, pathBuf);
     struct stat rootSt{};
-    rootError_ = checkRoot(pathBuf.data(), rootSt, stop_);
+    rootError_ = checkRoot(pathBuf.data(), rootSt);
     if (rootError_ != 0) return false;
 
     rootDev_ = rootSt.st_dev;
@@ -421,7 +421,7 @@ void Scanner::runScanWorkers(EntryRef root,
         pendingProblems_.merge(std::move(worker.direct));
         parents.merge(std::move(worker.vanishedParents));
     }
-    unlinkVanished(entryStore_, root, parents);
+    unlinkVanished(entryStore_, parents);
 
     // Clear the worker stop flag so the partial tree can be sorted.
     // Check for user cancellation after clearing it so a racing stop() still takes effect.
@@ -486,12 +486,10 @@ void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryS
 void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     buildPath(dirRef, ctx.pathBuf);
     DirEntry &parent = entryStore_.at(dirRef);
-    const int fd = retryInterrupted(stop_, [&] { return scanio::openDirectory(ctx.pathBuf.data()); });
+    const int fd = retryInterrupted([&] { return scanio::openDirectory(ctx.pathBuf.data()); });
     if (fd < 0) {
         const int error = errno;
-        if (error == EINTR && stopped()) {
-            if (truncated()) ctx.issues.record(parent, dirRef, DirEntry::kNotScannedFlag);
-        } else if (error == ENOENT && dirRef != scanRoot_) {
+        if (error == ENOENT && dirRef != scanRoot_) {
             parent.flags |= DirEntry::kVanishedFlag;
             ctx.issues.vanishedParents.add(parent.parent);
         } else {
@@ -510,12 +508,10 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
 
         started = true;
         const long nread =
-            retryInterrupted(stop_, [&] { return scanio::readDirectory(fd, ctx.getdentsBuf.data(), ctx.getdentsBuf.size()); });
+            retryInterrupted([&] { return scanio::readDirectory(fd, ctx.getdentsBuf.data(), ctx.getdentsBuf.size()); });
         if (nread == 0) break;
         if (nread < 0) {
-            const int error = errno;
-            if (error == EINTR && stopped()) continue;
-            ctx.issues.record(parent, dirRef, DirEntry::kReadFailedFlag, error);
+            ctx.issues.record(parent, dirRef, DirEntry::kReadFailedFlag, errno);
             break;
         }
 
@@ -525,9 +521,8 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
             if (isDotOrDotdot(item->d_name)) continue;
 
             EntryStat st{};
-            const int error = lookupChild(fd, item->d_name, st, stop_);
+            const int error = lookupChild(fd, item->d_name, st);
             if (error == ENOENT) continue;
-            if (error == EINTR && stopped()) break;
 
             const EntryRef ref = entryStore_.add(ctx.entryCursor);
             if (!ref.valid()) {
