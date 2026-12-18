@@ -75,6 +75,7 @@ add_library(ldirstat_ui STATIC
     src/ui/recentdirectories.cpp
     src/ui/scanprogresswidget.cpp
     src/ui/welcomewidget.cpp
+    src/ui/windowsettings.cpp
 )
 target_include_directories(ldirstat_ui PUBLIC src/ui)
 target_compile_definitions(ldirstat_ui PUBLIC LDIRSTAT_APP_VERSION=\"${PROJECT_VERSION}\")
@@ -211,6 +212,11 @@ if(BUILD_TESTING)
     target_include_directories(recentdirectories_tests PRIVATE third_party)
     target_link_libraries(recentdirectories_tests PRIVATE ldirstat_ui)
     add_test(NAME recentdirectories_tests COMMAND recentdirectories_tests)
+
+    add_executable(windowsettings_tests tests/windowsettings_tests.cpp)
+    target_include_directories(windowsettings_tests PRIVATE third_party)
+    target_link_libraries(windowsettings_tests PRIVATE ldirstat_ui)
+    add_test(NAME windowsettings_tests COMMAND windowsettings_tests)
 
     add_executable(filelistfilters_tests tests/filelistfilters_tests.cpp)
     target_include_directories(filelistfilters_tests PRIVATE third_party)

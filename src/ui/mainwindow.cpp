@@ -11,10 +11,12 @@
 #include "recentdirectories.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
+#include "windowsettings.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -40,6 +42,7 @@
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 
@@ -60,6 +63,7 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent),
       scanner_(entryStore_, nameStore_) {
     MainWindowBuilder::build(this);
+    if (isMaximized() || isFullScreen()) pendingNormalGeometry_ = normalGeometry();
     qApp->installEventFilter(this);
 
     themeColors_ = ThemeColors::fromPalette(palette());
@@ -113,6 +117,29 @@ void MainWindow::changeEvent(QEvent *event) {
         }
     }
     QMainWindow::changeEvent(event);
+}
+
+void MainWindow::closeEvent(QCloseEvent *event) {
+    AppSettings settings;
+    saveWindowGeometry(*this, settings);
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::clampFrameIfNeeded() {
+    if (!pendingFrameClamp_ || !isVisible() || !windowHandle() || !windowHandle()->isExposed()) return;
+    if (isMaximized() || isFullScreen() || isMinimized()) return;
+
+    // Leaving fullscreen can resize the client before X11 reinstates the frame.
+    // If we resized an undecorated window, recheck it on the resulting exposure.
+    const QRect before = geometry();
+    const bool undecorated = frameGeometry() == before;
+    // Some window managers still report the maximized size on the first return to normal.
+    if (pendingNormalGeometry_.isValid()) {
+        setGeometry(pendingNormalGeometry_);
+        pendingNormalGeometry_ = {};
+    }
+    clampWindowFrameToScreens(*this);
+    pendingFrameClamp_ = undecorated && geometry() != before;
 }
 
 bool MainWindow::isGraphPageVisible() const {
@@ -541,6 +568,12 @@ void MainWindow::updateBreadcrumbPath() {
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    // X11 may add decorations after show(). Queue the check from the native
+    // window so Qt can finish processing the exposure or state transition first.
+    if (pendingFrameClamp_ && (event->type() == QEvent::Expose || event->type() == QEvent::WindowStateChange)
+        && watched == windowHandle()) {
+        QTimer::singleShot(0, this, &MainWindow::clampFrameIfNeeded);
+    }
     if (shouldForwardDirListArrowKey(watched, event)) {
         auto *keyEvent = static_cast<QKeyEvent *>(event);
         if (dirListView_->handleArrowKey(keyEvent->key(), keyEvent->modifiers())) return true;

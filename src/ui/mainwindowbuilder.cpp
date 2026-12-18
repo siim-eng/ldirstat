@@ -1,4 +1,5 @@
 #include "mainwindowbuilder.h"
+#include "appsettings.h"
 #include "mainwindow.h"
 
 #include "dirlistview.h"
@@ -8,6 +9,7 @@
 #include "packedtreemapwidget.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
+#include "windowsettings.h"
 
 #include <QAction>
 #include <QActionGroup>
@@ -37,13 +39,13 @@ void MainWindowBuilder::build(MainWindow *w) {
     connectCoreSignals(w);
     connectGraphTypeSignals(w, graphTypeActions);
     connectVisibilitySignals(w);
-    activateGraphWidget(w, w->packedTreeMapWidget_, MainWindow::tr("Tree Map no headers"));
     updateGraphTypeButtonVisibility(w);
 }
 
 void MainWindowBuilder::configureWindow(MainWindow *w) {
     w->setWindowTitle("LDirStat");
-    w->resize(1200, 800);
+    AppSettings settings;
+    restoreWindowGeometry(*w, settings, QSize(1200, 800));
 
     auto *quitAction = new QAction(MainWindow::tr("Quit"), w);
     quitAction->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Q), QKeySequence(Qt::Key_Escape)});
@@ -214,7 +216,6 @@ MainWindowBuilder::GraphTypeActions MainWindowBuilder::buildGraphTypeMenu(MainWi
 
     actions.treeMapPacked = graphTypeMenu->addAction(MainWindow::tr("Tree Map no headers"));
     actions.treeMapPacked->setCheckable(true);
-    actions.treeMapPacked->setChecked(true);
     graphTypeGroup->addAction(actions.treeMapPacked);
 
     w->graphTypeButton_->setMenu(graphTypeMenu);
@@ -271,15 +272,25 @@ void MainWindowBuilder::connectCoreSignals(MainWindow *w) {
 }
 
 void MainWindowBuilder::connectGraphTypeSignals(MainWindow *w, const GraphTypeActions &actions) {
-    QObject::connect(actions.flameGraph, &QAction::triggered, w, [w]() {
-        activateGraphWidget(w, w->flameGraphWidget_, MainWindow::tr("Flame Graph"));
-    });
-    QObject::connect(actions.treeMapHeaders, &QAction::triggered, w, [w]() {
-        activateGraphWidget(w, w->headerTreeMapWidget_, MainWindow::tr("Tree Map - Directory Headers"));
-    });
-    QObject::connect(actions.treeMapPacked, &QAction::triggered, w, [w]() {
-        activateGraphWidget(w, w->packedTreeMapWidget_, MainWindow::tr("Tree Map no headers"));
-    });
+    AppSettings settings;
+    const GraphType initialType = loadGraphType(settings);
+
+    auto connectGraphAction = [w, initialType](QAction *action, GraphWidget *widget, GraphType type) {
+        const QString label = action->text();
+        QObject::connect(action, &QAction::triggered, w, [w, widget, label, type]() {
+            activateGraphWidget(w, widget, label);
+            AppSettings currentSettings;
+            saveGraphType(currentSettings, type);
+        });
+        if (type == initialType) {
+            action->setChecked(true);
+            activateGraphWidget(w, widget, label);
+        }
+    };
+
+    connectGraphAction(actions.flameGraph, w->flameGraphWidget_, GraphType::FlameGraph);
+    connectGraphAction(actions.treeMapHeaders, w->headerTreeMapWidget_, GraphType::HeaderTreeMap);
+    connectGraphAction(actions.treeMapPacked, w->packedTreeMapWidget_, GraphType::PackedTreeMap);
 }
 
 void MainWindowBuilder::connectVisibilitySignals(MainWindow *w) {

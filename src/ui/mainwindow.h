@@ -13,6 +13,7 @@
 #include "themecolors.h"
 
 class QAction;
+class QCloseEvent;
 class QHBoxLayout;
 class QMenu;
 class QProcess;
@@ -47,6 +48,7 @@ public:
 
 protected:
     void changeEvent(QEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 signals:
@@ -87,6 +89,7 @@ private:
     };
 
     void refreshWelcomeScreen();
+    void clampFrameIfNeeded();
     void setMountInProgress(bool inProgress, const QString &status = {});
     bool isGraphPageVisible() const;
     bool shouldForwardDirListArrowKey(QObject *watched, QEvent *event) const;
@@ -165,6 +168,8 @@ private:
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;
     bool contextMenuFromDirList_ = false;
+    bool pendingFrameClamp_ = true;
+    QRect pendingNormalGeometry_;
 };
 
 } // namespace ldirstat

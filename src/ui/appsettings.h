@@ -26,6 +26,19 @@ namespace settingskeys {
 // QStringList: the directories of the most recent finished scans, newest first (see recentdirectories.h).
 inline constexpr QLatin1String kRecentDirectories("RecentDirectories/paths");
 
+// QByteArray: QWidget::saveGeometry() for compatibility with settings without separate geometry and state.
+inline constexpr QLatin1String kMainWindowGeometry("MainWindow/geometry");
+
+// int: Qt::WindowMaximized and Qt::WindowFullScreen flags, independent of the saved screen width.
+inline constexpr QLatin1String kMainWindowState("MainWindow/state");
+
+// QRect: MainWindow's unmaximized client geometry, kept alongside kMainWindowGeometry so multi-monitor
+// screen selection and clamping use the saved rect directly rather than Qt's screen-index relocation.
+inline constexpr QLatin1String kMainWindowNormalGeometry("MainWindow/normalGeometry");
+
+// QString: selected graph type ("flameGraph", "headerTreeMap", or "packedTreeMap").
+inline constexpr QLatin1String kGraphType("MainWindow/graphType");
+
 } // namespace settingskeys
 
 } // namespace ldirstat
