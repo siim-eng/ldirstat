@@ -22,6 +22,15 @@ enum class EntryType : uint8_t {
     Other,
 };
 
+enum class ScanProblem : uint8_t {
+    None = 0,
+    StatFailed = 1,
+    OpenFailed = 2,
+    ReadFailed = 3,
+    Truncated = 4,
+    NotScanned = 5,
+};
+
 // Reference to a DirEntry in the DirEntryStore, packed as pageId << kIndexBits | index.
 // UINT32_MAX is the invalid ref, so page id kMaxPageId + 1 is never handed out.
 struct EntryRef {
@@ -48,7 +57,11 @@ inline constexpr EntryRef kNoEntry{};
 // apparentContribution(child) to its own apparent size.
 // An unscanned mount point contributes zero to both totals.
 struct DirEntry {
-    static constexpr uint8_t kCacheSubtreeFlag = 0x1;
+    static constexpr uint8_t kCacheSubtreeFlag = 0x01;
+    static constexpr uint8_t kIncompleteSubtreeFlag = 0x02; // Strict descendants only.
+    static constexpr uint8_t kVanishedFlag = 0x04;          // Temporary, unlinked before propagation.
+    static constexpr uint8_t kScanProblemShift = 3;
+    static constexpr uint8_t kScanProblemMask = 0x07u << kScanProblemShift; // 3-bit ScanProblem value.
 
     uint64_t allocatedSize = 0; // layout + sort key
     EntryRef firstChild;        // always invalid for non-directories
@@ -73,7 +86,7 @@ struct DirEntry {
     };
 
     FileType fileType{}; // FileType::Unknown for everything but regular files
-    uint16_t reserved = 0;
+    uint16_t scanErrno = 0;
 
     // Name (page_id + offset + length into NameStore).
     NameRef name;
@@ -84,6 +97,13 @@ struct DirEntry {
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }
     bool isFile() const { return type == EntryType::File; }
+    ScanProblem scanProblem() const { return static_cast<ScanProblem>((flags & kScanProblemMask) >> kScanProblemShift); }
+    void setScanProblem(ScanProblem problem) {
+        flags = static_cast<uint8_t>((flags & ~kScanProblemMask) | (static_cast<uint8_t>(problem) << kScanProblemShift));
+    }
+    bool hasDirectProblem() const { return scanProblem() != ScanProblem::None; }
+    bool hasIncompleteTotal() const { return hasDirectProblem() || (flags & kIncompleteSubtreeFlag) != 0; }
+    bool hasUnknownSize() const { return hasDirectProblem() && childCount == 0; }
     bool inCacheSubtree() const { return (flags & kCacheSubtreeFlag) != 0; }
     uint32_t modifiedMinutes() const { return packedModifiedMinutes; }
     void setCacheSubtree(bool enabled) {
@@ -123,7 +143,7 @@ static_assert(offsetof(DirEntry, parent) == 32);
 static_assert(offsetof(DirEntry, fileCount) == 36 && offsetof(DirEntry, packedModifiedMinutes) == 36);
 static_assert(offsetof(DirEntry, dirCount) == 40 && offsetof(DirEntry, hardLinks) == 40);
 static_assert(offsetof(DirEntry, fileType) == 44);
-static_assert(offsetof(DirEntry, reserved) == 46);
+static_assert(offsetof(DirEntry, scanErrno) == 46);
 static_assert(offsetof(DirEntry, name) == 48);
 static_assert(offsetof(DirEntry, uid) == 56);
 static_assert(offsetof(DirEntry, gid) == 60);

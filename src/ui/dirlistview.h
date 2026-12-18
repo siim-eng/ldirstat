@@ -67,6 +67,7 @@ private:
     const DirEntryStore *store_ = nullptr;
     const NameStore *names_ = nullptr;
     uint64_t rootSize_ = 0;
+    bool rootIncomplete_ = false;
     ThemeColors themeColors_;
 
     QScrollArea *scrollArea_;

@@ -6,6 +6,7 @@
 #include "filecategorizer.h"
 #include "filelist/filelistwindow.h"
 #include "namestore.h"
+#include "scanerrors.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -75,6 +76,13 @@ struct DialogTestTree {
         return file(parent, name, size, 0, type);
     }
 };
+
+inline bool hasCoverageWarning(const QWidget &window) {
+    for (const auto *label : window.findChildren<QLabel *>()) {
+        if (label->text() == coverageWarning()) return true;
+    }
+    return false;
+}
 
 inline FileListWindow *findOpenFileListWindow() {
     for (QWidget *widget : QApplication::topLevelWidgets()) {

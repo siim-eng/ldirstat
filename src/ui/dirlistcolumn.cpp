@@ -16,6 +16,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <string_view>
 
@@ -66,6 +67,21 @@ QColor makePathHighlightColor(const QPalette &palette, const ThemeColors &themeC
     return color;
 }
 
+void paintProblemIcon(QPainter &painter, const QStyle *style, int x, int y, bool denied) {
+    if (denied) {
+        // A padlock remains legible even with no desktop icon theme.
+        painter.save();
+        painter.translate(x, y);
+        painter.setPen(QPen(painter.pen().color(), 1.6));
+        painter.drawRoundedRect(QRectF(5, 1, 6, 9), 3, 3);
+        painter.setBrush(painter.pen().color());
+        painter.drawRoundedRect(QRectF(3, 7, 10, 7), 1, 1);
+        painter.restore();
+        return;
+    }
+    style->standardIcon(QStyle::SP_MessageBoxWarning).paint(&painter, x, y, 16, 16);
+}
+
 } // namespace
 
 DirListColumn::SizeTier DirListColumn::sizeTierFor(uint64_t bytes) {
@@ -79,6 +95,7 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
                              const NameStore &names,
                              EntryRef dirRef,
                              uint64_t rootSize,
+                             bool rootIncomplete,
                              const ThemeColors &themeColors,
                              int columnWidth,
                              QWidget *parent)
@@ -87,6 +104,7 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
       names_(names),
       dirRef_(dirRef),
       rootSize_(rootSize),
+      rootIncomplete_(rootIncomplete),
       themeColors_(themeColors),
       pathHighlightColor_(makePathHighlightColor(palette(), themeColors_)) {
     setFixedWidth(columnWidth);
@@ -130,7 +148,6 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
     connect(filterEdit_, &QLineEdit::textChanged, this, [this]() { filterTimer_->start(); });
 
     QFontMetrics fm(font());
-    sizeFieldWidth_ = fm.horizontalAdvance("9999 MB");
     pctFieldWidth_ = fm.horizontalAdvance("100%");
 
     buildChildList();
@@ -154,6 +171,12 @@ bool DirListColumn::eventFilter(QObject *watched, QEvent *event) {
 void DirListColumn::buildChildList() {
     const DirEntry &dir = store_[dirRef_];
 
+    dirIncomplete_ = dir.hasIncompleteTotal();
+    sizeFieldWidth_ = fontMetrics().horizontalAdvance(dirIncomplete_ ? QStringLiteral("≥9999 MB") : QStringLiteral("9999 MB"));
+    dirUnknown_ = dir.hasUnknownSize();
+    emptyReason_ = dirUnknown_ ? scanProblemLabel(dir) + QStringLiteral("\n") + scanReason(dir) : QString();
+    if (dir.scanProblem() == ScanProblem::StatFailed) emptyReason_ += tr("\nDirectory contents unknown.");
+
     children_.clear();
     children_.reserve(dir.childCount);
 
@@ -164,8 +187,18 @@ void DirListColumn::buildChildList() {
 
         ChildEntry ce;
         ce.ref = childRef;
-        ce.sizeStr = child.isMountPoint() ? tr("mnt") : formatSize(child.allocatedSize);
-        ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        if (child.hasUnknownSize()) {
+            ce.sizeStr = QStringLiteral("?");
+        } else if (child.isMountPoint()) {
+            ce.sizeStr = tr("mnt");
+            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        } else {
+            ce.sizeStr = formatSize(child.allocatedSize);
+            if (child.hasIncompleteTotal()) ce.sizeStr.prepend(QStringLiteral("≥"));
+            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        }
+        ce.problem = child.hasDirectProblem();
+        ce.denied = child.scanErrno == EACCES || child.scanErrno == EPERM;
         ce.name = QString::fromUtf8(sv.data(), static_cast<int>(sv.size()));
         ce.isDir = child.isDir();
         ce.isMountPoint = child.isMountPoint();
@@ -222,6 +255,8 @@ void DirListColumn::rebuildVisibleRows() {
 }
 
 void DirListColumn::applyFilter() {
+    // A delayed filter can fire after a rescan has started replacing the stores.
+    if (!isEnabled()) return;
     const EntryRef previousFocus = focusedRef();
     appliedFilterUtf8_ = filterEdit_->text().toUtf8();
 
@@ -476,7 +511,7 @@ void DirListColumn::paintEvent(QPaintEvent * /*event*/) {
 
 // Row tooltips expose details for entries too small to appear in the graph.
 bool DirListColumn::event(QEvent *event) {
-    if (event->type() != QEvent::ToolTip) return QWidget::event(event);
+    if (!isEnabled() || event->type() != QEvent::ToolTip) return QWidget::event(event);
 
     const auto *help = static_cast<QHelpEvent *>(event);
     const int childIndex = childIndexAtRow(hitTestRow(help->pos()));
@@ -485,7 +520,9 @@ bool DirListColumn::event(QEvent *event) {
         event->ignore();
         return true;
     }
-    QToolTip::showText(help->globalPos(), entryTooltip(store_, names_, children_[childIndex].ref), this);
+    QString tip = entryTooltip(store_, names_, children_[childIndex].ref);
+    if (rootIncomplete_) tip += '\n' + percentageCoverageNote();
+    QToolTip::showText(help->globalPos(), tip, this);
     return true;
 }
 
@@ -667,7 +704,16 @@ void DirListColumn::updateScrollBar() {
 }
 
 void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
-    if (visibleRows_.empty() || rowsRect.height() <= 0) return;
+    if (rowsRect.height() <= 0) return;
+    if (!emptyReason_.isEmpty()) {
+        painter.save();
+        painter.setClipRect(rowsRect);
+        painter.setPen(palette().color(QPalette::Text));
+        painter.drawText(rowsRect.adjusted(kLeftPadding, kPadding, -kPadding, 0), Qt::AlignTop | Qt::TextWordWrap, emptyReason_);
+        painter.restore();
+        return;
+    }
+    if (visibleRows_.empty()) return;
 
     painter.save();
     painter.setClipRect(rowsRect);
@@ -710,6 +756,11 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
         x += pctFieldWidth_ + kPadding;
 
         painter.setPen(textColor);
+        if (child.problem) {
+            if (!selected) painter.setPen(pal.color(QPalette::Link));
+            paintProblemIcon(painter, style(), x, rowY + 3, child.denied);
+            x += 16 + kPadding;
+        }
         const int nameAvail = std::max(0, rowsRect.width() - x - (child.isDir ? arrowSpace : 0) - kPadding);
         const QString elidedName = fm.elidedText(child.name, Qt::ElideRight, nameAvail);
         painter.drawText(x, rowY, nameAvail, kRowHeight, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
@@ -745,7 +796,10 @@ void DirListColumn::paintFooter(QPainter &painter, const QRect &footerRect) {
     painter.drawLine(0, footerRect.y(), footerRect.width(), footerRect.y());
 
     painter.setPen(pal.text().color());
-    const QString footerText = QString("%1, %2 dirs, %3 files").arg(formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
+    const QString prefix = dirIncomplete_ ? QStringLiteral("≥") : QString();
+    const QString footerText =
+        dirUnknown_ ? tr("? size, ? dirs, ? files")
+                    : tr("%1%2, %1%3 dirs, %1%4 files").arg(prefix, formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
     painter.drawText(kLeftPadding,
                      footerRect.y(),
                      footerRect.width() - kLeftPadding - kPadding,

@@ -99,6 +99,17 @@ Mount points that were skipped during the original scan are marked with **`mnt`*
 ![Directory column](images/column2.png)
 ![Directory column](images/column3.png)
 
+### Incomplete scans
+
+If LDirStat cannot read a directory or fetch an entry's metadata, it keeps the results it could measure. A warning below the directory list summarizes the problems. It also reports directories that were partly scanned or skipped when the scan reached its entry limit.
+
+- A lock marks a permission error. A warning icon marks other scan problems. Hover over the row for the reason.
+- `?` means the size or count is unknown. A known empty file still shows `0 B`.
+- `≥` means the total includes at least the amount shown. Percentages and graphs use measured bytes.
+- Find Files, File Category Statistics and the Modified Time Histogram show a warning when the selected directory has incomplete results.
+
+Choose **Details…** to see each affected path, the operation and the reason. Click a row or press Enter to locate the entry in the main window. The list stays open so you can inspect other entries. If you dismiss the warning, reopen the list from **Help → Scan Errors…**.
+
 ## Directory Analysis
 
 Open **Directory Actions** next to a column's filter to analyze that column's directory. You can also right-click a directory in the list or graph to analyze it directly. All three tools include subdirectories, even when a column filter hides some entries.
@@ -186,8 +197,8 @@ Notes:
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
 | Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
 | Delete on the Type or Modified button in Find Files | Clear that filter |
-| Escape | Close a dialog (does not close the main window) |
-| Ctrl+Q | Quit LDirStat (stops a scan in progress) |
+| Escape or Ctrl+Q in the main window | Quit without confirmation and stop any scan in progress |
+| Escape in Find Files or a dialog | Close only that window |
 
 ## Tips
 

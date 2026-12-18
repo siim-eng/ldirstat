@@ -219,6 +219,7 @@ TEST_CASE("FileListHub returns focus to histogram and stops its slider timer on 
     tree.file(tree.root, "first.txt", 4096, start);
     tree.file(tree.root, "last.txt", 2048, now);
 
+    tree.entries[tree.root].flags = DirEntry::kIncompleteSubtreeFlag;
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
     FileListHub hub(tree.entries, tree.names, nullptr);
 
@@ -242,6 +243,8 @@ TEST_CASE("FileListHub returns focus to histogram and stops its slider timer on 
     FileListWindow *window = findOpenFileListWindow();
     REQUIRE(window != nullptr);
     CHECK(QApplication::activeWindow() == window);
+    CHECK(ldirstat::test::hasCoverageWarning(*dialog));
+    CHECK(ldirstat::test::hasCoverageWarning(*window));
 
     dialog->showMinimized();
     QCoreApplication::processEvents();

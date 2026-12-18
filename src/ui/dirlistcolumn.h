@@ -25,6 +25,7 @@ public:
                            const NameStore &names,
                            EntryRef dirRef,
                            uint64_t rootSize,
+                           bool rootIncomplete,
                            const ThemeColors &themeColors,
                            int columnWidth,
                            QWidget *parent = nullptr);
@@ -87,6 +88,8 @@ private:
         QString name;
         bool isDir = false;
         bool isMountPoint = false;
+        bool problem = false;
+        bool denied = false;
         SizeTier sizeTier = SizeTier::Bytes;
     };
 
@@ -120,6 +123,7 @@ private:
     const NameStore &names_;
     EntryRef dirRef_;
     uint64_t rootSize_;
+    bool rootIncomplete_ = false;
     ThemeColors themeColors_;
     std::vector<ChildEntry> children_;
     std::vector<int> visibleRows_;
@@ -141,6 +145,10 @@ private:
     // Cached field widths.
     int sizeFieldWidth_ = 0;
     int pctFieldWidth_ = 0;
+
+    QString emptyReason_;
+    bool dirIncomplete_ = false;
+    bool dirUnknown_ = false;
 
     // Footer stats.
     uint32_t footerDirs_ = 0;

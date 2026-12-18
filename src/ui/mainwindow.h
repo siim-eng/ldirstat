@@ -33,6 +33,7 @@ class HeaderTreeMapWidget;
 class MainWindowBuilder;
 class PackedTreeMapWidget;
 class ScanProgressWidget;
+class ScanErrorBar;
 class WelcomeWidget;
 
 class MainWindow : public QMainWindow {
@@ -105,6 +106,7 @@ private:
     std::vector<EntryRef> actionTargets() const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
+    void clearScanData();
     void showTruncatedScanWarning();
     void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);
@@ -162,6 +164,7 @@ private:
     HeaderTreeMapWidget *headerTreeMapWidget_ = nullptr;
     PackedTreeMapWidget *packedTreeMapWidget_ = nullptr;
     GraphWidget *graphWidget_ = nullptr;
+    ScanErrorBar *scanErrorBar_ = nullptr;
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;
     bool contextMenuFromDirList_ = false;
