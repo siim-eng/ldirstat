@@ -6,6 +6,7 @@
 
 #include <barrier>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -60,6 +61,7 @@ Fixture::~Fixture() {
 }
 
 long item(char *buffer, const char *name, uint8_t type = DT_REG) {
+    REQUIRE(std::strlen(name) + offsetof(scanio::linux_dirent64, d_name) < 48);
     auto *record = reinterpret_cast<scanio::linux_dirent64 *>(buffer);
     record->d_type = type;
     record->d_reclen = 48;
@@ -68,6 +70,8 @@ long item(char *buffer, const char *name, uint8_t type = DT_REG) {
 }
 } // namespace
 
+// These definitions shadow src/core/scanio.cpp from libldirstat_core.a at link time
+// so Scanner tests can inject syscall failures without virtual dispatch.
 namespace ldirstat::scanio {
 int openDirectory(const char *path) {
     directory = path;
@@ -104,14 +108,16 @@ TEST_CASE("failed metadata and reads have distinct local and inherited states") 
     };
     const auto root = f.run();
     auto &dir = f.entries[root];
-    CHECK(dir.flags == (DirEntry::kReadFailedFlag | DirEntry::kIncompleteSubtreeFlag));
+    CHECK(dir.scanProblem() == ScanProblem::ReadFailed);
+    CHECK((dir.flags & DirEntry::kIncompleteSubtreeFlag) != 0);
     CHECK(dir.scanErrno == EIO);
     CHECK(dir.allocatedSize == f.rootStat.st_blocks * 512 + 512);
     REQUIRE(f.scanner.problems().refs.size() == 3);
     const auto first = dir.firstChild;
     REQUIRE(first.valid());
     CHECK(f.entries[first].isDir());
-    CHECK(f.entries[first].flags == DirEntry::kStatFailedFlag);
+    CHECK(f.entries[first].scanProblem() == ScanProblem::StatFailed);
+    CHECK((f.entries[first].flags & DirEntry::kIncompleteSubtreeFlag) == 0);
     CHECK(f.entries[first].hasIncompleteTotal());
     const auto second = f.entries[first].nextSibling;
     REQUIRE(second.valid());
@@ -122,7 +128,8 @@ TEST_CASE("failed metadata and reads have distinct local and inherited states") 
         CHECK(dir.hasIncompleteTotal());
         CHECK(dir.scanErrno == EIO);
     }
-    CHECK(dir.flags == DirEntry::kReadFailedFlag);
+    CHECK(dir.scanProblem() == ScanProblem::ReadFailed);
+    CHECK((dir.flags & DirEntry::kIncompleteSubtreeFlag) == 0);
     CHECK(f.scanner.problems().refs == std::vector{root});
 }
 
@@ -183,7 +190,7 @@ TEST_CASE("vanished children leave no holes in the sibling chain or totals") {
     CHECK(dir.allocatedSize == f.rootStat.st_blocks * 512 + 1024);
     CHECK(dir.apparentSize == f.rootStat.st_size + 18);
     REQUIRE(dir.firstChild.valid());
-    CHECK(dir.firstChild.index() == 2);
+    CHECK(f.names.get(f.entries[dir.firstChild].name) == "keep");
     auto &kept = f.entries[dir.firstChild];
     CHECK(kept.childCount == 0);
     CHECK_FALSE(kept.firstChild.valid());
@@ -273,8 +280,7 @@ TEST_CASE("entry limit marks active workers and drains unstarted and late work")
     for (auto ref : f.scanner.problems().refs) {
         const auto name = f.names.get(f.entries[ref].name);
         const bool active = name == "busy" || name == "full";
-        CHECK((f.entries[ref].flags & DirEntry::kDirectProblemMask)
-              == (active ? DirEntry::kTruncatedFlag : DirEntry::kNotScannedFlag));
+        CHECK(f.entries[ref].scanProblem() == (active ? ScanProblem::Truncated : ScanProblem::NotScanned));
         CHECK(f.entries[ref].scanErrno == 0);
     }
 }

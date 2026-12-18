@@ -358,7 +358,8 @@ TEST_CASE("entries whose stat fails add no allocated bytes") {
     CHECK(entryStore[rootRef].hasIncompleteTotal());
     REQUIRE(scanner.problems().refs.size() == 3);
     for (const auto ref : scanner.problems().refs) {
-        CHECK(entryStore[ref].flags == ldirstat::DirEntry::kStatFailedFlag);
+        CHECK(entryStore[ref].scanProblem() == ldirstat::ScanProblem::StatFailed);
+        CHECK((entryStore[ref].flags & ldirstat::DirEntry::kIncompleteSubtreeFlag) == 0);
         CHECK(entryStore[ref].scanErrno == EACCES);
         CHECK(entryStore[ref].childCount == 0);
     }
@@ -850,7 +851,8 @@ TEST_CASE("a scan that runs out of entry pages is reported truncated with consis
     const ldirstat::EntryRef manyRef = findChild(entryStore, nameStore, rootRef, "many");
     REQUIRE(manyRef.valid());
     CHECK(entryStore.pageCount() == 1);
-    CHECK(entryStore[manyRef].flags == ldirstat::DirEntry::kTruncatedFlag);
+    CHECK(entryStore[manyRef].scanProblem() == ldirstat::ScanProblem::Truncated);
+    CHECK((entryStore[manyRef].flags & ldirstat::DirEntry::kIncompleteSubtreeFlag) == 0);
     CHECK(entryStore[rootRef].flags == ldirstat::DirEntry::kIncompleteSubtreeFlag);
     CHECK(scanner.problems().refs == std::vector{manyRef});
     CHECK(entryStore[manyRef].childCount == ldirstat::DirEntryStore::kEntriesPerPage - 2);
@@ -922,6 +924,34 @@ TEST_CASE("continued scan errors stay local until commit and vanish on rollback 
         }
     }
     CHECK(::chmod(locked.c_str(), 0755) == 0);
+}
+
+TEST_CASE("deep directory chains past depth 256 are scanned without vanishing") {
+    for (const uint32_t depth : {255u, 256u, 257u}) {
+        CAPTURE(depth);
+        TempDir tempDir;
+        fs::path cur = tempDir.path;
+        for (uint32_t i = 0; i < depth; ++i) {
+            cur /= "d";
+            REQUIRE(fs::create_directory(cur));
+        }
+        writeFile(cur / "leaf.txt", "deep-leaf");
+
+        ldirstat::DirEntryStore entryStore;
+        ldirstat::NameStore nameStore;
+        ldirstat::Scanner scanner(entryStore, nameStore);
+        const ldirstat::EntryRef rootRef = scanner.scan(tempDir.path.string(), 2);
+        REQUIRE(rootRef.valid());
+        scanner.propagate(rootRef);
+
+        const auto &root = entryStore[rootRef];
+        CHECK(root.dirCount == depth);
+        CHECK(root.fileCount == 1);
+        CHECK(root.allocatedSize == referenceAllocatedBytes(tempDir.path));
+        CHECK(root.apparentSize == referenceApparentBytes(tempDir.path));
+        CHECK_FALSE(root.hasIncompleteTotal());
+        CHECK(scanner.problems().refs.empty());
+    }
 }
 
 } // namespace

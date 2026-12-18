@@ -106,6 +106,7 @@ private:
     std::vector<EntryRef> actionTargets() const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
+    void clearScanData();
     void showTruncatedScanWarning();
     void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);

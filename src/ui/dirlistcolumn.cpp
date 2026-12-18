@@ -67,6 +67,21 @@ QColor makePathHighlightColor(const QPalette &palette, const ThemeColors &themeC
     return color;
 }
 
+void paintProblemIcon(QPainter &painter, const QStyle *style, int x, int y, bool denied) {
+    if (denied) {
+        // A padlock remains legible even with no desktop icon theme.
+        painter.save();
+        painter.translate(x, y);
+        painter.setPen(QPen(painter.pen().color(), 1.6));
+        painter.drawRoundedRect(QRectF(5, 1, 6, 9), 3, 3);
+        painter.setBrush(painter.pen().color());
+        painter.drawRoundedRect(QRectF(3, 7, 10, 7), 1, 1);
+        painter.restore();
+        return;
+    }
+    style->standardIcon(QStyle::SP_MessageBoxWarning).paint(&painter, x, y, 16, 16);
+}
+
 } // namespace
 
 DirListColumn::SizeTier DirListColumn::sizeTierFor(uint64_t bytes) {
@@ -156,11 +171,11 @@ bool DirListColumn::eventFilter(QObject *watched, QEvent *event) {
 void DirListColumn::buildChildList() {
     const DirEntry &dir = store_[dirRef_];
 
-    incomplete_ = dir.hasIncompleteTotal();
-    sizeFieldWidth_ = fontMetrics().horizontalAdvance(incomplete_ ? QStringLiteral("≥9999 MB") : QStringLiteral("9999 MB"));
-    unknown_ = unknownTotal(dir);
-    emptyReason_ = unknown_ ? scanOperation(dir) + QStringLiteral("\n") + scanReason(dir) : QString();
-    if (dir.flags & DirEntry::kStatFailedFlag) emptyReason_ += tr("\nDirectory contents unknown.");
+    dirIncomplete_ = dir.hasIncompleteTotal();
+    sizeFieldWidth_ = fontMetrics().horizontalAdvance(dirIncomplete_ ? QStringLiteral("≥9999 MB") : QStringLiteral("9999 MB"));
+    dirUnknown_ = dir.hasUnknownSize();
+    emptyReason_ = dirUnknown_ ? scanProblemLabel(dir) + QStringLiteral("\n") + scanReason(dir) : QString();
+    if (dir.scanProblem() == ScanProblem::StatFailed) emptyReason_ += tr("\nDirectory contents unknown.");
 
     children_.clear();
     children_.reserve(dir.childCount);
@@ -172,10 +187,13 @@ void DirListColumn::buildChildList() {
 
         ChildEntry ce;
         ce.ref = childRef;
-        ce.sizeStr = child.isMountPoint() ? tr("mnt") : formatSize(child.allocatedSize);
-        if (unknownTotal(child))
+        if (child.hasUnknownSize()) {
             ce.sizeStr = QStringLiteral("?");
-        else {
+        } else if (child.isMountPoint()) {
+            ce.sizeStr = tr("mnt");
+            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        } else {
+            ce.sizeStr = formatSize(child.allocatedSize);
             if (child.hasIncompleteTotal()) ce.sizeStr.prepend(QStringLiteral("≥"));
             ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
         }
@@ -503,7 +521,7 @@ bool DirListColumn::event(QEvent *event) {
         return true;
     }
     QString tip = entryTooltip(store_, names_, children_[childIndex].ref);
-    if (rootIncomplete_) tip += '\n' + tr("Percentages use the measured scan size.");
+    if (rootIncomplete_) tip += '\n' + percentageCoverageNote();
     QToolTip::showText(help->globalPos(), tip, this);
     return true;
 }
@@ -740,18 +758,7 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
         painter.setPen(textColor);
         if (child.problem) {
             if (!selected) painter.setPen(pal.color(QPalette::Link));
-            if (child.denied) {
-                // A padlock remains legible even with no desktop icon theme.
-                painter.save();
-                painter.translate(x, rowY + 3);
-                painter.setPen(QPen(painter.pen().color(), 1.6));
-                painter.drawRoundedRect(QRectF(5, 1, 6, 9), 3, 3);
-                painter.setBrush(painter.pen().color());
-                painter.drawRoundedRect(QRectF(3, 7, 10, 7), 1, 1);
-                painter.restore();
-            } else {
-                style()->standardIcon(QStyle::SP_MessageBoxWarning).paint(&painter, x, rowY + 3, 16, 16);
-            }
+            paintProblemIcon(painter, style(), x, rowY + 3, child.denied);
             x += 16 + kPadding;
         }
         const int nameAvail = std::max(0, rowsRect.width() - x - (child.isDir ? arrowSpace : 0) - kPadding);
@@ -789,10 +796,10 @@ void DirListColumn::paintFooter(QPainter &painter, const QRect &footerRect) {
     painter.drawLine(0, footerRect.y(), footerRect.width(), footerRect.y());
 
     painter.setPen(pal.text().color());
-    const QString prefix = incomplete_ ? QStringLiteral("≥") : QString();
+    const QString prefix = dirIncomplete_ ? QStringLiteral("≥") : QString();
     const QString footerText =
-        unknown_ ? tr("? size, ? dirs, ? files")
-                 : tr("%1%2, %1%3 dirs, %1%4 files").arg(prefix, formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
+        dirUnknown_ ? tr("? size, ? dirs, ? files")
+                    : tr("%1%2, %1%3 dirs, %1%4 files").arg(prefix, formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
     painter.drawText(kLeftPadding,
                      footerRect.y(),
                      footerRect.width() - kLeftPadding - kPadding,

@@ -118,10 +118,11 @@ inline QString groupName(uint32_t gid) {
 inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
     const DirEntry &entry = store[ref];
     QString tip = entryFullPath(store, names, ref);
-    if (entry.hasDirectProblem()) tip += '\n' + scanOperation(entry) + QStringLiteral(" — ") + scanReason(entry);
+    if (entry.hasDirectProblem()) tip += '\n' + scanProblemLabel(entry) + QStringLiteral(" — ") + scanReason(entry);
     if ((entry.flags & DirEntry::kIncompleteSubtreeFlag) != 0)
         tip += '\n' + QObject::tr("Some descendant entries could not be scanned.");
-    const bool unknown = unknownTotal(entry);
+
+    const bool unknown = entry.hasUnknownSize();
     const auto size = [&](uint64_t bytes) {
         if (unknown) return QStringLiteral("?");
         if (entry.hasIncompleteTotal()) return QObject::tr("≥%1 bytes").arg(bytes);
@@ -136,10 +137,12 @@ inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, 
                + QStringLiteral(" across ") + QString::number(entry.hardLinks) + QStringLiteral(" hard links)");
     }
     tip += '\n' + QStringLiteral("Apparent size: ") + size(entry.apparentSize);
+
     if (entry.mode != 0) {
         tip += '\n' + QStringLiteral("Permissions: ") + formatPermissions(entry.mode);
         tip += '\n' + QStringLiteral("Owner: ") + ownerName(entry.uid) + ':' + groupName(entry.gid);
     }
+
     if (entry.isFile()) {
         tip += '\n' + QStringLiteral("Category: ")
                + QString::fromUtf8(FileCategorizer::displayCategoryName(FileCategorizer::categoryForType(entry.fileType)));

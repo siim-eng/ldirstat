@@ -2,12 +2,20 @@
 
 #include "direntrystore.h"
 #include <algorithm>
+#include <cassert>
 #include <utility>
 
 namespace ldirstat {
 
 void ScanProblems::add(EntryRef ref) {
     refs.push_back(ref);
+}
+
+void ScanProblems::record(DirEntry &entry, EntryRef ref, ScanProblem problem, int error) {
+    assert(problem != ScanProblem::None && !entry.hasDirectProblem());
+    entry.setScanProblem(problem);
+    entry.scanErrno = static_cast<uint16_t>(error);
+    add(ref);
 }
 
 void ScanProblems::merge(ScanProblems other) {
@@ -28,12 +36,6 @@ void ScanProblems::prune(const DirEntryStore &store, EntryRef root) {
             ref = store[ref].parent;
         return !ref.valid();
     });
-}
-
-void WorkerProblems::record(DirEntry &entry, EntryRef ref, uint8_t flag, int error) {
-    entry.flags |= flag;
-    entry.scanErrno = static_cast<uint16_t>(error);
-    direct.add(ref);
 }
 
 namespace {
@@ -59,11 +61,10 @@ void unlinkChildren(DirEntryStore &store, EntryRef parent) {
 
 } // namespace
 
-void unlinkVanished(DirEntryStore &store, ScanProblems &parents) {
-    auto &refs = parents.refs;
-    std::sort(refs.begin(), refs.end(), [](EntryRef a, EntryRef b) { return a.value < b.value; });
-    refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
-    for (EntryRef ref : refs)
+void unlinkVanished(DirEntryStore &store, std::vector<EntryRef> &parents) {
+    std::sort(parents.begin(), parents.end(), [](EntryRef a, EntryRef b) { return a.value < b.value; });
+    parents.erase(std::unique(parents.begin(), parents.end()), parents.end());
+    for (EntryRef ref : parents)
         unlinkChildren(store, ref);
 }
 

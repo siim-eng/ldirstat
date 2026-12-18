@@ -75,6 +75,15 @@ void fillRootEntry(DirEntry &entry, const struct stat &st) {
     entry.gid = st.st_gid;
 }
 
+// Parents already include the child directory in their direct dirCount from scanDir().
+void addDirectoryTotals(DirEntry &parent, const DirEntry &child) {
+    if (child.hasIncompleteTotal()) parent.flags |= DirEntry::kIncompleteSubtreeFlag;
+    parent.fileCount += child.fileCount;
+    parent.dirCount += child.dirCount;
+    parent.allocatedSize += child.allocatedSize;
+    parent.apparentSize += child.apparentSize;
+}
+
 // Stable descending sort by size. Ties keep chain order (getdents order before the first sort).
 // Insertion sort for small directories avoids std::stable_sort's temporary buffer per call.
 template<typename T> void stableSortBySizeDescending(std::vector<T> &items) {
@@ -160,8 +169,8 @@ Scanner::Scanner(DirEntryStore &entryStore, NameStore &nameStore)
 // MainWindow waits for its scan thread before its members are destroyed.
 Scanner::~Scanner() = default;
 
-Scanner::WorkerCtx::WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerIssues)
-    : issues(workerIssues),
+Scanner::WorkerCtx::WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerProblems)
+    : problems(workerProblems),
       getdentsBuf(kGetdentsBufSize),
       pathBuf(kInitialPathBufSize),
       entryCursor(entries),
@@ -196,7 +205,7 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
 
     if (rootError_ != 0) return kNoEntry;
     if (!stopped())
-        problems_ = std::move(pendingProblems_);
+        publishedProblems_ = std::move(pendingProblems_);
     else
         pendingProblems_ = {};
     return rootRef;
@@ -212,8 +221,9 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
     resetRuntimeState();
     savedMount_ = existing;
 
+    std::vector<EntryRef> pathChain;
     std::vector<char> pathBuf(kInitialPathBufSize);
-    buildPath(root, pathBuf);
+    buildPath(root, pathChain, pathBuf);
     struct stat rootSt{};
     rootError_ = checkRoot(pathBuf.data(), rootSt);
     if (rootError_ != 0) return false;
@@ -237,7 +247,7 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
                    nameStore_.reusableAppendCursors(static_cast<size_t>(workerCount)));
     // A stopped continuation is reverted by the caller, so skip the tree walks.
     if (stopped() || rootError_ != 0) return false;
-    propagate(root, false);
+    propagate(root);
     sortBySize(workerCount);
     return !stopped();
 }
@@ -247,16 +257,12 @@ void Scanner::commitContinueScan(EntryRef root) {
 
     DirEntry &rootEntry = entryStore_[root];
     rootEntry.type = EntryType::Directory;
-    problems_.merge(std::move(pendingProblems_));
+    publishedProblems_.merge(std::move(pendingProblems_));
 
     EntryRef ancestor = rootEntry.parent;
     while (ancestor.valid()) {
         DirEntry &entry = entryStore_[ancestor];
-        if (rootEntry.hasIncompleteTotal()) entry.flags |= DirEntry::kIncompleteSubtreeFlag;
-        entry.allocatedSize += rootEntry.allocatedSize;
-        entry.apparentSize += rootEntry.apparentSize;
-        entry.fileCount += rootEntry.fileCount;
-        entry.dirCount += rootEntry.dirCount;
+        addDirectoryTotals(entry, rootEntry);
         ancestor = entry.parent;
     }
 
@@ -286,7 +292,7 @@ void Scanner::stopTruncated() {
     queue_.wakeAll();
 }
 
-void Scanner::propagate(EntryRef root, bool includeAncestors) {
+void Scanner::propagate(EntryRef root) {
     if (!root.valid()) return;
 
     std::vector<EntryRef> stack;
@@ -304,17 +310,7 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
             continue;
         }
 
-        if (entry.isDir() && entry.parent.valid()) {
-            DirEntry &parent = entryStore_[entry.parent];
-            // Parents already include this directory in their direct dirCount from
-            // scanDir(); propagate() only adds descendant directories and subtree
-            // file/size totals.
-            if (entry.hasIncompleteTotal()) parent.flags |= DirEntry::kIncompleteSubtreeFlag;
-            parent.fileCount += entry.fileCount;
-            parent.dirCount += entry.dirCount;
-            parent.allocatedSize += entry.allocatedSize;
-            parent.apparentSize += entry.apparentSize;
-        }
+        if (entry.isDir() && entry.parent.valid()) addDirectoryTotals(entryStore_[entry.parent], entry);
         dirPopped = false;
         child = entry.nextSibling;
         if (!child.valid()) {
@@ -323,47 +319,25 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
             dirPopped = true;
         }
     }
-
-    if (!includeAncestors) return;
-
-    const DirEntry &rootEntry = entryStore_[root];
-    EntryRef ancestor = rootEntry.parent;
-    while (ancestor.valid()) {
-        DirEntry &entry = entryStore_[ancestor];
-        entry.fileCount += rootEntry.fileCount;
-        entry.dirCount += rootEntry.dirCount;
-        if (rootEntry.hasIncompleteTotal()) entry.flags |= DirEntry::kIncompleteSubtreeFlag;
-        entry.allocatedSize += rootEntry.allocatedSize;
-        entry.apparentSize += rootEntry.apparentSize;
-        ancestor = entry.parent;
-    }
 }
 
-void Scanner::buildPath(EntryRef ref, std::vector<char> &pathBuf) {
-    // avoid memory allocation per directory path creation, use scratch buffer
-    // kind of useless optimization, but still worth around 2%-5%
+void Scanner::buildPath(EntryRef ref, std::vector<EntryRef> &chain, std::vector<char> &pathBuf) {
+    // Walk parent chain to root using reusable scratch storage.
+    chain.clear();
+    for (EntryRef cur = ref; cur.valid(); cur = entryStore_.at(cur).parent)
+        chain.push_back(cur);
 
-    // Walk parent chain, collecting refs.
-    EntryRef chain[256];
-    int depth = 0;
-
-    EntryRef cur = ref;
-    while (cur.valid() && depth < 256) {
-        chain[depth++] = cur;
-        cur = entryStore_.at(cur).parent;
-    }
-
-    // Build path from root (chain[depth-1]) to target (chain[0]).
+    // Build path from root (chain.back()) to target (chain.front()).
     // Root's name is the full root path; children are just filenames.
     size_t pos = 0;
 
-    for (int i = depth - 1; i >= 0; --i) {
+    for (size_t i = chain.size(); i-- > 0;) {
         std::string_view name = nameStore_.get(entryStore_.at(chain[i]).name);
 
-        size_t needed = pos + 1 + name.size() + 1;
+        const size_t needed = pos + 1 + name.size() + 1;
         if (needed > pathBuf.size()) pathBuf.resize(needed * 2);
 
-        if (i < depth - 1) pathBuf[pos++] = '/';
+        if (i + 1 < chain.size()) pathBuf[pos++] = '/';
 
         std::memcpy(pathBuf.data() + pos, name.data(), name.size());
         pos += name.size();
@@ -398,38 +372,43 @@ void Scanner::runScanWorkers(EntryRef root,
         nameCursors.push_back(nameStore_.allocateAppendCursor());
 
     queue_.reset(root);
-    std::vector<WorkerProblems> issues(count);
+    std::vector<WorkerProblems> workerProblems(count);
 
     {
         std::vector<std::jthread> workers;
         workers.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            workers.emplace_back([this, entryCursor = entryCursors[i], nameCursor = nameCursors[i], &output = issues[i]] {
-                WorkerCtx ctx(entryCursor, nameCursor, output);
+            workers.emplace_back(
+                [this, entryCursor = entryCursors[i], nameCursor = nameCursors[i], &problems = workerProblems[i]] {
+                WorkerCtx ctx(entryCursor, nameCursor, problems);
                 workerLoop(ctx);
             });
         }
         // Each std::jthread joins when `workers` goes out of scope.
     }
 
-    if ((entryStore_[root].flags & DirEntry::kOpenFailedFlag) != 0) {
+    finalizeScan(root, workerProblems);
+}
+
+void Scanner::finalizeScan(EntryRef root, std::vector<WorkerProblems> &workerProblems) {
+    // Root can fail to reopen if it vanishes or loses permission after checkRoot().
+    if (entryStore_[root].scanProblem() == ScanProblem::OpenFailed) {
         rootError_ = entryStore_[root].scanErrno;
         return;
     }
-    ScanProblems parents;
-    for (auto &worker : issues) {
+
+    std::vector<EntryRef> vanishedParents;
+    for (auto &worker : workerProblems) {
         pendingProblems_.merge(std::move(worker.direct));
-        parents.merge(std::move(worker.vanishedParents));
+        vanishedParents.insert(vanishedParents.end(), worker.vanishedParents.begin(), worker.vanishedParents.end());
     }
-    unlinkVanished(entryStore_, parents);
+    unlinkVanished(entryStore_, vanishedParents);
 
     // Clear the worker stop flag so the partial tree can be sorted.
     // Check for user cancellation after clearing it so a racing stop() still takes effect.
     if (truncated_.load()) {
-        for (EntryRef ref : queue_.drainPending()) {
-            entryStore_[ref].flags |= DirEntry::kNotScannedFlag;
-            pendingProblems_.add(ref);
-        }
+        for (EntryRef ref : queue_.drainPending())
+            pendingProblems_.record(entryStore_[ref], ref, ScanProblem::NotScanned);
         stop_.store(false);
         if (stopRequested_.load()) stop_.store(true);
     }
@@ -458,8 +437,7 @@ EntryType childType(uint8_t hint, mode_t mode) {
     }
 }
 
-// A failed lookup leaves st zero-initialized. Keep the name and type hint,
-// but never cross a filesystem boundary without a verified device.
+// A failed lookup leaves st zero-initialized; keep the name and type hint.
 void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryStat &st, bool cacheSubtree) {
     entry.type = childType(item.d_type, st.mode);
     entry.mode = static_cast<uint16_t>(st.mode);
@@ -484,37 +462,37 @@ void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryS
 } // namespace
 
 void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
-    buildPath(dirRef, ctx.pathBuf);
-    DirEntry &parent = entryStore_.at(dirRef);
+    buildPath(dirRef, ctx.pathChain, ctx.pathBuf);
+    DirEntry &dir = entryStore_.at(dirRef);
     const int fd = retryInterrupted([&] { return scanio::openDirectory(ctx.pathBuf.data()); });
     if (fd < 0) {
         const int error = errno;
         if (error == ENOENT && dirRef != scanRoot_) {
-            parent.flags |= DirEntry::kVanishedFlag;
-            ctx.issues.vanishedParents.add(parent.parent);
+            dir.flags |= DirEntry::kVanishedFlag;
+            ctx.problems.vanishedParents.push_back(dir.parent);
         } else {
-            ctx.issues.record(parent, dirRef, DirEntry::kOpenFailedFlag, error);
+            ctx.problems.direct.record(dir, dirRef, ScanProblem::OpenFailed, error);
         }
         return;
     }
 
-    EntryRef *next = &parent.firstChild;
-    bool started = false;
-    for (;;) {
-        if (stop_.load(std::memory_order_acquire)) {
-            if (truncated()) ctx.issues.record(parent, dirRef, started ? DirEntry::kTruncatedFlag : DirEntry::kNotScannedFlag);
-            break;
-        }
+    if (stop_.load(std::memory_order_acquire)) {
+        if (truncated()) ctx.problems.direct.record(dir, dirRef, ScanProblem::NotScanned);
+        close(fd);
+        return;
+    }
 
-        started = true;
+    EntryRef *next = &dir.firstChild;
+    for (;;) {
         const long nread =
             retryInterrupted([&] { return scanio::readDirectory(fd, ctx.getdentsBuf.data(), ctx.getdentsBuf.size()); });
         if (nread == 0) break;
         if (nread < 0) {
-            ctx.issues.record(parent, dirRef, DirEntry::kReadFailedFlag, errno);
+            ctx.problems.direct.record(dir, dirRef, ScanProblem::ReadFailed, errno);
             break;
         }
 
+        bool outOfEntries = false;
         for (long pos = 0; pos < nread;) {
             const auto *item = reinterpret_cast<const scanio::linux_dirent64 *>(ctx.getdentsBuf.data() + pos);
             pos += item->d_reclen;
@@ -527,16 +505,19 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
             const EntryRef ref = entryStore_.add(ctx.entryCursor);
             if (!ref.valid()) {
                 stopTruncated();
-                break; // The outer stop check marks this directory once.
+                ctx.problems.direct.record(dir, dirRef, ScanProblem::Truncated);
+                outOfEntries = true;
+                break;
             }
             DirEntry &entry = entryStore_.at(ref);
             entry.name = nameStore_.add(ctx.nameCursor, item->d_name);
             entry.parent = dirRef;
-            fillChild(entry, *item, st, parent.inCacheSubtree());
+            fillChild(entry, *item, st, dir.inCacheSubtree());
             if (error != 0) {
-                ctx.issues.record(entry, ref, DirEntry::kStatFailedFlag, error);
-                parent.flags |= DirEntry::kIncompleteSubtreeFlag;
+                ctx.problems.direct.record(entry, ref, ScanProblem::StatFailed, error);
+                dir.flags |= DirEntry::kIncompleteSubtreeFlag;
             } else if (entry.isDir()) {
+                // Never cross a filesystem boundary without a verified device.
                 if (st.dev == rootDev_) {
                     ctx.subdirBatch.push_back(ref);
                 } else {
@@ -549,18 +530,24 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
             // Pages stay put while other workers append. Only this worker links these siblings.
             *next = ref;
             next = &entry.nextSibling;
-            ++parent.childCount;
+            ++dir.childCount;
             if (entry.isDir()) {
-                ++parent.dirCount; // propagate() adds directory bytes after workers join.
+                ++dir.dirCount; // propagate() adds directory bytes after workers join.
             } else {
-                if (entry.isFile()) ++parent.fileCount;
-                parent.allocatedSize += entry.allocatedSize;
-                parent.apparentSize += apparentContribution(entry);
+                if (entry.isFile()) ++dir.fileCount;
+                dir.allocatedSize += entry.allocatedSize;
+                dir.apparentSize += apparentContribution(entry);
             }
+        }
+
+        if (outOfEntries) break;
+        if (stop_.load(std::memory_order_acquire)) {
+            if (truncated()) ctx.problems.direct.record(dir, dirRef, ScanProblem::Truncated);
+            break;
         }
     }
 
-    filesScanned_.fetch_add(parent.fileCount, std::memory_order_relaxed);
+    filesScanned_.fetch_add(dir.fileCount, std::memory_order_relaxed);
     dirsScanned_.fetch_add(1, std::memory_order_relaxed);
     close(fd);
 }

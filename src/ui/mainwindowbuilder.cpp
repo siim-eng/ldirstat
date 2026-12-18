@@ -23,6 +23,7 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <QWidget>
 
 namespace ldirstat {
@@ -159,8 +160,7 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
 
 void MainWindowBuilder::buildAnalysisWidgets(MainWindow *w) {
     w->dirListView_ = new DirListView(w);
-    w->scanErrorBar_ = new ScanErrorBar(*w->fileListHub_, w->scanner_.problems(), w->dirListView_);
-    w->dirListView_->layout()->addWidget(w->scanErrorBar_);
+    w->scanErrorBar_ = new ScanErrorBar(*w->fileListHub_, w->scanner_.problems(), w);
     w->flameGraphWidget_ = new FlameGraphWidget(w);
     w->headerTreeMapWidget_ = new HeaderTreeMapWidget(w);
     w->packedTreeMapWidget_ = new PackedTreeMapWidget(w);
@@ -187,9 +187,16 @@ void MainWindowBuilder::buildScanPollTimer(MainWindow *w) {
 }
 
 void MainWindowBuilder::buildCentralView(MainWindow *w) {
+    auto *dirPane = new QWidget(w);
+    auto *dirPaneLayout = new QVBoxLayout(dirPane);
+    dirPaneLayout->setContentsMargins(0, 0, 0, 0);
+    dirPaneLayout->setSpacing(0);
+    dirPaneLayout->addWidget(w->dirListView_, 1);
+    dirPaneLayout->addWidget(w->scanErrorBar_);
+
     auto *mainSplitter = new QSplitter(Qt::Vertical, w);
     mainSplitter->setOpaqueResize(false);
-    mainSplitter->addWidget(w->dirListView_);
+    mainSplitter->addWidget(dirPane);
     mainSplitter->addWidget(w->flameStack_);
     int totalHeight = w->height();
     mainSplitter->setSizes({totalHeight * 60 / 100, totalHeight * 40 / 100});

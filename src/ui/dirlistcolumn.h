@@ -147,8 +147,8 @@ private:
     int pctFieldWidth_ = 0;
 
     QString emptyReason_;
-    bool incomplete_ = false;
-    bool unknown_ = false;
+    bool dirIncomplete_ = false;
+    bool dirUnknown_ = false;
 
     // Footer stats.
     uint32_t footerDirs_ = 0;

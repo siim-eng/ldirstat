@@ -22,6 +22,15 @@ enum class EntryType : uint8_t {
     Other,
 };
 
+enum class ScanProblem : uint8_t {
+    None = 0,
+    StatFailed = 1,
+    OpenFailed = 2,
+    ReadFailed = 3,
+    Truncated = 4,
+    NotScanned = 5,
+};
+
 // Reference to a DirEntry in the DirEntryStore, packed as pageId << kIndexBits | index.
 // UINT32_MAX is the invalid ref, so page id kMaxPageId + 1 is never handed out.
 struct EntryRef {
@@ -49,15 +58,10 @@ inline constexpr EntryRef kNoEntry{};
 // An unscanned mount point contributes zero to both totals.
 struct DirEntry {
     static constexpr uint8_t kCacheSubtreeFlag = 0x01;
-    static constexpr uint8_t kStatFailedFlag = 0x02;
-    static constexpr uint8_t kOpenFailedFlag = 0x04;
-    static constexpr uint8_t kReadFailedFlag = 0x08;
-    static constexpr uint8_t kIncompleteSubtreeFlag = 0x10; // Strict descendants only.
-    static constexpr uint8_t kTruncatedFlag = 0x20;
-    static constexpr uint8_t kNotScannedFlag = 0x40;
-    static constexpr uint8_t kVanishedFlag = 0x80; // Temporary, unlinked before propagation.
-    static constexpr uint8_t kDirectProblemMask =
-        kStatFailedFlag | kOpenFailedFlag | kReadFailedFlag | kTruncatedFlag | kNotScannedFlag;
+    static constexpr uint8_t kIncompleteSubtreeFlag = 0x02; // Strict descendants only.
+    static constexpr uint8_t kVanishedFlag = 0x04;          // Temporary, unlinked before propagation.
+    static constexpr uint8_t kScanProblemShift = 3;
+    static constexpr uint8_t kScanProblemMask = 0x07u << kScanProblemShift; // 3-bit ScanProblem value.
 
     uint64_t allocatedSize = 0; // layout + sort key
     EntryRef firstChild;        // always invalid for non-directories
@@ -93,8 +97,13 @@ struct DirEntry {
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }
     bool isFile() const { return type == EntryType::File; }
-    bool hasDirectProblem() const { return (flags & kDirectProblemMask) != 0; }
-    bool hasIncompleteTotal() const { return (flags & (kDirectProblemMask | kIncompleteSubtreeFlag)) != 0; }
+    ScanProblem scanProblem() const { return static_cast<ScanProblem>((flags & kScanProblemMask) >> kScanProblemShift); }
+    void setScanProblem(ScanProblem problem) {
+        flags = static_cast<uint8_t>((flags & ~kScanProblemMask) | (static_cast<uint8_t>(problem) << kScanProblemShift));
+    }
+    bool hasDirectProblem() const { return scanProblem() != ScanProblem::None; }
+    bool hasIncompleteTotal() const { return hasDirectProblem() || (flags & kIncompleteSubtreeFlag) != 0; }
+    bool hasUnknownSize() const { return hasDirectProblem() && childCount == 0; }
     bool inCacheSubtree() const { return (flags & kCacheSubtreeFlag) != 0; }
     uint32_t modifiedMinutes() const { return packedModifiedMinutes; }
     void setCacheSubtree(bool enabled) {

@@ -14,11 +14,12 @@ class DirEntryStore;
 class FileListHub;
 struct ScanProblems;
 
-QString scanOperation(const DirEntry &entry);
+QString errnoMessage(int err);
+QString scanProblemLabel(const DirEntry &entry);
 QString scanReason(const DirEntry &entry);
 QString scanSummary(const DirEntryStore &store, const ScanProblems &problems);
 QString coverageWarning();
-bool unknownTotal(const DirEntry &entry);
+QString percentageCoverageNote();
 
 class ScanErrorBar : public QWidget {
 public:

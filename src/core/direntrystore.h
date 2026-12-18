@@ -153,6 +153,7 @@ private:
                 if ((*this)[child].hasIncompleteTotal()) return;
             }
             dir.flags &= static_cast<uint8_t>(~DirEntry::kIncompleteSubtreeFlag);
+            // This directory's own problem keeps every ancestor incomplete.
             if (dir.hasDirectProblem()) return;
             ref = dir.parent;
         }

@@ -22,41 +22,52 @@
 
 namespace ldirstat {
 
-bool unknownTotal(const DirEntry &entry) {
-    return entry.hasDirectProblem() && entry.childCount == 0;
+QString errnoMessage(int err) {
+    return QString::fromLocal8Bit(std::generic_category().message(err).c_str());
 }
 
 QString coverageWarning() {
     return QObject::tr("Scan incomplete. Counts and sizes cover only the entries that could be scanned.");
 }
 
-QString scanOperation(const DirEntry &entry) {
-    switch (entry.flags & DirEntry::kDirectProblemMask) {
-    case DirEntry::kStatFailedFlag: return QObject::tr("Read metadata");
-    case DirEntry::kOpenFailedFlag: return QObject::tr("Open directory");
-    case DirEntry::kReadFailedFlag: return QObject::tr("Read directory");
-    case DirEntry::kTruncatedFlag: return QObject::tr("Directory partially scanned");
-    case DirEntry::kNotScannedFlag: return QObject::tr("Directory not scanned");
-    default: return {};
+QString percentageCoverageNote() {
+    return QObject::tr("Percentages use measured bytes.");
+}
+
+QString scanProblemLabel(const DirEntry &entry) {
+    switch (entry.scanProblem()) {
+    case ScanProblem::None: return {};
+    case ScanProblem::StatFailed: return QObject::tr("Read metadata");
+    case ScanProblem::OpenFailed: return QObject::tr("Open directory");
+    case ScanProblem::ReadFailed: return QObject::tr("Read directory");
+    case ScanProblem::Truncated: return QObject::tr("Directory partially scanned");
+    case ScanProblem::NotScanned: return QObject::tr("Directory not scanned");
     }
+    return {};
 }
 
 QString scanReason(const DirEntry &entry) {
-    if (!entry.hasDirectProblem()) return {};
-    if (!entry.scanErrno) return QObject::tr("Scan entry limit reached");
-    return QString::fromLocal8Bit(std::generic_category().message(entry.scanErrno).c_str());
+    switch (entry.scanProblem()) {
+    case ScanProblem::None: return {};
+    case ScanProblem::Truncated:
+    case ScanProblem::NotScanned: return QObject::tr("Scan entry limit reached");
+    case ScanProblem::StatFailed:
+    case ScanProblem::OpenFailed:
+    case ScanProblem::ReadFailed: return errnoMessage(entry.scanErrno);
+    }
+    return {};
 }
 
 QString scanSummary(const DirEntryStore &store, const ScanProblems &problems) {
     size_t metadata = 0, unreadable = 0, partial = 0, skipped = 0;
     for (EntryRef ref : problems.refs) {
-        switch (store[ref].flags & DirEntry::kDirectProblemMask) {
-        case DirEntry::kStatFailedFlag: ++metadata; break;
-        case DirEntry::kOpenFailedFlag:
-        case DirEntry::kReadFailedFlag: ++unreadable; break;
-        case DirEntry::kTruncatedFlag: ++partial; break;
-        case DirEntry::kNotScannedFlag: ++skipped; break;
-        default: break;
+        switch (store[ref].scanProblem()) {
+        case ScanProblem::None: break;
+        case ScanProblem::StatFailed: ++metadata; break;
+        case ScanProblem::OpenFailed:
+        case ScanProblem::ReadFailed: ++unreadable; break;
+        case ScanProblem::Truncated: ++partial; break;
+        case ScanProblem::NotScanned: ++skipped; break;
         }
     }
     QStringList parts;
@@ -92,7 +103,7 @@ public:
         if (role != Qt::DisplayRole || orientation != Qt::Horizontal) return {};
         switch (section) {
         case 0: return tr("Path");
-        case 1: return tr("Operation");
+        case 1: return tr("Problem");
         case 2: return tr("Reason");
         default: return {};
         }
@@ -104,7 +115,7 @@ public:
         if (role == Qt::ToolTipRole) return entryTooltip(hub_.entries(), hub_.names(), ref);
         switch (index.column()) {
         case 0: return entryFullPath(hub_.entries(), hub_.names(), ref);
-        case 1: return scanOperation(hub_.entries()[ref]);
+        case 1: return scanProblemLabel(hub_.entries()[ref]);
         case 2: return scanReason(hub_.entries()[ref]);
         default: return {};
         }
@@ -156,7 +167,7 @@ void ScanErrorBar::refresh(bool reveal) {
         reset();
         return;
     }
-    summary_->setText(scanSummary(hub_.entries(), problems_) + tr(" Percentages use measured bytes."));
+    summary_->setText(scanSummary(hub_.entries(), problems_) + QLatin1Char(' ') + percentageCoverageNote());
     action_->setVisible(true);
     if (reveal) show();
 }
@@ -169,15 +180,18 @@ void ScanErrorBar::showDetails() {
         dialog_->activateWindow();
         return;
     }
+
     auto *dialog = new QDialog;
     dialog_ = dialog;
     hub_.trackWindow(dialog);
     dialog->setWindowTitle(tr("Scan Errors"));
     dialog->resize(860, 430);
+
     auto *layout = new QVBoxLayout(dialog);
     auto *summary = new QLabel(summary_->text(), dialog);
     summary->setWordWrap(true);
     layout->addWidget(summary);
+
     auto *table = new QTableView(dialog);
     auto *model = new ScanErrorModel(hub_, problems_, table);
     table->setModel(model);
@@ -189,17 +203,20 @@ void ScanErrorBar::showDetails() {
     table->setColumnWidth(1, 200);
     table->setColumnWidth(2, 220);
     layout->addWidget(table);
+
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     auto *reveal = buttons->addButton(tr("Show in Main Window"), QDialogButtonBox::ActionRole);
     reveal->setDefault(true);
     reveal->setEnabled(model->rowCount() > 0);
     layout->addWidget(buttons);
+
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(table, &QTableView::clicked, model, &ScanErrorModel::reveal);
     connect(reveal, &QPushButton::clicked, table, [table, model] { model->reveal(table->currentIndex()); });
     // The hub closes windows before mutating the stores. Detach synchronously
     // because Qt may defer destruction of this top-level dialog.
     connect(dialog, &QDialog::finished, table, [table] { table->setModel(nullptr); });
+
     if (model->rowCount() > 0) table->setCurrentIndex(model->index(0, 0));
     table->setFocus();
     dialog->show();

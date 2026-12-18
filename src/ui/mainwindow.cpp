@@ -43,7 +43,6 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <system_error>
 
 namespace ldirstat {
 
@@ -291,7 +290,7 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         entryStore_.remove(ref);
     }
     scanner_.pruneProblems(currentRoot_);
-    scanErrorBar_->refresh(false);
+    scanErrorBar_->refresh(/*reveal=*/false);
 
     if (currentEntryRemoved) setCurrentEntry(kNoEntry);
 
@@ -652,10 +651,7 @@ void MainWindow::startScan(const QString &path) {
     updateEntryActions();
     updateBreadcrumbPath();
 
-    fileListHub_->closeAll();
-    scanner_.clearProblems();
-    entryStore_.clear();
-    nameStore_.clear();
+    clearScanData();
     if (graphTypeStack_) {
         for (int i = 0; i < graphTypeStack_->count(); ++i) {
             auto *widget = qobject_cast<GraphWidget *>(graphTypeStack_->widget(i));
@@ -679,6 +675,13 @@ void MainWindow::startScan(const QString &path) {
         emit scanComplete(root);
     });
     scanThread_->start();
+}
+
+void MainWindow::clearScanData() {
+    fileListHub_->closeAll();
+    scanner_.clearProblems();
+    entryStore_.clear();
+    nameStore_.clear();
 }
 
 void MainWindow::scanDirectory(const QString &path) {
@@ -765,8 +768,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     const auto rootFailure = [this](const QString &path) {
-        const auto reason = std::generic_category().message(scanner_.rootError());
-        return tr("Unable to scan \"%1\".\n\n%2").arg(path, QString::fromLocal8Bit(reason.c_str()));
+        return tr("Unable to scan \"%1\".\n\n%2").arg(path, errnoMessage(scanner_.rootError()));
     };
     if (activeScanMode_ == ScanMode::ContinueMountPoint) {
         const EntryRef continuedMount = pendingContinueMount_;
@@ -809,10 +811,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (scanner_.stopped()) {
-        fileListHub_->closeAll();
-        scanner_.clearProblems();
-        entryStore_.clear();
-        nameStore_.clear();
+        clearScanData();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
@@ -830,10 +829,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (!root.valid()) {
-        fileListHub_->closeAll();
-        scanner_.clearProblems();
-        entryStore_.clear();
-        nameStore_.clear();
+        clearScanData();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);

@@ -129,13 +129,13 @@ QVariant FileListModel::fileData(uint32_t fileRow, int column, int role) const {
             return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
         }
         case FolderColumn: return QString::fromStdString(folderPathUtf8(fileRow));
-        case SizeColumn: return unknownTotal(entry) ? QStringLiteral("?") : formatSizePrecise(entry.allocatedSize);
+        case SizeColumn: return entry.hasUnknownSize() ? QStringLiteral("?") : formatSizePrecise(entry.allocatedSize);
         // The scanner fills mtime and links only for regular files.
         case ModifiedColumn:
             if (!entry.isFile() || entry.modifiedMinutes() == 0) return {};
             return formatModifiedMinutes(entry.modifiedMinutes());
         case LinksColumn:
-            if (!entry.isFile() || unknownTotal(entry)) return {};
+            if (!entry.isFile() || entry.hasDirectProblem()) return {};
             return QString::number(entry.hardLinks);
         // mode 0: the entry could not be stat'ed, so uid and gid are not known either.
         case OwnerColumn: return entry.mode == 0 ? QVariant() : ownerName(entry.uid);

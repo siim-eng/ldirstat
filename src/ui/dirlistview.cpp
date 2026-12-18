@@ -2,7 +2,6 @@
 #include "dirlistcolumn.h"
 
 #include <QApplication>
-#include <QEvent>
 #include <QFocusEvent>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -34,7 +33,6 @@ DirListView::DirListView(QWidget *parent)
     columnsLayout_->addStretch();
 
     scrollArea_->setWidget(scrollContent_);
-    scrollArea_->viewport()->installEventFilter(this);
 
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -226,11 +224,6 @@ void DirListView::selectEntry(EntryRef ref) {
         emit entrySelected(kNoEntry);
         emit directorySelected(columns_[0]->dirRef());
     }
-}
-
-bool DirListView::eventFilter(QObject *watched, QEvent *event) {
-    if (watched == scrollArea_->viewport() && event->type() == QEvent::Resize) syncColumnHeights();
-    return QWidget::eventFilter(watched, event);
 }
 
 void DirListView::keyPressEvent(QKeyEvent *event) {

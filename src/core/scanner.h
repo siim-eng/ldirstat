@@ -30,9 +30,9 @@ public:
     void revertContinueScan(EntryRef root);
 
     // Published problems are stable between scans. Prune after a batch of removals.
-    const ScanProblems &problems() const { return problems_; }
-    void pruneProblems(EntryRef root) { problems_.prune(entryStore_, root); }
-    void clearProblems() { problems_ = {}; }
+    const ScanProblems &problems() const { return publishedProblems_; }
+    void pruneProblems(EntryRef root) { publishedProblems_.prune(entryStore_, root); }
+    void clearProblems() { publishedProblems_ = {}; }
     int rootError() const { return rootError_; }
 
     // Signals all workers to stop. Can be called from any thread.
@@ -47,8 +47,8 @@ public:
     uint64_t dirsScanned() const { return dirsScanned_.load(std::memory_order_relaxed); }
 
     // Single-threaded post-scan pass. Propagates fileCount, dirCount,
-    // size from child directories up to their parents.
-    void propagate(EntryRef root, bool includeAncestors = true);
+    // size from child directories up to their parents within the scanned subtree.
+    void propagate(EntryRef root);
 
     // Sort each directory's children by allocatedSize (descending, stable for ties).
     // Workers each take one pre-assigned slice from the current-pass tree snapshot.
@@ -62,12 +62,13 @@ private:
 
     // Per-worker scratch state, reused for every directory the worker scans.
     struct WorkerCtx {
-        WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerIssues);
+        WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerProblems);
 
-        WorkerProblems &issues;
+        WorkerProblems &problems;
 
         std::vector<char> getdentsBuf;
         std::vector<EntryRef> subdirBatch;
+        std::vector<EntryRef> pathChain;
         std::vector<char> pathBuf;
         DirEntryStore::AppendCursor entryCursor;
         NameStore::AppendCursor nameCursor;
@@ -77,9 +78,10 @@ private:
                         int workerCount,
                         std::vector<DirEntryStore::AppendCursor> entryCursors,
                         std::vector<NameStore::AppendCursor> nameCursors);
+    void finalizeScan(EntryRef root, std::vector<WorkerProblems> &workerProblems);
     void workerLoop(WorkerCtx &ctx);
     void scanDir(EntryRef dirRef, WorkerCtx &ctx);
-    void buildPath(EntryRef ref, std::vector<char> &pathBuf);
+    void buildPath(EntryRef ref, std::vector<EntryRef> &chain, std::vector<char> &pathBuf);
     void resetRuntimeState();
     void stopTruncated();
     void sortDirectoryChildren(EntryRef dirRef, std::vector<SortEntry> &scratch);
@@ -87,8 +89,11 @@ private:
     DirEntryStore &entryStore_;
     NameStore &nameStore_;
 
-    ScanProblems problems_;
+    // Errors in the displayed tree. A new full scan clears them; a continuation preserves them until commit.
+    ScanProblems publishedProblems_;
+    // Errors from the in-flight scan. Published on full-scan success; merged on continuation commit or discarded on revert.
     ScanProblems pendingProblems_;
+    // Snapshot of the original mount point, restored if continuation fails or is cancelled.
     DirEntry savedMount_{};
     int rootError_ = 0;
     dev_t rootDev_ = 0;
