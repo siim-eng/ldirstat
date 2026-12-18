@@ -291,7 +291,7 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         entryStore_.remove(ref);
     }
     scanner_.pruneProblems(currentRoot_);
-    scanErrorBar_->refresh();
+    scanErrorBar_->refresh(false);
 
     if (currentEntryRemoved) setCurrentEntry(kNoEntry);
 

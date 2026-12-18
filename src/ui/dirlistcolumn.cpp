@@ -82,6 +82,7 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
                              const NameStore &names,
                              EntryRef dirRef,
                              uint64_t rootSize,
+                             bool rootIncomplete,
                              const ThemeColors &themeColors,
                              int columnWidth,
                              QWidget *parent)
@@ -90,6 +91,7 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
       names_(names),
       dirRef_(dirRef),
       rootSize_(rootSize),
+      rootIncomplete_(rootIncomplete),
       themeColors_(themeColors),
       pathHighlightColor_(makePathHighlightColor(palette(), themeColors_)) {
     setFixedWidth(columnWidth);
@@ -503,7 +505,7 @@ bool DirListColumn::event(QEvent *event) {
         return true;
     }
     QString tip = entryTooltip(store_, names_, children_[childIndex].ref);
-    if (incomplete_) tip += '\n' + tr("Percentages use the measured scan size.");
+    if (rootIncomplete_) tip += '\n' + tr("Percentages use the measured scan size.");
     QToolTip::showText(help->globalPos(), tip, this);
     return true;
 }
@@ -686,11 +688,16 @@ void DirListColumn::updateScrollBar() {
 }
 
 void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
+    if (rowsRect.height() <= 0) return;
     if (!emptyReason_.isEmpty()) {
+        painter.save();
+        painter.setClipRect(rowsRect);
+        painter.setPen(palette().color(QPalette::Text));
         painter.drawText(rowsRect.adjusted(kLeftPadding, kPadding, -kPadding, 0), Qt::AlignTop | Qt::TextWordWrap, emptyReason_);
+        painter.restore();
         return;
     }
-    if (visibleRows_.empty() || rowsRect.height() <= 0) return;
+    if (visibleRows_.empty()) return;
 
     painter.save();
     painter.setClipRect(rowsRect);

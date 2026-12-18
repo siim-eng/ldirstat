@@ -10,6 +10,7 @@
 
 class QScrollArea;
 class QHBoxLayout;
+class QEvent;
 class QFocusEvent;
 class QKeyEvent;
 class QMenu;
@@ -32,6 +33,7 @@ public:
     void selectEntry(EntryRef ref);
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void focusInEvent(QFocusEvent *event) override;
     void focusOutEvent(QFocusEvent *event) override;
@@ -67,6 +69,7 @@ private:
     const DirEntryStore *store_ = nullptr;
     const NameStore *names_ = nullptr;
     uint64_t rootSize_ = 0;
+    bool rootIncomplete_ = false;
     ThemeColors themeColors_;
 
     QScrollArea *scrollArea_;

@@ -26,7 +26,7 @@ public:
 
     QAction *action() const { return action_; }
     void reset();
-    void refresh();
+    void refresh(bool reveal = true);
 
 private:
     void showDetails();

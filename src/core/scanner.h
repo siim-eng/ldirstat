@@ -38,7 +38,7 @@ public:
     // Signals all workers to stop. Can be called from any thread.
     void stop();
 
-    bool stopped() const { return stop_.load(std::memory_order_relaxed); }
+    bool stopped() const { return stop_.load(std::memory_order_acquire); }
     // True when the last scan() or continueScan() ran out of entry pages (DirEntryStore::kMaxPages
     // or ENOMEM). The tree holds what was scanned up to then, with consistent totals; it is not
     // reported as stopped().

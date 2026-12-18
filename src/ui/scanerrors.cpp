@@ -152,14 +152,14 @@ void ScanErrorBar::reset() {
     hide();
 }
 
-void ScanErrorBar::refresh() {
+void ScanErrorBar::refresh(bool reveal) {
     if (problems_.complete && problems_.refs.empty()) {
         reset();
         return;
     }
     summary_->setText(scanSummary(hub_.entries(), problems_) + tr(" Percentages use measured bytes."));
     action_->setVisible(true);
-    show();
+    if (reveal) show();
 }
 
 void ScanErrorBar::showDetails() {

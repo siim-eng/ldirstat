@@ -25,6 +25,7 @@ public:
                            const NameStore &names,
                            EntryRef dirRef,
                            uint64_t rootSize,
+                           bool rootIncomplete,
                            const ThemeColors &themeColors,
                            int columnWidth,
                            QWidget *parent = nullptr);
@@ -122,6 +123,7 @@ private:
     const NameStore &names_;
     EntryRef dirRef_;
     uint64_t rootSize_;
+    bool rootIncomplete_ = false;
     ThemeColors themeColors_;
     std::vector<ChildEntry> children_;
     std::vector<int> visibleRows_;

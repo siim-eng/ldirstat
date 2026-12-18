@@ -2,6 +2,7 @@
 #include "dirlistcolumn.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QFocusEvent>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -33,6 +34,7 @@ DirListView::DirListView(QWidget *parent)
     columnsLayout_->addStretch();
 
     scrollArea_->setWidget(scrollContent_);
+    scrollArea_->viewport()->installEventFilter(this);
 
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -152,6 +154,7 @@ void DirListView::setRoot(const DirEntryStore &store, const NameStore &names, En
     store_ = &store;
     names_ = &names;
     rootSize_ = store[root].allocatedSize;
+    rootIncomplete_ = store[root].hasIncompleteTotal();
 
     suppressColumnFocusChanges_ = true;
     truncateColumnsAfter(-1);
@@ -178,6 +181,7 @@ void DirListView::selectEntry(EntryRef ref) {
     if (path.empty()) return;
 
     rootSize_ = (*store_)[path.front()].allocatedSize;
+    rootIncomplete_ = (*store_)[path.front()].hasIncompleteTotal();
 
     suppressColumnFocusChanges_ = true;
     truncateColumnsAfter(-1);
@@ -222,6 +226,11 @@ void DirListView::selectEntry(EntryRef ref) {
         emit entrySelected(kNoEntry);
         emit directorySelected(columns_[0]->dirRef());
     }
+}
+
+bool DirListView::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == scrollArea_->viewport() && event->type() == QEvent::Resize) syncColumnHeights();
+    return QWidget::eventFilter(watched, event);
 }
 
 void DirListView::keyPressEvent(QKeyEvent *event) {
@@ -322,7 +331,8 @@ void DirListView::applyFocusInColumn(int columnIndex, int rowIndex, Qt::Keyboard
 }
 
 void DirListView::addColumn(EntryRef dirRef) {
-    auto *col = new DirListColumn(*store_, *names_, dirRef, rootSize_, themeColors_, columnWidth_, scrollContent_);
+    auto *col =
+        new DirListColumn(*store_, *names_, dirRef, rootSize_, rootIncomplete_, themeColors_, columnWidth_, scrollContent_);
 
     const int insertIndex = columnsLayout_->count() - 1;
     columnsLayout_->insertWidget(insertIndex, col);

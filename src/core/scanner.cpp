@@ -282,7 +282,7 @@ void Scanner::stop() {
 
 void Scanner::stopTruncated() {
     truncated_.store(true, std::memory_order_relaxed);
-    stop_.store(true, std::memory_order_relaxed);
+    stop_.store(true, std::memory_order_release);
     queue_.wakeAll();
 }
 
@@ -503,7 +503,7 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     EntryRef *next = &parent.firstChild;
     bool started = false;
     for (;;) {
-        if (stop_.load(std::memory_order_relaxed)) {
+        if (stop_.load(std::memory_order_acquire)) {
             if (truncated()) ctx.issues.record(parent, dirRef, started ? DirEntry::kTruncatedFlag : DirEntry::kNotScannedFlag);
             break;
         }
