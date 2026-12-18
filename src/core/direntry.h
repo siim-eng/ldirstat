@@ -48,7 +48,16 @@ inline constexpr EntryRef kNoEntry{};
 // apparentContribution(child) to its own apparent size.
 // An unscanned mount point contributes zero to both totals.
 struct DirEntry {
-    static constexpr uint8_t kCacheSubtreeFlag = 0x1;
+    static constexpr uint8_t kCacheSubtreeFlag = 0x01;
+    static constexpr uint8_t kStatFailedFlag = 0x02;
+    static constexpr uint8_t kOpenFailedFlag = 0x04;
+    static constexpr uint8_t kReadFailedFlag = 0x08;
+    static constexpr uint8_t kIncompleteSubtreeFlag = 0x10; // Strict descendants only.
+    static constexpr uint8_t kTruncatedFlag = 0x20;
+    static constexpr uint8_t kNotScannedFlag = 0x40;
+    static constexpr uint8_t kVanishedFlag = 0x80; // Temporary, unlinked before propagation.
+    static constexpr uint8_t kDirectProblemMask =
+        kStatFailedFlag | kOpenFailedFlag | kReadFailedFlag | kTruncatedFlag | kNotScannedFlag;
 
     uint64_t allocatedSize = 0; // layout + sort key
     EntryRef firstChild;        // always invalid for non-directories
@@ -73,7 +82,7 @@ struct DirEntry {
     };
 
     FileType fileType{}; // FileType::Unknown for everything but regular files
-    uint16_t reserved = 0;
+    uint16_t scanErrno = 0;
 
     // Name (page_id + offset + length into NameStore).
     NameRef name;
@@ -84,6 +93,8 @@ struct DirEntry {
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }
     bool isFile() const { return type == EntryType::File; }
+    bool hasDirectProblem() const { return (flags & kDirectProblemMask) != 0; }
+    bool hasIncompleteTotal() const { return (flags & (kDirectProblemMask | kIncompleteSubtreeFlag)) != 0; }
     bool inCacheSubtree() const { return (flags & kCacheSubtreeFlag) != 0; }
     uint32_t modifiedMinutes() const { return packedModifiedMinutes; }
     void setCacheSubtree(bool enabled) {
@@ -123,7 +134,7 @@ static_assert(offsetof(DirEntry, parent) == 32);
 static_assert(offsetof(DirEntry, fileCount) == 36 && offsetof(DirEntry, packedModifiedMinutes) == 36);
 static_assert(offsetof(DirEntry, dirCount) == 40 && offsetof(DirEntry, hardLinks) == 40);
 static_assert(offsetof(DirEntry, fileType) == 44);
-static_assert(offsetof(DirEntry, reserved) == 46);
+static_assert(offsetof(DirEntry, scanErrno) == 46);
 static_assert(offsetof(DirEntry, name) == 48);
 static_assert(offsetof(DirEntry, uid) == 56);
 static_assert(offsetof(DirEntry, gid) == 60);

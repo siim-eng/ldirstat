@@ -9,6 +9,7 @@
 #include "direntrystore.h"
 #include "dirworkqueue.h"
 #include "namestore.h"
+#include "scanproblems.h"
 
 namespace ldirstat {
 
@@ -27,6 +28,12 @@ public:
     bool continueScan(EntryRef root, int workerCount);
     void commitContinueScan(EntryRef root);
     void revertContinueScan(EntryRef root);
+
+    // Published problems are stable between scans. Prune after a batch of removals.
+    const ScanProblems &problems() const { return problems_; }
+    void pruneProblems(EntryRef root) { problems_.prune(entryStore_, root); }
+    void clearProblems() { problems_ = {}; }
+    int rootError() const { return rootError_; }
 
     // Signals all workers to stop. Can be called from any thread.
     void stop();
@@ -55,7 +62,9 @@ private:
 
     // Per-worker scratch state, reused for every directory the worker scans.
     struct WorkerCtx {
-        WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names);
+        WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerIssues);
+
+        WorkerProblems &issues;
 
         std::vector<char> getdentsBuf;
         std::vector<EntryRef> subdirBatch;
@@ -78,6 +87,10 @@ private:
     DirEntryStore &entryStore_;
     NameStore &nameStore_;
 
+    ScanProblems problems_;
+    ScanProblems pendingProblems_;
+    DirEntry savedMount_{};
+    int rootError_ = 0;
     dev_t rootDev_ = 0;
     EntryRef scanRoot_ = kNoEntry;
 

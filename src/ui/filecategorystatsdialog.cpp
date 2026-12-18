@@ -108,6 +108,7 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
     pathLabel->setWordWrap(true);
     pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(pathLabel);
+    if (store[dirRef].hasIncompleteTotal()) layout->addWidget(new QLabel(coverageWarning(), this));
 
     auto *summaryLabel = new QLabel(tr("Breakdown for the current directory and all subdirectories."), this);
     summaryLabel->setWordWrap(true);

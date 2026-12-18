@@ -113,3 +113,23 @@ TEST_CASE("concurrent workers visit every directory exactly once and then stop")
         wrong += count.load() == 1 ? 0 : 1;
     CHECK(wrong == 0);
 }
+
+TEST_CASE("draining a stopped queue skips consumed items and includes late finish batches") {
+    std::atomic<bool> stop{false};
+    ldirstat::DirWorkQueue queue(stop);
+    queue.reset(ref(0));
+    REQUIRE(queue.take().has_value());
+    queue.finish({ref(1), ref(2), ref(3), ref(4), ref(5)});
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(queue.take().has_value());
+        if (i < 3) queue.finish({});
+    }
+    stop = true;
+    queue.finish({ref(6)});
+    CHECK(queue.drainPending() == std::vector{ref(5), ref(6)});
+    CHECK(queue.drainPending().empty());
+    stop = false;
+    queue.reset(ref(7));
+    CHECK(queue.take() == ref(7));
+    queue.finish({});
+}

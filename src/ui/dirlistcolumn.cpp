@@ -16,6 +16,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <string_view>
 
@@ -40,8 +41,10 @@ QString formatSize(uint64_t bytes) {
     const double mb = bytes / (1024.0 * 1024.0);
     if (mb < 1024.0) return formatUnit(mb, "MB");
 
-    const double gb = bytes / (1024.0 * 1024.0 * 1024.0);
-    return formatUnit(gb, "GB");
+    // Keep even very large lower bounds from rounding up in a double.
+    constexpr uint64_t gb = 1024ULL * 1024 * 1024;
+    if (bytes >= 10 * gb) return QString::number(bytes / gb) + QStringLiteral(" GB");
+    return formatUnit(static_cast<double>(bytes) / gb, "GB");
 }
 
 QString formatPercent(uint64_t entrySize, uint64_t rootSize) {
@@ -130,7 +133,6 @@ DirListColumn::DirListColumn(const DirEntryStore &store,
     connect(filterEdit_, &QLineEdit::textChanged, this, [this]() { filterTimer_->start(); });
 
     QFontMetrics fm(font());
-    sizeFieldWidth_ = fm.horizontalAdvance("9999 MB");
     pctFieldWidth_ = fm.horizontalAdvance("100%");
 
     buildChildList();
@@ -154,6 +156,12 @@ bool DirListColumn::eventFilter(QObject *watched, QEvent *event) {
 void DirListColumn::buildChildList() {
     const DirEntry &dir = store_[dirRef_];
 
+    incomplete_ = dir.hasIncompleteTotal();
+    sizeFieldWidth_ = fontMetrics().horizontalAdvance(incomplete_ ? QStringLiteral("≥9999 MB") : QStringLiteral("9999 MB"));
+    unknown_ = unknownTotal(dir);
+    emptyReason_ = unknown_ ? scanOperation(dir) + QStringLiteral("\n") + scanReason(dir) : QString();
+    if (dir.flags & DirEntry::kStatFailedFlag) emptyReason_ += tr("\nDirectory contents unknown.");
+
     children_.clear();
     children_.reserve(dir.childCount);
 
@@ -165,7 +173,14 @@ void DirListColumn::buildChildList() {
         ChildEntry ce;
         ce.ref = childRef;
         ce.sizeStr = child.isMountPoint() ? tr("mnt") : formatSize(child.allocatedSize);
-        ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        if (unknownTotal(child))
+            ce.sizeStr = QStringLiteral("?");
+        else {
+            if (child.hasIncompleteTotal()) ce.sizeStr.prepend(QStringLiteral("≥"));
+            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
+        }
+        ce.problem = child.hasDirectProblem();
+        ce.denied = child.scanErrno == EACCES || child.scanErrno == EPERM;
         ce.name = QString::fromUtf8(sv.data(), static_cast<int>(sv.size()));
         ce.isDir = child.isDir();
         ce.isMountPoint = child.isMountPoint();
@@ -222,6 +237,8 @@ void DirListColumn::rebuildVisibleRows() {
 }
 
 void DirListColumn::applyFilter() {
+    // A delayed filter can fire after a rescan has started replacing the stores.
+    if (!isEnabled()) return;
     const EntryRef previousFocus = focusedRef();
     appliedFilterUtf8_ = filterEdit_->text().toUtf8();
 
@@ -476,7 +493,7 @@ void DirListColumn::paintEvent(QPaintEvent * /*event*/) {
 
 // Row tooltips expose details for entries too small to appear in the graph.
 bool DirListColumn::event(QEvent *event) {
-    if (event->type() != QEvent::ToolTip) return QWidget::event(event);
+    if (!isEnabled() || event->type() != QEvent::ToolTip) return QWidget::event(event);
 
     const auto *help = static_cast<QHelpEvent *>(event);
     const int childIndex = childIndexAtRow(hitTestRow(help->pos()));
@@ -485,7 +502,9 @@ bool DirListColumn::event(QEvent *event) {
         event->ignore();
         return true;
     }
-    QToolTip::showText(help->globalPos(), entryTooltip(store_, names_, children_[childIndex].ref), this);
+    QString tip = entryTooltip(store_, names_, children_[childIndex].ref);
+    if (incomplete_) tip += '\n' + tr("Percentages use the measured scan size.");
+    QToolTip::showText(help->globalPos(), tip, this);
     return true;
 }
 
@@ -667,6 +686,10 @@ void DirListColumn::updateScrollBar() {
 }
 
 void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
+    if (!emptyReason_.isEmpty()) {
+        painter.drawText(rowsRect.adjusted(kLeftPadding, kPadding, -kPadding, 0), Qt::AlignTop | Qt::TextWordWrap, emptyReason_);
+        return;
+    }
     if (visibleRows_.empty() || rowsRect.height() <= 0) return;
 
     painter.save();
@@ -710,6 +733,22 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
         x += pctFieldWidth_ + kPadding;
 
         painter.setPen(textColor);
+        if (child.problem) {
+            if (!selected) painter.setPen(pal.color(QPalette::Link));
+            if (child.denied) {
+                // A padlock remains legible even with no desktop icon theme.
+                painter.save();
+                painter.translate(x, rowY + 3);
+                painter.setPen(QPen(painter.pen().color(), 1.6));
+                painter.drawRoundedRect(QRectF(5, 1, 6, 9), 3, 3);
+                painter.setBrush(painter.pen().color());
+                painter.drawRoundedRect(QRectF(3, 7, 10, 7), 1, 1);
+                painter.restore();
+            } else {
+                style()->standardIcon(QStyle::SP_MessageBoxWarning).paint(&painter, x, rowY + 3, 16, 16);
+            }
+            x += 16 + kPadding;
+        }
         const int nameAvail = std::max(0, rowsRect.width() - x - (child.isDir ? arrowSpace : 0) - kPadding);
         const QString elidedName = fm.elidedText(child.name, Qt::ElideRight, nameAvail);
         painter.drawText(x, rowY, nameAvail, kRowHeight, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
@@ -745,7 +784,10 @@ void DirListColumn::paintFooter(QPainter &painter, const QRect &footerRect) {
     painter.drawLine(0, footerRect.y(), footerRect.width(), footerRect.y());
 
     painter.setPen(pal.text().color());
-    const QString footerText = QString("%1, %2 dirs, %3 files").arg(formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
+    const QString prefix = incomplete_ ? QStringLiteral("≥") : QString();
+    const QString footerText =
+        unknown_ ? tr("? size, ? dirs, ? files")
+                 : tr("%1%2, %1%3 dirs, %1%4 files").arg(prefix, formatSize(footerBytes_)).arg(footerDirs_).arg(footerFiles_);
     painter.drawText(kLeftPadding,
                      footerRect.y(),
                      footerRect.width() - kLeftPadding - kPadding,

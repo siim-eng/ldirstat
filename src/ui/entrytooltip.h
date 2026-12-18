@@ -17,6 +17,7 @@
 #include "direntrystore.h"
 #include "filecategorizer.h"
 #include "namestore.h"
+#include "scanerrors.h"
 
 namespace ldirstat {
 
@@ -117,13 +118,24 @@ inline QString groupName(uint32_t gid) {
 inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
     const DirEntry &entry = store[ref];
     QString tip = entryFullPath(store, names, ref);
-    tip += '\n' + QStringLiteral("Size on disk: ") + formatSizePrecise(entry.allocatedSize);
+    if (entry.hasDirectProblem()) tip += '\n' + scanOperation(entry) + QStringLiteral(" — ") + scanReason(entry);
+    if ((entry.flags & DirEntry::kIncompleteSubtreeFlag) != 0)
+        tip += '\n' + QObject::tr("Some descendant entries could not be scanned.");
+    const bool unknown = unknownTotal(entry);
+    const auto size = [&](uint64_t bytes) {
+        if (unknown) return QStringLiteral("?");
+        if (entry.hasIncompleteTotal()) return QObject::tr("≥%1 bytes").arg(bytes);
+        return formatSizePrecise(bytes);
+    };
+    tip += '\n' + QStringLiteral("Size on disk: ") + size(entry.allocatedSize);
+    if (unknown && entry.isDir() && entry.mode != 0)
+        tip += '\n' + QObject::tr("Directory itself uses %1").arg(formatSizePrecise(entry.allocatedSize));
     if (entry.isFile() && entry.hardLinks > 1) {
         // The share is rounded down, so the full allocation is approximate.
         tip += QStringLiteral(" (share of \u2248") + formatSizePrecise(entry.allocatedSize * entry.hardLinks)
                + QStringLiteral(" across ") + QString::number(entry.hardLinks) + QStringLiteral(" hard links)");
     }
-    tip += '\n' + QStringLiteral("Apparent size: ") + formatSizePrecise(entry.apparentSize);
+    tip += '\n' + QStringLiteral("Apparent size: ") + size(entry.apparentSize);
     if (entry.mode != 0) {
         tip += '\n' + QStringLiteral("Permissions: ") + formatPermissions(entry.mode);
         tip += '\n' + QStringLiteral("Owner: ") + ownerName(entry.uid) + ':' + groupName(entry.gid);
@@ -136,7 +148,10 @@ inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, 
         }
     }
     if (entry.isDir()) {
-        tip += '\n' + QString::number(entry.dirCount) + " dirs, " + QString::number(entry.fileCount) + " files";
+        const QString prefix = entry.hasIncompleteTotal() ? QStringLiteral("≥") : QString();
+        tip += '\n'
+               + (unknown ? QObject::tr("? dirs, ? files")
+                          : QObject::tr("%1%2 dirs, %1%3 files").arg(prefix).arg(entry.dirCount).arg(entry.fileCount));
     }
     return tip;
 }

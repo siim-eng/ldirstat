@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
@@ -52,6 +53,17 @@ public:
         --inProgress_;
         // Even an empty batch can complete the scan and release all waiters.
         cv_.notify_all();
+    }
+
+    // After all workers join, take the unclaimed suffix, including final finish() batches.
+    std::vector<EntryRef> drainPending() {
+        std::lock_guard lock(mutex_);
+        assert(inProgress_ == 0);
+        std::vector<EntryRef> remaining;
+        remaining.swap(pending_);
+        remaining.erase(remaining.begin(), remaining.begin() + static_cast<std::ptrdiff_t>(next_));
+        next_ = 0;
+        return remaining;
     }
 
     // Call after setting the stop flag. A worker that misses this wakeup can

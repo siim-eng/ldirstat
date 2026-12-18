@@ -6,6 +6,7 @@
 #include "headertreemapwidget.h"
 #include "iconutil.h"
 #include "packedtreemapwidget.h"
+#include "scanerrors.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
 
@@ -158,6 +159,8 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
 
 void MainWindowBuilder::buildAnalysisWidgets(MainWindow *w) {
     w->dirListView_ = new DirListView(w);
+    w->scanErrorBar_ = new ScanErrorBar(*w->fileListHub_, w->scanner_.problems(), w->dirListView_);
+    w->dirListView_->layout()->addWidget(w->scanErrorBar_);
     w->flameGraphWidget_ = new FlameGraphWidget(w);
     w->headerTreeMapWidget_ = new HeaderTreeMapWidget(w);
     w->packedTreeMapWidget_ = new PackedTreeMapWidget(w);
@@ -235,6 +238,7 @@ void MainWindowBuilder::buildHelpMenu(MainWindow *w) {
     helpButton->setFocusPolicy(Qt::NoFocus);
 
     auto *helpMenu = new QMenu(helpButton);
+    helpMenu->addAction(w->scanErrorBar_->action());
     const QAction *helpAction = helpMenu->addAction(MainWindow::tr("Help"));
     QObject::connect(helpAction, &QAction::triggered, w, &MainWindow::openHelpPage);
 

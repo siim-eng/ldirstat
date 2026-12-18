@@ -1,6 +1,7 @@
 #include "scanner.h"
 
 #include "filecategorizer.h"
+#include "scanio.h"
 
 #include <algorithm>
 #include <cassert>
@@ -8,12 +9,8 @@
 #include <cstddef>
 #include <cstring>
 #include <dirent.h>
-#include <fcntl.h>
 #include <limits>
-#include <linux/stat.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
-#include <sys/sysmacros.h>
 #include <thread>
 #include <unistd.h>
 
@@ -21,13 +18,7 @@ namespace ldirstat {
 
 namespace {
 
-struct linux_dirent64 {
-    uint64_t d_ino;
-    int64_t d_off;
-    uint16_t d_reclen;
-    uint8_t d_type;
-    char d_name[];
-};
+using scanio::EntryStat;
 
 constexpr size_t kGetdentsBufSize = 32768;
 constexpr size_t kInitialPathBufSize = 4096;
@@ -40,54 +31,38 @@ bool isExecutableByMode(mode_t mode) {
     return S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
 }
 
-// Metadata the scanner needs per entry, filled by a single statx() call where available.
-struct EntryStat {
-    uint64_t size;
-    uint64_t blocks;
-    dev_t dev;
-    mode_t mode;
-    nlink_t nlink;
-    uid_t uid;
-    gid_t gid;
-    int64_t mtimeSeconds;
-    int64_t btimeSeconds; // 0 when the filesystem doesn't report birth time
-};
-
-bool statEntryFallback(int dirFd, const char *name, EntryStat &out) {
-    struct stat st{};
-    if (fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
-    out.size = static_cast<uint64_t>(st.st_size);
-    out.blocks = static_cast<uint64_t>(st.st_blocks);
-    out.dev = st.st_dev;
-    out.mode = st.st_mode;
-    out.nlink = st.st_nlink;
-    out.uid = st.st_uid;
-    out.gid = st.st_gid;
-    out.mtimeSeconds = static_cast<int64_t>(st.st_mtim.tv_sec);
-    out.btimeSeconds = 0;
-    return true;
+template<typename Operation> auto retryInterrupted(const std::atomic<bool> &stop, Operation operation) {
+    int retries = 2;
+    auto result = operation();
+    while (result < 0 && errno == EINTR && retries > 0 && !stop.load(std::memory_order_relaxed)) {
+        --retries;
+        result = operation();
+    }
+    return result;
 }
 
-bool statEntry(int dirFd, const char *name, EntryStat &out) {
-#ifdef SYS_statx
-    // AT_NO_AUTOMOUNT matches fstatat(), which the kernel always runs without triggering automounts.
-    struct statx stx{};
-    if (syscall(SYS_statx, dirFd, name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, STATX_BASIC_STATS | STATX_BTIME, &stx) == 0) {
-        out.size = stx.stx_size;
-        out.blocks = stx.stx_blocks;
-        out.dev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
-        out.mode = stx.stx_mode;
-        out.nlink = stx.stx_nlink;
-        out.uid = stx.stx_uid;
-        out.gid = stx.stx_gid;
-        out.mtimeSeconds = stx.stx_mtime.tv_sec;
-        out.btimeSeconds = (stx.stx_mask & STATX_BTIME) != 0 ? stx.stx_btime.tv_sec : 0;
-        return true;
-    }
-    // statx missing (kernel < 4.11) or blocked by a seccomp filter: use the classic call.
-    if (errno != ENOSYS && errno != EPERM) return false;
-#endif
-    return statEntryFallback(dirFd, name, out);
+int lookupChild(int fd, const char *name, EntryStat &st, const std::atomic<bool> &stop) {
+    // A blocked or unsupported statx switches to fstatat once. Interruption
+    // retries share one budget across both calls.
+    bool fallback = false;
+    const int result = retryInterrupted(stop, [&] {
+        int rc = scanio::statEntry(fd, name, st, fallback);
+        if (rc < 0 && !fallback && (errno == ENOSYS || errno == EPERM)) {
+            fallback = true;
+            rc = scanio::statEntry(fd, name, st, true);
+        }
+        return rc;
+    });
+    return result < 0 ? errno : 0;
+}
+
+int checkRoot(const char *path, struct stat &st, const std::atomic<bool> &stop) {
+    if (retryInterrupted(stop, [&] { return stat(path, &st); }) < 0) return errno;
+    if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+    const int fd = retryInterrupted(stop, [&] { return scanio::openDirectory(path); });
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
 }
 
 // Own attributes of a scan root (the scan root or a continued mount point).
@@ -185,8 +160,9 @@ Scanner::Scanner(DirEntryStore &entryStore, NameStore &nameStore)
 // MainWindow waits for its scan thread before its members are destroyed.
 Scanner::~Scanner() = default;
 
-Scanner::WorkerCtx::WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names)
-    : getdentsBuf(kGetdentsBufSize),
+Scanner::WorkerCtx::WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerIssues)
+    : issues(workerIssues),
+      getdentsBuf(kGetdentsBufSize),
       pathBuf(kInitialPathBufSize),
       entryCursor(entries),
       nameCursor(names) {}
@@ -195,14 +171,10 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     assert(workerCount > 0);
     resetRuntimeState();
 
-    // Stat root to get its device.
+    clearProblems();
     struct stat rootSt{};
-    if (stat(rootPath.c_str(), &rootSt) != 0) return kNoEntry;
-    // A root the workers can't open (no read permission, or not a directory) would come back as a valid,
-    // empty tree, indistinguishable from an empty directory. Fail the scan instead, like continueScan().
-    const int rootFd = open(rootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (rootFd < 0) return kNoEntry;
-    close(rootFd);
+    rootError_ = checkRoot(rootPath.c_str(), rootSt, stop_);
+    if (rootError_ != 0) return kNoEntry;
     rootDev_ = rootSt.st_dev;
 
     // Create root entry.
@@ -222,6 +194,11 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     // The first worker keeps appending to the pages that hold the root entry.
     runScanWorkers(rootRef, workerCount, {entryCursor}, {nameCursor});
 
+    if (rootError_ != 0) return kNoEntry;
+    if (!stopped())
+        problems_ = std::move(pendingProblems_);
+    else
+        pendingProblems_ = {};
     return rootRef;
 }
 
@@ -233,16 +210,13 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
     if (!existing.isMountPoint()) return false;
 
     resetRuntimeState();
+    savedMount_ = existing;
 
     std::vector<char> pathBuf(kInitialPathBufSize);
     buildPath(root, pathBuf);
-
     struct stat rootSt{};
-    if (stat(pathBuf.data(), &rootSt) != 0 || !S_ISDIR(rootSt.st_mode)) return false;
-
-    int fd = open(pathBuf.data(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return false;
-    close(fd);
+    rootError_ = checkRoot(pathBuf.data(), rootSt, stop_);
+    if (rootError_ != 0) return false;
 
     rootDev_ = rootSt.st_dev;
 
@@ -262,7 +236,7 @@ bool Scanner::continueScan(EntryRef root, int workerCount) {
                    entryStore_.reusableAppendCursors(static_cast<size_t>(workerCount)),
                    nameStore_.reusableAppendCursors(static_cast<size_t>(workerCount)));
     // A stopped continuation is reverted by the caller, so skip the tree walks.
-    if (stopped()) return false;
+    if (stopped() || rootError_ != 0) return false;
     propagate(root, false);
     sortBySize(workerCount);
     return !stopped();
@@ -273,10 +247,12 @@ void Scanner::commitContinueScan(EntryRef root) {
 
     DirEntry &rootEntry = entryStore_[root];
     rootEntry.type = EntryType::Directory;
+    problems_.merge(std::move(pendingProblems_));
 
     EntryRef ancestor = rootEntry.parent;
     while (ancestor.valid()) {
         DirEntry &entry = entryStore_[ancestor];
+        if (rootEntry.hasIncompleteTotal()) entry.flags |= DirEntry::kIncompleteSubtreeFlag;
         entry.allocatedSize += rootEntry.allocatedSize;
         entry.apparentSize += rootEntry.apparentSize;
         entry.fileCount += rootEntry.fileCount;
@@ -292,14 +268,8 @@ void Scanner::commitContinueScan(EntryRef root) {
 void Scanner::revertContinueScan(EntryRef root) {
     if (!root.valid()) return;
 
-    DirEntry &rootEntry = entryStore_[root];
-    rootEntry.type = EntryType::MountPoint;
-    rootEntry.allocatedSize = 0;
-    rootEntry.apparentSize = 0;
-    rootEntry.fileCount = 0;
-    rootEntry.dirCount = 0;
-    rootEntry.firstChild = kNoEntry;
-    rootEntry.childCount = 0;
+    entryStore_[root] = savedMount_;
+    pendingProblems_ = {};
 }
 
 void Scanner::stop() {
@@ -339,6 +309,7 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
             // Parents already include this directory in their direct dirCount from
             // scanDir(); propagate() only adds descendant directories and subtree
             // file/size totals.
+            if (entry.hasIncompleteTotal()) parent.flags |= DirEntry::kIncompleteSubtreeFlag;
             parent.fileCount += entry.fileCount;
             parent.dirCount += entry.dirCount;
             parent.allocatedSize += entry.allocatedSize;
@@ -361,6 +332,7 @@ void Scanner::propagate(EntryRef root, bool includeAncestors) {
         DirEntry &entry = entryStore_[ancestor];
         entry.fileCount += rootEntry.fileCount;
         entry.dirCount += rootEntry.dirCount;
+        if (rootEntry.hasIncompleteTotal()) entry.flags |= DirEntry::kIncompleteSubtreeFlag;
         entry.allocatedSize += rootEntry.allocatedSize;
         entry.apparentSize += rootEntry.apparentSize;
         ancestor = entry.parent;
@@ -407,6 +379,8 @@ void Scanner::resetRuntimeState() {
     filesScanned_.store(0, std::memory_order_relaxed);
     dirsScanned_.store(0, std::memory_order_relaxed);
     scanRoot_ = kNoEntry;
+    pendingProblems_ = {};
+    rootError_ = 0;
 }
 
 void Scanner::runScanWorkers(EntryRef root,
@@ -424,22 +398,38 @@ void Scanner::runScanWorkers(EntryRef root,
         nameCursors.push_back(nameStore_.allocateAppendCursor());
 
     queue_.reset(root);
+    std::vector<WorkerProblems> issues(count);
 
     {
         std::vector<std::jthread> workers;
         workers.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            workers.emplace_back([this, entryCursor = entryCursors[i], nameCursor = nameCursors[i]] {
-                WorkerCtx ctx(entryCursor, nameCursor);
+            workers.emplace_back([this, entryCursor = entryCursors[i], nameCursor = nameCursors[i], &output = issues[i]] {
+                WorkerCtx ctx(entryCursor, nameCursor, output);
                 workerLoop(ctx);
             });
         }
         // Each std::jthread joins when `workers` goes out of scope.
     }
 
+    if ((entryStore_[root].flags & DirEntry::kOpenFailedFlag) != 0) {
+        rootError_ = entryStore_[root].scanErrno;
+        return;
+    }
+    ScanProblems parents;
+    for (auto &worker : issues) {
+        pendingProblems_.merge(std::move(worker.direct));
+        parents.merge(std::move(worker.vanishedParents));
+    }
+    unlinkVanished(entryStore_, root, parents);
+
     // Clear the worker stop flag so the partial tree can be sorted.
     // Check for user cancellation after clearing it so a racing stop() still takes effect.
     if (truncated_.load()) {
+        for (EntryRef ref : queue_.drainPending()) {
+            entryStore_[ref].flags |= DirEntry::kNotScannedFlag;
+            pendingProblems_.add(ref);
+        }
         stop_.store(false);
         if (stopRequested_.load()) stop_.store(true);
     }
@@ -453,137 +443,130 @@ void Scanner::workerLoop(WorkerCtx &ctx) {
     }
 }
 
+namespace {
+
+EntryType childType(uint8_t hint, mode_t mode) {
+    switch (hint) {
+    case DT_DIR: return EntryType::Directory;
+    case DT_REG: return EntryType::File;
+    case DT_LNK: return EntryType::Symlink;
+    default:
+        if (S_ISDIR(mode)) return EntryType::Directory;
+        if (S_ISREG(mode)) return EntryType::File;
+        if (S_ISLNK(mode)) return EntryType::Symlink;
+        return EntryType::Other;
+    }
+}
+
+// A failed lookup leaves st zero-initialized. Keep the name and type hint,
+// but never cross a filesystem boundary without a verified device.
+void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryStat &st, bool cacheSubtree) {
+    entry.type = childType(item.d_type, st.mode);
+    entry.mode = static_cast<uint16_t>(st.mode);
+    entry.uid = st.uid;
+    entry.gid = st.gid;
+    entry.apparentSize = st.size;
+    entry.allocatedSize = st.blocks * 512;
+
+    if (entry.isDir()) {
+        entry.setCacheSubtree(cacheSubtree || isCachePathComponent(item.d_name, entry.name.length));
+    } else if (entry.isFile()) {
+        if (st.nlink > 1) entry.allocatedSize /= st.nlink;
+        FileType type = FileCategorizer::categorize(std::string_view(item.d_name, entry.name.length));
+        if (type == FileType::Unknown && isExecutableByMode(st.mode)) type = FileType::Executable;
+        if (type == FileType::Unknown && cacheSubtree) type = FileType::Cache;
+        entry.fileType = type;
+        entry.hardLinks = static_cast<uint32_t>(st.nlink);
+        entry.setModifiedMinutes(packModifiedMinutes(st));
+    }
+}
+
+} // namespace
+
 void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     buildPath(dirRef, ctx.pathBuf);
-    int fd = open(ctx.pathBuf.data(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return;
-
     DirEntry &parent = entryStore_.at(dirRef);
-    const bool cacheSubtree = parent.inCacheSubtree();
-    EntryRef prevChild;
-    uint32_t files = 0;
-    uint32_t dirs = 0;
-    uint64_t totalAllocatedBytes = 0;
-    uint64_t totalApparentBytes = 0;
-    bool outOfEntries = false;
+    const int fd = retryInterrupted(stop_, [&] { return scanio::openDirectory(ctx.pathBuf.data()); });
+    if (fd < 0) {
+        const int error = errno;
+        if (error == EINTR && stopped()) {
+            if (truncated()) ctx.issues.record(parent, dirRef, DirEntry::kNotScannedFlag);
+        } else if (error == ENOENT && dirRef != scanRoot_) {
+            parent.flags |= DirEntry::kVanishedFlag;
+            ctx.issues.vanishedParents.add(parent.parent);
+        } else {
+            ctx.issues.record(parent, dirRef, DirEntry::kOpenFailedFlag, error);
+        }
+        return;
+    }
 
-    while (!outOfEntries) {
-        if (stop_.load(std::memory_order_relaxed)) break;
+    EntryRef *next = &parent.firstChild;
+    bool started = false;
+    for (;;) {
+        if (stop_.load(std::memory_order_relaxed)) {
+            if (truncated()) ctx.issues.record(parent, dirRef, started ? DirEntry::kTruncatedFlag : DirEntry::kNotScannedFlag);
+            break;
+        }
 
-        // using syscall instead of readdir allows us to reuse buffer, readdir does malloc internally
-        long nread = syscall(SYS_getdents64, fd, ctx.getdentsBuf.data(), ctx.getdentsBuf.size());
-        if (nread <= 0) break;
+        started = true;
+        const long nread =
+            retryInterrupted(stop_, [&] { return scanio::readDirectory(fd, ctx.getdentsBuf.data(), ctx.getdentsBuf.size()); });
+        if (nread == 0) break;
+        if (nread < 0) {
+            const int error = errno;
+            if (error == EINTR && stopped()) continue;
+            ctx.issues.record(parent, dirRef, DirEntry::kReadFailedFlag, error);
+            break;
+        }
 
         for (long pos = 0; pos < nread;) {
-            auto *d = reinterpret_cast<linux_dirent64 *>(ctx.getdentsBuf.data() + pos);
-            pos += d->d_reclen;
+            const auto *item = reinterpret_cast<const scanio::linux_dirent64 *>(ctx.getdentsBuf.data() + pos);
+            pos += item->d_reclen;
+            if (isDotOrDotdot(item->d_name)) continue;
 
-            if (isDotOrDotdot(d->d_name)) continue;
+            EntryStat st{};
+            const int error = lookupChild(fd, item->d_name, st, stop_);
+            if (error == ENOENT) continue;
+            if (error == EINTR && stopped()) break;
 
-            // Create entry. Without free entry pages the scan stops; the entries added so far keep
-            // consistent totals because this directory is still finished below.
-            EntryRef ref = entryStore_.add(ctx.entryCursor);
+            const EntryRef ref = entryStore_.add(ctx.entryCursor);
             if (!ref.valid()) {
-                outOfEntries = true;
                 stopTruncated();
-                break;
+                break; // The outer stop check marks this directory once.
             }
             DirEntry &entry = entryStore_.at(ref);
-            const std::string_view nameView{d->d_name};
-            entry.name = nameStore_.add(ctx.nameCursor, nameView);
+            entry.name = nameStore_.add(ctx.nameCursor, item->d_name);
             entry.parent = dirRef;
-
-            // Stat for size, and same-filesystem filtering.
-            EntryStat st{};
-            bool haveStat = statEntry(fd, d->d_name, st);
-
-            uint64_t allocatedBytes = 0;
-            if (haveStat) {
-                entry.apparentSize = st.size;
-                entry.mode = static_cast<uint16_t>(st.mode);
-                entry.uid = st.uid;
-                entry.gid = st.gid;
-
-                allocatedBytes = st.blocks * 512;
-                if (S_ISREG(st.mode)) {
-                    const uint64_t linkCount = static_cast<uint64_t>(st.nlink);
-                    if (linkCount > 1) allocatedBytes /= linkCount;
-                }
-            }
-
-            // Determine type: prefer d_type, fall back to stat.
-            switch (d->d_type) {
-            case DT_DIR: entry.type = EntryType::Directory; break;
-            case DT_REG: entry.type = EntryType::File; break;
-            case DT_LNK: entry.type = EntryType::Symlink; break;
-            default:
-                if (!haveStat) {
-                    entry.type = EntryType::Other;
-                } else if (S_ISDIR(st.mode)) {
-                    entry.type = EntryType::Directory;
-                } else if (S_ISREG(st.mode)) {
-                    entry.type = EntryType::File;
-                } else if (S_ISLNK(st.mode)) {
-                    entry.type = EntryType::Symlink;
-                } else {
-                    entry.type = EntryType::Other;
-                }
-                break;
-            }
-
-            if (entry.type == EntryType::Directory && haveStat && st.dev != rootDev_) {
-                entry.type = EntryType::MountPoint;
-                entry.apparentSize = 0;
-                allocatedBytes = 0;
-            }
-
-            if (entry.isDir()) entry.setCacheSubtree(cacheSubtree || isCachePathComponent(nameView.data(), nameView.size()));
-
-            if (entry.isFile()) {
-                FileType fileType = FileCategorizer::categorize(nameView);
-                if (fileType == FileType::Unknown && haveStat && isExecutableByMode(st.mode)) fileType = FileType::Executable;
-                if (fileType == FileType::Unknown && cacheSubtree) fileType = FileType::Cache;
-                entry.fileType = fileType;
-                entry.hardLinks = haveStat ? static_cast<uint32_t>(st.nlink) : 0;
-                entry.setModifiedMinutes(haveStat ? packModifiedMinutes(st) : 0);
-            }
-
-            // Accumulate counts and totals.
-            if (entry.isFile()) {
-                ++files;
+            fillChild(entry, *item, st, parent.inCacheSubtree());
+            if (error != 0) {
+                ctx.issues.record(entry, ref, DirEntry::kStatFailedFlag, error);
+                parent.flags |= DirEntry::kIncompleteSubtreeFlag;
             } else if (entry.isDir()) {
-                ++dirs;
-            }
-            entry.allocatedSize = allocatedBytes;
-            // propagate() adds a directory's own bytes to the parent with its subtree total.
-            if (entry.type != EntryType::Directory) {
-                totalAllocatedBytes += allocatedBytes;
-                totalApparentBytes += apparentContribution(entry);
+                if (st.dev == rootDev_) {
+                    ctx.subdirBatch.push_back(ref);
+                } else {
+                    entry.type = EntryType::MountPoint;
+                    entry.allocatedSize = 0;
+                    entry.apparentSize = 0;
+                }
             }
 
-            // Chain child into parent's child list.
-            if (prevChild.valid())
-                entryStore_.at(prevChild).nextSibling = ref;
-            else
-                parent.firstChild = ref;
-            prevChild = ref;
+            // Pages stay put while other workers append. Only this worker links these siblings.
+            *next = ref;
+            next = &entry.nextSibling;
             ++parent.childCount;
-
-            // Queue subdirectories (same filesystem only).
-            if (entry.type == EntryType::Directory && haveStat && st.dev == rootDev_) {
-                ctx.subdirBatch.push_back(ref);
+            if (entry.isDir()) {
+                ++parent.dirCount; // propagate() adds directory bytes after workers join.
+            } else {
+                if (entry.isFile()) ++parent.fileCount;
+                parent.allocatedSize += entry.allocatedSize;
+                parent.apparentSize += apparentContribution(entry);
             }
         }
     }
 
-    parent.fileCount = files;
-    parent.dirCount = dirs;
-    parent.allocatedSize += totalAllocatedBytes;
-    parent.apparentSize += totalApparentBytes;
-
-    filesScanned_.fetch_add(files, std::memory_order_relaxed);
+    filesScanned_.fetch_add(parent.fileCount, std::memory_order_relaxed);
     dirsScanned_.fetch_add(1, std::memory_order_relaxed);
-
     close(fd);
 }
 

@@ -33,6 +33,7 @@ class HeaderTreeMapWidget;
 class MainWindowBuilder;
 class PackedTreeMapWidget;
 class ScanProgressWidget;
+class ScanErrorBar;
 class WelcomeWidget;
 
 class MainWindow : public QMainWindow {
@@ -162,6 +163,7 @@ private:
     HeaderTreeMapWidget *headerTreeMapWidget_ = nullptr;
     PackedTreeMapWidget *packedTreeMapWidget_ = nullptr;
     GraphWidget *graphWidget_ = nullptr;
+    ScanErrorBar *scanErrorBar_ = nullptr;
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;
     bool contextMenuFromDirList_ = false;

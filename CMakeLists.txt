@@ -35,6 +35,8 @@ endif()
 # Core library (no Qt).
 add_library(ldirstat_core STATIC
     src/core/scanner.cpp
+    src/core/scanproblems.cpp
+    src/core/scanio.cpp
     src/core/flamegraph.cpp
     src/core/modifiedtimehistogram.cpp
     src/core/packedtreemap.cpp
@@ -73,6 +75,7 @@ add_library(ldirstat_ui STATIC
     src/ui/packedtreemapwidget.cpp
     src/ui/rangeslider.cpp
     src/ui/recentdirectories.cpp
+    src/ui/scanerrors.cpp
     src/ui/scanprogresswidget.cpp
     src/ui/welcomewidget.cpp
 )
@@ -180,6 +183,13 @@ if(BUILD_TESTING)
     target_link_libraries(scanner_tests PRIVATE ldirstat_core)
     add_test(NAME scanner_tests COMMAND scanner_tests)
 
+    # This executable provides deterministic scanio operations in place of the Linux calls.
+    add_executable(scanerrors_tests tests/scanerrors_tests.cpp)
+    target_include_directories(scanerrors_tests PRIVATE third_party)
+    target_link_libraries(scanerrors_tests PRIVATE ldirstat_core)
+    add_test(NAME scanerrors_tests COMMAND scanerrors_tests)
+    set_tests_properties(scanerrors_tests PROPERTIES TIMEOUT 30)
+
     add_executable(direntrystore_tests tests/direntrystore_tests.cpp)
     target_include_directories(direntrystore_tests PRIVATE third_party)
     target_link_libraries(direntrystore_tests PRIVATE ldirstat_core)
@@ -216,6 +226,11 @@ if(BUILD_TESTING)
     target_include_directories(filelistfilters_tests PRIVATE third_party)
     target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
     add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
+
+    add_executable(scanerrorui_tests tests/scanerrorui_tests.cpp)
+    target_include_directories(scanerrorui_tests PRIVATE third_party)
+    target_link_libraries(scanerrorui_tests PRIVATE ldirstat_ui)
+    add_test(NAME scanerrorui_tests COMMAND scanerrorui_tests)
 
     add_executable(filecategorystats_tests tests/filecategorystats_tests.cpp)
     target_include_directories(filecategorystats_tests PRIVATE third_party)

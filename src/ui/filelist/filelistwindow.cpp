@@ -186,6 +186,7 @@ FileListWindow::FileListWindow(FileListHub *hub,
                       + margins.right();
     resize(std::min(width, screen()->availableGeometry().width()), 620);
 
+    if (hub_->entries()[root_].hasIncompleteTotal()) layout->addWidget(new QLabel(coverageWarning(), this));
     auto *statusLayout = new QHBoxLayout;
     countsLabel_ = new QLabel(this);
     statusLayout->addWidget(countsLabel_, 1);

@@ -115,6 +115,8 @@ public:
 
         unlinkChild((*this)[parentRef], ref);
 
+        if (entry.hasIncompleteTotal()) refreshIncompleteAncestors(parentRef);
+
         // Propagate size and count changes up to root.
         const uint64_t removedAllocated = entry.allocatedSize;
         const uint64_t removedApparent = apparentContribution(entry);
@@ -144,6 +146,18 @@ public:
     }
 
 private:
+    void refreshIncompleteAncestors(EntryRef ref) {
+        while (ref.valid()) {
+            DirEntry &dir = (*this)[ref];
+            for (EntryRef child = dir.firstChild; child.valid(); child = (*this)[child].nextSibling) {
+                if ((*this)[child].hasIncompleteTotal()) return;
+            }
+            dir.flags &= static_cast<uint8_t>(~DirEntry::kIncompleteSubtreeFlag);
+            if (dir.hasDirectProblem()) return;
+            ref = dir.parent;
+        }
+    }
+
     void unlinkChild(DirEntry &parent, EntryRef ref) {
         const EntryRef next = (*this)[ref].nextSibling;
         if (parent.firstChild == ref) {

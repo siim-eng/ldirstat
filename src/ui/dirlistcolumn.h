@@ -87,6 +87,8 @@ private:
         QString name;
         bool isDir = false;
         bool isMountPoint = false;
+        bool problem = false;
+        bool denied = false;
         SizeTier sizeTier = SizeTier::Bytes;
     };
 
@@ -141,6 +143,10 @@ private:
     // Cached field widths.
     int sizeFieldWidth_ = 0;
     int pctFieldWidth_ = 0;
+
+    QString emptyReason_;
+    bool incomplete_ = false;
+    bool unknown_ = false;
 
     // Footer stats.
     uint32_t footerDirs_ = 0;
