@@ -239,6 +239,7 @@ TEST_CASE("FileCategoryStatsDialog disables Find Files when the directory has no
 
 TEST_CASE("FileListHub tracks stats windows, returns to opener on close, and closes them on closeAll") {
     SampleTree tree;
+    tree.entries[tree.root].flags = DirEntry::kIncompleteSubtreeFlag;
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
     FileListHub hub(tree.entries, tree.names, nullptr);
 
@@ -261,6 +262,8 @@ TEST_CASE("FileListHub tracks stats windows, returns to opener on close, and clo
     FileListWindow *window = findOpenFileListWindow();
     REQUIRE(window != nullptr);
     CHECK(QApplication::activeWindow() == window);
+    CHECK(ldirstat::test::hasCoverageWarning(*dialog));
+    CHECK(ldirstat::test::hasCoverageWarning(*window));
 
     // Closing the file list brings the stats dialog back to the front.
     window->close();

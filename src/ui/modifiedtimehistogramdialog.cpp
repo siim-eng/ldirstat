@@ -561,11 +561,13 @@ QLabel *createDialogTimestampRuleLabel(QWidget *parent) {
 HistogramDialogWidgets buildHistogramDialogWidgets(ModifiedTimeHistogramDialog *dialog,
                                                    const QString &directoryPath,
                                                    const ThemeColors &themeColors,
-                                                   const HistogramDialogState &state) {
+                                                   const HistogramDialogState &state,
+                                                   bool incomplete) {
     HistogramDialogWidgets widgets;
 
     auto *layout = new QVBoxLayout(dialog);
     layout->addWidget(createDialogPathLabel(directoryPath, dialog));
+    if (incomplete) layout->addWidget(new QLabel(coverageWarning(), dialog));
     widgets.summaryLabel = createDialogSummaryLabel(dialog);
     layout->addWidget(widgets.summaryLabel);
     layout->addWidget(createDialogTimestampRuleLabel(dialog));
@@ -730,7 +732,8 @@ ModifiedTimeHistogramDialog::ModifiedTimeHistogramDialog(const DirEntryStore &st
     const auto state = createHistogramDialogState(store, dirRef);
     const QString directoryPath = QDir::toNativeSeparators(entryFullPath(store, names, dirRef));
     configureDialogShell(this, directoryPath);
-    const HistogramDialogWidgets widgets = buildHistogramDialogWidgets(this, directoryPath, themeColors, *state);
+    const HistogramDialogWidgets widgets =
+        buildHistogramDialogWidgets(this, directoryPath, themeColors, *state, store[dirRef].hasIncompleteTotal());
     connectHistogramDialogSignals(this, state, dirRef, widgets, [this](ModifiedTimeRange range) {
         emit findFilesRequested(range);
     });

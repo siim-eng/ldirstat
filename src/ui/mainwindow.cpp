@@ -9,6 +9,7 @@
 #include "graphwidget.h"
 #include "modifiedtimehistogramdialog.h"
 #include "recentdirectories.h"
+#include "scanerrors.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
 #include "windowsettings.h"
@@ -62,6 +63,7 @@ bool permanentlyRemovePath(const QString &path) {
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent),
       scanner_(entryStore_, nameStore_) {
+    fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
     MainWindowBuilder::build(this);
     if (isMaximized() || isFullScreen()) pendingNormalGeometry_ = normalGeometry();
     qApp->installEventFilter(this);
@@ -75,7 +77,6 @@ MainWindow::MainWindow(QWidget *parent)
         }
     }
 
-    fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
     connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
     refreshWelcomeScreen();
@@ -315,6 +316,8 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         if (!isEntryInSubtree(ref, currentRoot_)) continue;
         entryStore_.remove(ref);
     }
+    scanner_.pruneProblems(currentRoot_);
+    scanErrorBar_->refresh(/*reveal=*/false);
 
     if (currentEntryRemoved) setCurrentEntry(kNoEntry);
 
@@ -361,6 +364,7 @@ void MainWindow::startContinueScan(EntryRef ref) {
     scanProgress_->reset();
     scanPollTimer_->start();
     dirListView_->setEnabled(false);
+    scanErrorBar_->reset();
     overviewAction_->setEnabled(false);
     rescanAction_->setEnabled(false);
 
@@ -669,6 +673,7 @@ void MainWindow::startScan(const QString &path) {
     scanProgress_->reset();
     scanPollTimer_->start();
     dirListView_->setEnabled(false);
+    scanErrorBar_->reset();
 
     delete scanThread_;
     scanThread_ = nullptr;
@@ -679,9 +684,7 @@ void MainWindow::startScan(const QString &path) {
     updateEntryActions();
     updateBreadcrumbPath();
 
-    fileListHub_->closeAll();
-    entryStore_.clear();
-    nameStore_.clear();
+    clearScanData();
     if (graphTypeStack_) {
         for (int i = 0; i < graphTypeStack_->count(); ++i) {
             auto *widget = qobject_cast<GraphWidget *>(graphTypeStack_->widget(i));
@@ -705,6 +708,13 @@ void MainWindow::startScan(const QString &path) {
         emit scanComplete(root);
     });
     scanThread_->start();
+}
+
+void MainWindow::clearScanData() {
+    fileListHub_->closeAll();
+    scanner_.clearProblems();
+    entryStore_.clear();
+    nameStore_.clear();
 }
 
 void MainWindow::scanDirectory(const QString &path) {
@@ -790,6 +800,9 @@ void MainWindow::onScanFinished(EntryRef root) {
         scanThread_ = nullptr;
     }
 
+    const auto rootFailure = [this](const QString &path) {
+        return tr("Unable to scan \"%1\".\n\n%2").arg(path, errnoMessage(scanner_.rootError()));
+    };
     if (activeScanMode_ == ScanMode::ContinueMountPoint) {
         const EntryRef continuedMount = pendingContinueMount_;
         const EntryRef fallbackTarget =
@@ -800,9 +813,7 @@ void MainWindow::onScanFinished(EntryRef root) {
             scanner_.revertContinueScan(continuedMount);
         } else if (!root.valid()) {
             scanner_.revertContinueScan(continuedMount);
-            QMessageBox::warning(this,
-                                 tr("Continue Scan Failed"),
-                                 tr("Unable to continue scanning \"%1\".").arg(pathForEntry(continuedMount)));
+            QMessageBox::warning(this, tr("Continue Scan Failed"), rootFailure(pathForEntry(continuedMount)));
         } else {
             onScanPollTick();
             scanner_.commitContinueScan(continuedMount);
@@ -827,14 +838,13 @@ void MainWindow::onScanFinished(EntryRef root) {
 
         activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
+        scanErrorBar_->refresh();
         if (continueSucceeded && scanner_.truncated()) showTruncatedScanWarning();
         return;
     }
 
     if (scanner_.stopped()) {
-        fileListHub_->closeAll();
-        entryStore_.clear();
-        nameStore_.clear();
+        clearScanData();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
@@ -852,9 +862,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     }
 
     if (!root.valid()) {
-        fileListHub_->closeAll();
-        entryStore_.clear();
-        nameStore_.clear();
+        clearScanData();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
@@ -869,7 +877,7 @@ void MainWindow::onScanFinished(EntryRef root) {
                 tr("Scan Failed"),
                 tr("Unable to scan \"%1\": out of memory.\n\nNo entries could be allocated.").arg(lastScanPath_));
         } else {
-            QMessageBox::warning(this, tr("Scan Failed"), tr("Unable to scan \"%1\".").arg(lastScanPath_));
+            QMessageBox::warning(this, tr("Scan Failed"), rootFailure(lastScanPath_));
         }
         return;
     }
@@ -893,6 +901,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     syncGraphSelection();
     activeScanMode_ = ScanMode::FullRootScan;
     pendingContinueMount_ = kNoEntry;
+    scanErrorBar_->refresh();
     if (scanner_.truncated()) showTruncatedScanWarning();
 }
 

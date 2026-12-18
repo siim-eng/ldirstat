@@ -244,6 +244,7 @@ struct ContinueScanFixture {
 
         root.firstChild = mountRef;
         root.childCount = 1;
+        root.dirCount = 1;
 
         for (int i = 0; i < extraReusablePages; ++i) {
             auto extraEntryCursor = entryStore.allocateAppendCursor();
@@ -332,6 +333,8 @@ TEST_CASE("entries whose stat fails add no allocated bytes") {
     writeFile(lockedPath / "hidden.bin", sizedContents(50000, 'h'));
     writeFile(lockedPath / "hidden2.bin", sizedContents(50000, 'h'));
 
+    REQUIRE(fs::create_directory(lockedPath / "nested"));
+
     // Read permission allows listing names. Missing search permission blocks statx().
     struct PermissionGuard {
         fs::path path;
@@ -349,7 +352,17 @@ TEST_CASE("entries whose stat fails add no allocated bytes") {
 
     const ldirstat::EntryRef lockedRef = findChild(entryStore, nameStore, rootRef, "locked");
     REQUIRE(lockedRef.valid());
-    CHECK(entryStore[lockedRef].childCount == 2);
+    CHECK(entryStore[lockedRef].childCount == 3);
+    CHECK(entryStore[lockedRef].hasIncompleteTotal());
+    CHECK_FALSE(entryStore[lockedRef].hasDirectProblem());
+    CHECK(entryStore[rootRef].hasIncompleteTotal());
+    REQUIRE(scanner.problems().refs.size() == 3);
+    for (const auto ref : scanner.problems().refs) {
+        CHECK(entryStore[ref].scanProblem() == ldirstat::ScanProblem::StatFailed);
+        CHECK((entryStore[ref].flags & ldirstat::DirEntry::kIncompleteSubtreeFlag) == 0);
+        CHECK(entryStore[ref].scanErrno == EACCES);
+        CHECK(entryStore[ref].childCount == 0);
+    }
     CHECK(entryStore[lockedRef].allocatedSize == referenceAllocatedBytes(lockedPath));
     CHECK(entryStore[rootRef].allocatedSize == referenceAllocatedBytes(tempDir.path));
 }
@@ -369,7 +382,9 @@ TEST_CASE("scan fails for a root that can't be listed and succeeds for an empty 
     const fs::path filePath = tempDir.path / "file.txt";
     writeFile(filePath, "not a directory");
     CHECK_FALSE(scanner.scan(filePath.string(), 2).valid());
+    CHECK(scanner.rootError() == ENOTDIR);
     CHECK_FALSE(scanner.scan((tempDir.path / "missing").string(), 2).valid());
+    CHECK(scanner.rootError() == ENOENT);
 
     if (::geteuid() == 0) return; // root can open any directory
 
@@ -383,6 +398,7 @@ TEST_CASE("scan fails for a root that can't be listed and succeeds for an empty 
     REQUIRE(::chmod(lockedPath.c_str(), 0000) == 0);
 
     CHECK_FALSE(scanner.scan(lockedPath.string(), 2).valid());
+    CHECK(scanner.rootError() == EACCES);
     CHECK_FALSE(scanner.truncated());
     CHECK_FALSE(scanner.stopped());
 }
@@ -419,6 +435,17 @@ TEST_CASE("sortBySize sorts all current-pass directories across evenly split wor
         REQUIRE(entryStore[dirRef].childCount == filesPerDir);
         checkChildrenSortedBySize(entryStore, dirRef);
     }
+}
+
+TEST_CASE("a missing continuation root fails and leaves the original mount point intact") {
+    ContinueScanFixture tree;
+    fs::rename(tree.mountPath(), tree.tempDir.path / "moved");
+    CHECK_FALSE(tree.scanner.continueScan(tree.mountRef, 1));
+    CHECK(tree.scanner.rootError() == ENOENT);
+    tree.scanner.revertContinueScan(tree.mountRef);
+    CHECK(tree.entryStore[tree.mountRef].isMountPoint());
+    CHECK_FALSE(tree.entryStore[tree.rootRef].hasIncompleteTotal());
+    CHECK(tree.scanner.problems().refs.empty());
 }
 
 TEST_CASE("continueScan seeds workers from existing reusable pages") {
@@ -677,7 +704,7 @@ TEST_CASE("revertContinueScan restores ancestor totals exactly and commit adds b
     CHECK(root.allocatedSize == 4096);
     CHECK(root.apparentSize == 123);
     CHECK(root.fileCount == 0);
-    CHECK(root.dirCount == 0);
+    CHECK(root.dirCount == 1);
     CHECK(fixture.entryStore[fixture.mountRef].allocatedSize == 0);
     CHECK(fixture.entryStore[fixture.mountRef].apparentSize == 0);
     CHECK(fixture.entryStore[fixture.mountRef].isMountPoint());
@@ -687,7 +714,7 @@ TEST_CASE("revertContinueScan restores ancestor totals exactly and commit adds b
     CHECK(root.allocatedSize == 4096 + continued.allocatedSize);
     CHECK(root.apparentSize == 123 + continued.apparentSize);
     CHECK(root.fileCount == continued.fileCount);
-    CHECK(root.dirCount == continued.dirCount);
+    CHECK(root.dirCount == 1 + continued.dirCount);
 }
 
 TEST_CASE("sortBySize keeps directory order for equal sizes") {
@@ -824,6 +851,10 @@ TEST_CASE("a scan that runs out of entry pages is reported truncated with consis
     const ldirstat::EntryRef manyRef = findChild(entryStore, nameStore, rootRef, "many");
     REQUIRE(manyRef.valid());
     CHECK(entryStore.pageCount() == 1);
+    CHECK(entryStore[manyRef].scanProblem() == ldirstat::ScanProblem::Truncated);
+    CHECK((entryStore[manyRef].flags & ldirstat::DirEntry::kIncompleteSubtreeFlag) == 0);
+    CHECK(entryStore[rootRef].flags == ldirstat::DirEntry::kIncompleteSubtreeFlag);
+    CHECK(scanner.problems().refs == std::vector{manyRef});
     CHECK(entryStore[manyRef].childCount == ldirstat::DirEntryStore::kEntriesPerPage - 2);
     CHECK(entryStore[rootRef].fileCount == ldirstat::DirEntryStore::kEntriesPerPage - 2);
 
@@ -838,6 +869,7 @@ TEST_CASE("a scan that runs out of entry pages is reported truncated with consis
     writeFile(small.path / "only", "only");
     const ldirstat::EntryRef smallRoot = scanner.scan(small.path.string(), 1);
     REQUIRE(smallRoot.valid());
+    CHECK(scanner.problems().refs.empty());
     CHECK_FALSE(scanner.truncated());
 }
 
@@ -858,6 +890,68 @@ TEST_CASE("workers without an entry page do not truncate a scan that fits the pa
     scanner.propagate(rootRef);
     CHECK(entryStore[rootRef].fileCount == 32);
     CHECK(entryStore[rootRef].dirCount == 32);
+}
+
+TEST_CASE("continued scan errors stay local until commit and vanish on rollback or removal") {
+    if (::geteuid() == 0) return;
+    ContinueScanFixture tree;
+    auto &mount = tree.entryStore[tree.mountRef];
+    auto &root = tree.entryStore[tree.rootRef];
+    mount.setCacheSubtree(true);
+    const auto locked = tree.mountPath() / "private";
+    REQUIRE(fs::create_directory(locked));
+    REQUIRE(::chmod(locked.c_str(), 0000) == 0);
+    for (bool commit : {false, true}) {
+        REQUIRE(tree.scanner.continueScan(tree.mountRef, 2));
+        CHECK(mount.hasIncompleteTotal());
+        CHECK_FALSE(root.hasIncompleteTotal());
+        CHECK(tree.scanner.problems().refs.empty());
+        if (!commit) {
+            tree.scanner.revertContinueScan(tree.mountRef);
+            CHECK(mount.isMountPoint());
+            CHECK(mount.inCacheSubtree());
+            CHECK_FALSE(mount.hasIncompleteTotal());
+        } else {
+            tree.scanner.commitContinueScan(tree.mountRef);
+            CHECK(root.hasIncompleteTotal());
+            REQUIRE(tree.scanner.problems().refs.size() == 1);
+            CHECK(tree.entryStore[mount.firstChild].scanErrno == EACCES);
+            tree.entryStore.remove(tree.mountRef);
+            tree.scanner.pruneProblems(tree.rootRef);
+            CHECK(root.dirCount == 0);
+            CHECK_FALSE(root.hasIncompleteTotal());
+            CHECK(tree.scanner.problems().refs.empty());
+        }
+    }
+    CHECK(::chmod(locked.c_str(), 0755) == 0);
+}
+
+TEST_CASE("deep directory chains past depth 256 are scanned without vanishing") {
+    for (const uint32_t depth : {255u, 256u, 257u}) {
+        CAPTURE(depth);
+        TempDir tempDir;
+        fs::path cur = tempDir.path;
+        for (uint32_t i = 0; i < depth; ++i) {
+            cur /= "d";
+            REQUIRE(fs::create_directory(cur));
+        }
+        writeFile(cur / "leaf.txt", "deep-leaf");
+
+        ldirstat::DirEntryStore entryStore;
+        ldirstat::NameStore nameStore;
+        ldirstat::Scanner scanner(entryStore, nameStore);
+        const ldirstat::EntryRef rootRef = scanner.scan(tempDir.path.string(), 2);
+        REQUIRE(rootRef.valid());
+        scanner.propagate(rootRef);
+
+        const auto &root = entryStore[rootRef];
+        CHECK(root.dirCount == depth);
+        CHECK(root.fileCount == 1);
+        CHECK(root.allocatedSize == referenceAllocatedBytes(tempDir.path));
+        CHECK(root.apparentSize == referenceApparentBytes(tempDir.path));
+        CHECK_FALSE(root.hasIncompleteTotal());
+        CHECK(scanner.problems().refs.empty());
+    }
 }
 
 } // namespace
