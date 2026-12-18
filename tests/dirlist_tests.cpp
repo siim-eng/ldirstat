@@ -6,10 +6,12 @@
 #include "dirlistview.h"
 #include "filelist/filelisthub.h"
 #include "filelist/filelistwindow.h"
+#include "fileurlrecorder.h"
 #include "mainwindow.h"
 
 #include <QAction>
 #include <QClipboard>
+#include <QDBusConnection>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -224,6 +226,39 @@ TEST_CASE("main window leaves editing keys to the filter and F5 rescans the orig
     CHECK(column->rowCount() == 2);
 }
 
+TEST_CASE("Show in File Manager falls back to opening the containing directory once for a selection") {
+    REQUIRE(QDBusConnection::sessionBus().isConnected() == qEnvironmentVariableIsSet("LDIRSTAT_TEST_REAL_BUS"));
+
+    QTemporaryDir root;
+    REQUIRE(root.isValid());
+    REQUIRE(QDir(root.path()).mkdir("folder"));
+    QFile file(root.filePath("file #1.txt"));
+    REQUIRE(file.open(QIODevice::WriteOnly));
+    file.close();
+
+    MainWindow window;
+    window.show();
+    auto *view = window.findChild<DirListView *>();
+    REQUIRE(view);
+    window.scanDirectory(root.path());
+    waitUntil([&] { return view->isEnabled(); });
+    view->setFocus();
+    press(*view, Qt::Key_Home);
+    press(*view, Qt::Key_Down, Qt::ShiftModifier);
+    REQUIRE(view->selectedEntries().size() == 2);
+
+    test::FileUrlRecorder opened;
+    triggerPopupAction(*view, "Show in File Manager", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), [&] {
+        press(*view, Qt::Key_Space);
+    });
+    waitUntil([&] { return !opened.urls.isEmpty(); });
+    CHECK(opened.urls == QList<QUrl>{QUrl::fromLocalFile(root.path())});
+    opened.urls.clear();
+    press(*view, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+    waitUntil([&] { return !opened.urls.isEmpty(); });
+    CHECK(opened.urls == QList<QUrl>{QUrl::fromLocalFile(root.path())});
+}
+
 TEST_CASE("main window Copy copies files as MIME data and Copy Path copies paths with shortcuts") {
     QTemporaryDir root;
     REQUIRE(root.isValid());
@@ -332,7 +367,7 @@ TEST_CASE("main window Copy copies files as MIME data and Copy Path copies paths
     CHECK(clipboard->text() == QStringLiteral("sentinel"));
 }
 
-TEST_CASE("Find Files supports Copy and Copy Path via shortcuts and right-click menu") {
+TEST_CASE("Find Files supports copying and showing a result in the file manager via shortcuts and right-click menu") {
     test::DialogTestTree tree("/tree");
     const auto sub = tree.dir(tree.root, "sub");
     tree.file(sub, "hello world.txt", 4096);
@@ -382,6 +417,14 @@ TEST_CASE("Find Files supports Copy and Copy Path via shortcuts and right-click 
     REQUIRE(clipboard->mimeData() != nullptr);
     CHECK(clipboard->mimeData()->urls() == QList<QUrl>{expectedUrl});
 
+    test::FileUrlRecorder opened;
+    triggerPopupAction(*table, "Show in File Manager", QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O), openTableMenu);
+    waitUntil([&] { return !opened.urls.isEmpty(); });
+    CHECK(opened.urls.takeFirst() == QUrl::fromLocalFile("/tree/sub"));
+    press(*table, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+    waitUntil([&] { return !opened.urls.isEmpty(); });
+    CHECK(opened.urls.takeFirst() == QUrl::fromLocalFile("/tree/sub"));
+
     // Search field keeps normal Ctrl+C text copy.
     search->setFocus();
     search->setText(QStringLiteral("world"));
@@ -396,6 +439,9 @@ int main(int argc, char **argv) {
     QTemporaryDir config;
     if (!config.isValid()) return 1;
     qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
+    // Only the isolated dbus-run-session test supplies a connected bus.
+    if (!qEnvironmentVariableIsSet("LDIRSTAT_TEST_REAL_BUS"))
+        qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + config.filePath("no-bus").toUtf8());
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
     doctest::Context context;

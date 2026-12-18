@@ -65,6 +65,7 @@ private slots:
     void onScanPollTick();
     void onStopScan();
     void openCurrentEntry();
+    void showCurrentSelectionInFileManager();
     void openCurrentEntryTerminal();
     void copyCurrentEntry();
     void copyCurrentEntryPath();
@@ -110,7 +111,7 @@ private:
     EntryRef breadcrumbDirectory() const;
     bool dirListSelectionIsActive() const;
     std::vector<EntryRef> actionTargets() const;
-    std::vector<EntryRef> copyTargets(EntryRef fallback) const;
+    std::vector<EntryRef> selectedEntriesOr(EntryRef fallback) const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
     void clearScanData();
@@ -153,6 +154,7 @@ private:
     QAction *overviewAction_ = nullptr;
     QAction *rescanAction_ = nullptr;
     QAction *openEntryAction_ = nullptr;
+    QAction *showInFileManagerAction_ = nullptr;
     QAction *openEntryTerminalAction_ = nullptr;
     QAction *copyEntryAction_ = nullptr;
     QAction *copyEntryPathAction_ = nullptr;

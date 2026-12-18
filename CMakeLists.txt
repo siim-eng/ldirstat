@@ -23,7 +23,7 @@ configure_file(packaging/linux/ldirstat.metainfo.xml.in
                "${LDIRSTAT_METAINFO_FILE}"
                @ONLY)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
 
 # Sanitizer builds, e.g. cmake -B build-tsan -DLDIRSTAT_SANITIZE=thread (also: address,undefined).
 set(LDIRSTAT_SANITIZE "" CACHE STRING "Comma-separated -fsanitize= list for all targets")
@@ -68,6 +68,7 @@ add_library(ldirstat_ui STATIC
     src/ui/filelist/filelistwindow.cpp
     src/ui/filelist/filetypepicker.cpp
     src/ui/filelist/modifiedrangedialog.cpp
+    src/ui/filemanager.cpp
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
@@ -82,7 +83,7 @@ add_library(ldirstat_ui STATIC
 )
 target_include_directories(ldirstat_ui PUBLIC src/ui)
 target_compile_definitions(ldirstat_ui PUBLIC LDIRSTAT_APP_VERSION=\"${PROJECT_VERSION}\")
-target_link_libraries(ldirstat_ui PUBLIC ldirstat_core Qt6::Widgets)
+target_link_libraries(ldirstat_ui PUBLIC ldirstat_core Qt6::Widgets PRIVATE Qt6::DBus)
 
 # Main application.
 add_executable(LDirStat src/app/main.cpp src/app/resources.qrc)
@@ -233,11 +234,16 @@ if(BUILD_TESTING)
     target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
     add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
 
-    add_executable(dirlist_tests tests/dirlist_tests.cpp)
+    add_executable(dirlist_tests tests/dirlist_tests.cpp tests/fileurlrecorder.h)
     target_include_directories(dirlist_tests PRIVATE third_party)
-    target_link_libraries(dirlist_tests PRIVATE ldirstat_ui)
+    target_link_libraries(dirlist_tests PRIVATE ldirstat_ui Qt6::DBus)
     add_test(NAME dirlist_tests COMMAND dirlist_tests)
     set_tests_properties(dirlist_tests PROPERTIES TIMEOUT 30)
+
+    add_test(NAME filemanager_dbus_fallback
+             COMMAND dbus-run-session "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/dbus-no-services.conf"
+                     -- $<TARGET_FILE:dirlist_tests> "-tc=Show in File Manager*")
+    set_tests_properties(filemanager_dbus_fallback PROPERTIES ENVIRONMENT LDIRSTAT_TEST_REAL_BUS=1 TIMEOUT 30)
 
     add_executable(scanerrorui_tests tests/scanerrorui_tests.cpp)
     target_include_directories(scanerrorui_tests PRIVATE third_party)

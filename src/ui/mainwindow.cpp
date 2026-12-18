@@ -7,6 +7,7 @@
 #include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
 #include "filelist/filelisthub.h"
+#include "filemanager.h"
 #include "graphwidget.h"
 #include "modifiedtimehistogramdialog.h"
 #include "recentdirectories.h"
@@ -250,6 +251,7 @@ void MainWindow::syncGraphSelection() {
 void MainWindow::updateEntryActions() {
     const bool enabled = isGraphPageVisible() && currentEntry_.valid();
     if (openEntryAction_) openEntryAction_->setEnabled(enabled);
+    if (showInFileManagerAction_) showInFileManagerAction_->setEnabled(enabled);
     if (openEntryTerminalAction_) openEntryTerminalAction_->setEnabled(enabled);
     if (copyEntryAction_) copyEntryAction_->setEnabled(enabled);
     if (copyEntryPathAction_) copyEntryPathAction_->setEnabled(enabled);
@@ -275,7 +277,7 @@ std::vector<EntryRef> MainWindow::actionTargets() const {
     return collapseNestedTargets(refs);
 }
 
-std::vector<EntryRef> MainWindow::copyTargets(EntryRef fallback) const {
+std::vector<EntryRef> MainWindow::selectedEntriesOr(EntryRef fallback) const {
     if (dirListSelectionIsActive()) {
         std::vector<EntryRef> refs = dirListView_->selectedEntries();
         if (!refs.empty()) return refs;
@@ -420,7 +422,7 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
         syncGraphHighlight();
     }
 
-    const std::vector<EntryRef> targets = fromDirList ? copyTargets(ref) : std::vector<EntryRef>{ref};
+    const std::vector<EntryRef> targets = fromDirList ? selectedEntriesOr(ref) : std::vector<EntryRef>{ref};
 
     QMenu menu(this);
     auto addActionCopy = [&menu, this](const QAction *templateAction, auto slot) {
@@ -429,6 +431,9 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
         action->setShortcutContext(Qt::WidgetShortcut);
     };
     addActionCopy(openEntryAction_, [this, ref]() { openEntry(ref); });
+    addActionCopy(showInFileManagerAction_, [this, targets]() {
+        if (isGraphPageVisible()) showInFileManager(this, pathsForEntries(targets));
+    });
     addActionCopy(openEntryTerminalAction_, [this, ref]() { openEntryTerminal(ref); });
     addActionCopy(copyEntryAction_, [this, targets]() { copyEntries(targets); });
     addActionCopy(copyEntryPathAction_, [this, targets]() { copyEntryPaths(targets); });
@@ -952,6 +957,10 @@ void MainWindow::openCurrentEntry() {
     openEntry(currentEntry_);
 }
 
+void MainWindow::showCurrentSelectionInFileManager() {
+    if (entryShortcutAllowed()) showInFileManager(this, pathsForEntries(selectedEntriesOr(currentEntry_)));
+}
+
 void MainWindow::openCurrentEntryTerminal() {
     openEntryTerminal(currentEntry_);
 }
@@ -959,13 +968,13 @@ void MainWindow::openCurrentEntryTerminal() {
 void MainWindow::copyCurrentEntry() {
     if (!entryShortcutAllowed()) return;
 
-    copyEntries(copyTargets(currentEntry_));
+    copyEntries(selectedEntriesOr(currentEntry_));
 }
 
 void MainWindow::copyCurrentEntryPath() {
     if (!entryShortcutAllowed()) return;
 
-    copyEntryPaths(copyTargets(currentEntry_));
+    copyEntryPaths(selectedEntriesOr(currentEntry_));
 }
 
 void MainWindow::copyCurrentDirectoryPath() {

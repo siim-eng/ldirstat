@@ -120,7 +120,7 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 
 - Type in the search field to match paths, or select **Filename only** to search just file names
 - Use **Type** and **Modified** to narrow the results
-- Right-click a result to **Show in Main Window**, **Copy** the file, or **Copy Path**
+- Right-click a result to **Show in Main Window**, **Show in File Manager**, **Copy** the file, or **Copy Path**
 - Press **Ctrl+F** in the main window to search the entire scan
 
 ### File Category Statistics
@@ -168,6 +168,7 @@ Right-click an item in the directory list or graph to open the item menu.
 Common actions include:
 
 - **Open**
+- **Show in File Manager**
 - **Open Terminal**
 - **Copy**
 - **Copy Path**
@@ -178,6 +179,7 @@ For scanned directories, the menu also includes **Find Files…**, **File Catego
 
 Notes:
 
+- **Show in File Manager** selects the items in their containing folder without launching them. If your file manager doesn't support selection, LDirStat opens the folder instead
 - **Copy** copies the selected item(s) to the clipboard so you can paste them into a file manager
 - **Copy Path** copies the selected item path(s) to the clipboard as text
 - The breadcrumb copy button copies the current directory path instead
@@ -199,6 +201,7 @@ Notes:
 | Space / Shift+F10 | Open the focused item's menu in the directory list |
 | F5 | Rescan from the original starting directory |
 | Ctrl+O | Open the selected file or directory |
+| Ctrl+Shift+O | Show the selection in your file manager from the main window or Find Files |
 | Ctrl+T | Open a terminal at the selected location |
 | Ctrl+C | Copy the selected item(s) in the main window or Find Files |
 | Ctrl+Alt+C | Copy the selected item path(s) in the main window or Find Files |

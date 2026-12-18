@@ -5,6 +5,7 @@
 #include "filelistdelegate.h"
 #include "filelisthub.h"
 #include "filelistmodel.h"
+#include "filemanager.h"
 #include "filetypepicker.h"
 #include "iconutil.h"
 #include "modifiedrangedialog.h"
@@ -178,6 +179,13 @@ FileListWindow::FileListWindow(FileListHub *hub,
     showAction_->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
     showAction_->setShortcutContext(Qt::WidgetShortcut);
     table_->addAction(showAction_);
+    showInFileManagerAction_ =
+        new QAction(themedIcon(this, QStringLiteral("system-file-manager-symbolic"), QStyle::SP_DirOpenIcon),
+                    tr("Show in File Manager"),
+                    table_);
+    showInFileManagerAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
+    showInFileManagerAction_->setShortcutContext(Qt::WidgetShortcut);
+    table_->addAction(showInFileManagerAction_);
     copyAction_ = new QAction(themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon), tr("Copy"), table_);
     copyAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_C));
     copyAction_->setShortcutContext(Qt::WidgetShortcut);
@@ -241,6 +249,9 @@ FileListWindow::FileListWindow(FileListHub *hub,
         showInMainWindow(fileAt(index.row()));
     });
     connect(showAction_, &QAction::triggered, this, [this]() { showInMainWindow(fileAt(table_->currentIndex().row())); });
+    connect(showInFileManagerAction_, &QAction::triggered, this, [this]() {
+        showFileInManager(fileAt(table_->currentIndex().row()));
+    });
     connect(copyAction_, &QAction::triggered, this, [this]() { copyFile(fileAt(table_->currentIndex().row())); });
     connect(copyPathAction_, &QAction::triggered, this, [this]() { copyPath(fileAt(table_->currentIndex().row())); });
     connect(table_, &QWidget::customContextMenuRequested, this, &FileListWindow::showContextMenu);
@@ -290,6 +301,11 @@ void FileListWindow::showInMainWindow(EntryRef ref) {
     if (hub_ && ref.valid()) hub_->requestShowEntry(ref);
 }
 
+void FileListWindow::showFileInManager(EntryRef ref) {
+    if (!hub_ || !ref.valid()) return;
+    showInFileManager(this, {entryFullPath(hub_->entries(), hub_->names(), ref)});
+}
+
 void FileListWindow::copyFile(EntryRef ref) const {
     if (!hub_ || !ref.valid()) return;
     copyFilesToClipboard({entryFullPath(hub_->entries(), hub_->names(), ref)});
@@ -315,12 +331,15 @@ void FileListWindow::showContextMenu(QPoint pos) {
         return action;
     };
     const QAction *showAction = addDisplayAction(showAction_);
+    const QAction *showInFileManagerAction = addDisplayAction(showInFileManagerAction_);
     menu.addSeparator();
     const QAction *copyAction = addDisplayAction(copyAction_);
     const QAction *copyPathAction = addDisplayAction(copyPathAction_);
     const QAction *chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
     if (chosen == showAction)
         showInMainWindow(ref);
+    else if (chosen == showInFileManagerAction)
+        showFileInManager(ref);
     else if (chosen == copyAction)
         copyFile(ref);
     else if (chosen == copyPathAction)

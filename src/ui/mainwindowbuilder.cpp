@@ -129,6 +129,12 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
                          MainWindow::tr("Open"),
                          QKeySequence(Qt::CTRL | Qt::Key_O),
                          &MainWindow::openCurrentEntry);
+    configureEntryAction(w->showInFileManagerAction_,
+                         QStringLiteral("system-file-manager-symbolic"),
+                         QStyle::SP_DirOpenIcon,
+                         MainWindow::tr("Show in File Manager"),
+                         QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O),
+                         &MainWindow::showCurrentSelectionInFileManager);
     configureEntryAction(w->openEntryTerminalAction_,
                          QStringLiteral("utilities-terminal-symbolic"),
                          QStyle::SP_ComputerIcon,
