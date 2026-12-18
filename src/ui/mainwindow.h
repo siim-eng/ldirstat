@@ -66,6 +66,7 @@ private slots:
     void onStopScan();
     void openCurrentEntry();
     void openCurrentEntryTerminal();
+    void copyCurrentEntry();
     void copyCurrentEntryPath();
     void copyCurrentDirectoryPath();
     void clearDirectoryBreadcrumb();
@@ -93,13 +94,15 @@ private:
     void clampFrameIfNeeded();
     void setMountInProgress(bool inProgress, const QString &status = {});
     bool isGraphPageVisible() const;
+    bool entryShortcutAllowed() const;
     bool shouldForwardDirListKey(QObject *watched, QEvent *event) const;
     EntryRef graphFocusForEntry(EntryRef ref) const;
     bool isEntryInSubtree(EntryRef ref, EntryRef ancestor) const;
     void setCurrentEntry(EntryRef ref);
     void openEntry(EntryRef ref);
     void openEntryTerminal(EntryRef ref);
-    void copyEntryPath(EntryRef ref);
+    void copyEntries(const std::vector<EntryRef> &refs);
+    void copyEntryPaths(const std::vector<EntryRef> &refs);
     void syncGraphHighlight();
     void syncGraphSelection();
     void updateEntryActions();
@@ -107,6 +110,7 @@ private:
     EntryRef breadcrumbDirectory() const;
     bool dirListSelectionIsActive() const;
     std::vector<EntryRef> actionTargets() const;
+    std::vector<EntryRef> copyTargets(EntryRef fallback) const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
     void clearScanData();
@@ -124,6 +128,7 @@ private:
     void openCategoryStats(EntryRef ref);
     void openModifiedTimeHistogram(EntryRef ref);
     QString pathForEntry(EntryRef ref) const;
+    QStringList pathsForEntries(const std::vector<EntryRef> &refs) const;
 
     QThread *scanThread_ = nullptr;
     QProcess *mountProcess_ = nullptr;
@@ -149,6 +154,7 @@ private:
     QAction *rescanAction_ = nullptr;
     QAction *openEntryAction_ = nullptr;
     QAction *openEntryTerminalAction_ = nullptr;
+    QAction *copyEntryAction_ = nullptr;
     QAction *copyEntryPathAction_ = nullptr;
     QAction *trashEntryAction_ = nullptr;
     QAction *deleteEntryPermanentlyAction_ = nullptr;

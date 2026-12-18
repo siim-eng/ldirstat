@@ -4,16 +4,26 @@
 #include "dialogtesthelpers.h"
 #include "dirlistcolumn.h"
 #include "dirlistview.h"
+#include "filelist/filelisthub.h"
+#include "filelist/filelistwindow.h"
 #include "mainwindow.h"
 
+#include <QAction>
+#include <QClipboard>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMimeData>
+#include <QMouseEvent>
 #include <QScrollBar>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrl>
 
 #include <chrono>
 #include <thread>
@@ -36,6 +46,26 @@ void waitUntil(auto ready) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     REQUIRE(ready());
+}
+
+void triggerPopupAction(QWidget &timerOwner, const QString &text, const QKeySequence &expectedShortcut, auto openMenu) {
+    bool found = false;
+    QTimer::singleShot(20, &timerOwner, [&found, text, expectedShortcut] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) return;
+        for (QAction *action : menu->actions()) {
+            if (action->text() == text) {
+                found = true;
+                CHECK(action->shortcut() == expectedShortcut);
+                menu->setActiveAction(action);
+                press(*menu, Qt::Key_Return);
+                return;
+            }
+        }
+        menu->close();
+    });
+    openMenu();
+    REQUIRE(found);
 }
 
 DirListColumn *showTree(DirListView &view, const test::DialogTestTree &tree) {
@@ -115,9 +145,10 @@ TEST_CASE("Enter and Backspace traverse columns and leave files and empty column
     CHECK(view.selectedEntries() == std::vector{empty});
 }
 
-TEST_CASE("keyboard menus use the focused row, scroll it into view and preserve selection") {
+TEST_CASE("keyboard menus use the focused row, scroll it into view and update selection") {
     test::DialogTestTree tree("/tree");
     const auto first = tree.file(tree.root, "first", 1);
+    const auto second = tree.file(tree.root, "second", 1);
     for (int i = 0; i < 40; ++i)
         tree.file(tree.root, "middle", 1);
     const auto last = tree.file(tree.root, "last", 1);
@@ -131,15 +162,17 @@ TEST_CASE("keyboard menus use the focused row, scroll it into view and preserve 
     press(view, Qt::Key_Space);
     CHECK(menus.empty());
     press(view, Qt::Key_Down);
+    press(view, Qt::Key_Down, Qt::ShiftModifier);
     press(view, Qt::Key_Space);
+    CHECK(view.selectedEntries() == std::vector{first, second});
     press(view, Qt::Key_End, Qt::ControlModifier);
     auto *scroll = column->findChild<QScrollBar *>();
     REQUIRE(scroll);
     scroll->setValue(0);
     press(view, Qt::Key_F10, Qt::ShiftModifier);
-    CHECK(menus == std::vector{first, last});
+    CHECK(menus == std::vector{second, last});
     CHECK(scroll->value() == scroll->maximum());
-    CHECK(view.selectedEntries() == std::vector{first, last});
+    CHECK(view.selectedEntries() == std::vector{last});
 }
 
 TEST_CASE("main window leaves editing keys to the filter and F5 rescans the original root") {
@@ -189,6 +222,174 @@ TEST_CASE("main window leaves editing keys to the filter and F5 rescans the orig
     auto *column = view->findChild<DirListColumn *>();
     REQUIRE(column);
     CHECK(column->rowCount() == 2);
+}
+
+TEST_CASE("main window Copy copies files as MIME data and Copy Path copies paths with shortcuts") {
+    QTemporaryDir root;
+    REQUIRE(root.isValid());
+    const auto writeFile = [&](const QString &name, const QByteArray &bytes) {
+        QFile f(QDir(root.path()).filePath(name));
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        REQUIRE(f.write(bytes) == bytes.size());
+        return QFileInfo(f).absoluteFilePath();
+    };
+    const QString firstPath = writeFile("first file.txt", QByteArray(8192, 'a'));
+    const QString secondPath = writeFile("second.txt", QByteArray(4096, 'b'));
+
+    MainWindow window;
+    window.show();
+    auto *view = window.findChild<DirListView *>();
+    REQUIRE(view);
+    window.scanDirectory(root.path());
+    waitUntil([&] { return view->isEnabled(); });
+
+    QWidget *target = QApplication::focusWidget();
+    press(target ? *target : window, Qt::Key_Home);
+    REQUIRE(view->hasFocus());
+    REQUIRE(view->selectedEntries().size() == 1);
+
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    const auto expectedGnome = [](const QList<QUrl> &urls) {
+        QByteArray data("copy");
+        for (const QUrl &url : urls) {
+            data.append('\n');
+            data.append(url.toEncoded());
+        }
+        return data;
+    };
+
+    // Single selection: Ctrl+C copies file MIME data; Ctrl+Alt+C copies path text.
+    press(*view, Qt::Key_C, Qt::ControlModifier);
+    REQUIRE(clipboard->mimeData() != nullptr);
+    const QList<QUrl> oneUrl = {QUrl::fromLocalFile(firstPath)};
+    CHECK(clipboard->mimeData()->urls() == oneUrl);
+    CHECK(clipboard->mimeData()->data(QStringLiteral("x-special/gnome-copied-files")) == expectedGnome(oneUrl));
+    CHECK_FALSE(clipboard->mimeData()->hasFormat(QStringLiteral("text/plain")));
+
+    press(*view, Qt::Key_C, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(clipboard->text() == firstPath);
+    CHECK_FALSE(clipboard->mimeData()->hasUrls());
+
+    // Multi-selection: Ctrl+C copies all selected files; Ctrl+Alt+C copies newline-joined paths.
+    press(*view, Qt::Key_Down, Qt::ShiftModifier);
+    REQUIRE(view->selectedEntries().size() == 2);
+    const QList<QUrl> twoUrls = {QUrl::fromLocalFile(firstPath), QUrl::fromLocalFile(secondPath)};
+
+    press(*view, Qt::Key_C, Qt::ControlModifier);
+    REQUIRE(clipboard->mimeData() != nullptr);
+    CHECK(clipboard->mimeData()->urls() == twoUrls);
+    CHECK(clipboard->mimeData()->data(QStringLiteral("x-special/gnome-copied-files")) == expectedGnome(twoUrls));
+
+    press(*view, Qt::Key_C, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(clipboard->text() == firstPath + QLatin1Char('\n') + secondPath);
+
+    // Directory list context menu shows shortcuts and triggers Copy Path / Copy on the selection.
+    clipboard->clear();
+    triggerPopupAction(*view, QStringLiteral("Copy Path"), QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C), [&] {
+        press(*view, Qt::Key_Space);
+    });
+    CHECK(clipboard->text() == firstPath + QLatin1Char('\n') + secondPath);
+
+    clipboard->clear();
+    triggerPopupAction(*view, QStringLiteral("Copy"), QKeySequence(Qt::CTRL | Qt::Key_C), [&] { press(*view, Qt::Key_Space); });
+    REQUIRE(clipboard->mimeData() != nullptr);
+    CHECK(clipboard->mimeData()->urls() == twoUrls);
+
+    // Right-clicking an unselected row replaces the selection so Copy only copies the clicked item.
+    press(*view, Qt::Key_Home);
+    REQUIRE(view->selectedEntries().size() == 1);
+    auto *column = view->findChild<DirListColumn *>();
+    REQUIRE(column);
+    const QPoint secondRowPos(column->width() / 2, DirListColumn::kRowHeight + DirListColumn::kRowHeight / 2);
+    clipboard->clear();
+    triggerPopupAction(*view, QStringLiteral("Copy"), QKeySequence(Qt::CTRL | Qt::Key_C), [&] {
+        QMouseEvent click(QEvent::MouseButtonPress,
+                          secondRowPos,
+                          column->mapToGlobal(secondRowPos),
+                          Qt::RightButton,
+                          Qt::RightButton,
+                          Qt::NoModifier);
+        QApplication::sendEvent(column, &click);
+    });
+    REQUIRE(clipboard->mimeData() != nullptr);
+    CHECK(clipboard->mimeData()->urls() == QList<QUrl>{QUrl::fromLocalFile(secondPath)});
+    CHECK(view->selectedEntries().size() == 1);
+
+    // Filter box keeps normal Ctrl+C text copy and blocks entry shortcuts when unfocused-text.
+    auto *filter = view->findChild<QLineEdit *>();
+    REQUIRE(filter);
+    filter->setFocus();
+    filter->setText(QStringLiteral("hello"));
+    filter->selectAll();
+    press(*filter, Qt::Key_C, Qt::ControlModifier);
+    CHECK(clipboard->text() == QStringLiteral("hello"));
+
+    filter->deselect();
+    clipboard->setText(QStringLiteral("sentinel"));
+    press(*filter, Qt::Key_C, Qt::ControlModifier);
+    CHECK(clipboard->text() == QStringLiteral("sentinel"));
+    press(*filter, Qt::Key_C, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(clipboard->text() == QStringLiteral("sentinel"));
+}
+
+TEST_CASE("Find Files supports Copy and Copy Path via shortcuts and right-click menu") {
+    test::DialogTestTree tree("/tree");
+    const auto sub = tree.dir(tree.root, "sub");
+    tree.file(sub, "hello world.txt", 4096);
+
+    FileListHub hub(tree.entries, tree.names, nullptr);
+    hub.openWindow(tree.root, tree.root);
+    auto *window = test::findOpenFileListWindow();
+    REQUIRE(window);
+    test::waitForPublishedResult(window);
+
+    auto *table = window->findChild<QTableView *>();
+    auto *search = window->findChild<QLineEdit *>();
+    REQUIRE(table);
+    REQUIRE(search);
+    REQUIRE(table->model()->rowCount() == 1);
+
+    const QString expectedPath = QStringLiteral("/tree/sub/hello world.txt");
+    const QUrl expectedUrl = QUrl::fromLocalFile(expectedPath);
+    const QByteArray expectedGnome = QByteArray("copy\n") + expectedUrl.toEncoded();
+    QClipboard *clipboard = QGuiApplication::clipboard();
+
+    table->setFocus();
+    table->setCurrentIndex(table->model()->index(0, 0));
+    QApplication::processEvents();
+
+    press(*table, Qt::Key_C, Qt::ControlModifier);
+    REQUIRE(clipboard->mimeData() != nullptr);
+    CHECK(clipboard->mimeData()->urls() == QList<QUrl>{expectedUrl});
+    CHECK(clipboard->mimeData()->data(QStringLiteral("x-special/gnome-copied-files")) == expectedGnome);
+    CHECK_FALSE(clipboard->mimeData()->hasFormat(QStringLiteral("text/plain")));
+
+    press(*table, Qt::Key_C, Qt::ControlModifier | Qt::AltModifier);
+    CHECK(clipboard->text() == expectedPath);
+    CHECK_FALSE(clipboard->mimeData()->hasUrls());
+
+    const auto openTableMenu = [&] {
+        const QRect cellRect = table->visualRect(table->model()->index(0, 0));
+        emit table->customContextMenuRequested(cellRect.center());
+    };
+
+    clipboard->clear();
+    triggerPopupAction(*table, QStringLiteral("Copy Path"), QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C), openTableMenu);
+    CHECK(clipboard->text() == expectedPath);
+
+    clipboard->clear();
+    triggerPopupAction(*table, QStringLiteral("Copy"), QKeySequence(Qt::CTRL | Qt::Key_C), openTableMenu);
+    REQUIRE(clipboard->mimeData() != nullptr);
+    CHECK(clipboard->mimeData()->urls() == QList<QUrl>{expectedUrl});
+
+    // Search field keeps normal Ctrl+C text copy.
+    search->setFocus();
+    search->setText(QStringLiteral("world"));
+    search->selectAll();
+    press(*search, Qt::Key_C, Qt::ControlModifier);
+    CHECK(clipboard->text() == QStringLiteral("world"));
+
+    hub.closeAll();
 }
 
 int main(int argc, char **argv) {

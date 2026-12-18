@@ -120,6 +120,7 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 
 - Type in the search field to match paths, or select **Filename only** to search just file names
 - Use **Type** and **Modified** to narrow the results
+- Right-click a result to **Show in Main Window**, **Copy** the file, or **Copy Path**
 - Press **Ctrl+F** in the main window to search the entire scan
 
 ### File Category Statistics
@@ -168,7 +169,8 @@ Common actions include:
 
 - **Open**
 - **Open Terminal**
-- **Copy to Clipboard**
+- **Copy**
+- **Copy Path**
 - **Move to Trash**
 - **Delete Permanently**
 
@@ -176,7 +178,8 @@ For scanned directories, the menu also includes **Find Files…**, **File Catego
 
 Notes:
 
-- **Copy to Clipboard** copies the selected item path
+- **Copy** copies the selected item(s) to the clipboard so you can paste them into a file manager
+- **Copy Path** copies the selected item path(s) to the clipboard as text
 - The breadcrumb copy button copies the current directory path instead
 - **Open Terminal** opens a terminal in the selected directory, or in the parent folder if you selected a file
 - **Open Terminal** uses `$TERMINAL` if set, then `xdg-terminal-exec`, then the first of `konsole`,
@@ -197,7 +200,8 @@ Notes:
 | F5 | Rescan from the original starting directory |
 | Ctrl+O | Open the selected file or directory |
 | Ctrl+T | Open a terminal at the selected location |
-| Ctrl+C | Copy the selected item path |
+| Ctrl+C | Copy the selected item(s) in the main window or Find Files |
+| Ctrl+Alt+C | Copy the selected item path(s) in the main window or Find Files |
 | Delete | Move selected items to trash |
 | Ctrl+Delete | Permanently delete selected items |
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |

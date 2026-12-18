@@ -1,10 +1,12 @@
 #include "filelistwindow.h"
 
+#include "clipboardutil.h"
 #include "entrytooltip.h"
 #include "filelistdelegate.h"
 #include "filelisthub.h"
 #include "filelistmodel.h"
 #include "filetypepicker.h"
+#include "iconutil.h"
 #include "modifiedrangedialog.h"
 #include "themecolors.h"
 
@@ -176,6 +178,15 @@ FileListWindow::FileListWindow(FileListHub *hub,
     showAction_->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
     showAction_->setShortcutContext(Qt::WidgetShortcut);
     table_->addAction(showAction_);
+    copyAction_ = new QAction(themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon), tr("Copy"), table_);
+    copyAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_C));
+    copyAction_->setShortcutContext(Qt::WidgetShortcut);
+    table_->addAction(copyAction_);
+    copyPathAction_ =
+        new QAction(themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon), tr("Copy Path"), table_);
+    copyPathAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
+    copyPathAction_->setShortcutContext(Qt::WidgetShortcut);
+    table_->addAction(copyPathAction_);
     layout->addWidget(table_, 1);
     // Wide enough to show every column at its initial width, but no wider than the screen.
     int columnsWidth = 0;
@@ -230,6 +241,8 @@ FileListWindow::FileListWindow(FileListHub *hub,
         showInMainWindow(fileAt(index.row()));
     });
     connect(showAction_, &QAction::triggered, this, [this]() { showInMainWindow(fileAt(table_->currentIndex().row())); });
+    connect(copyAction_, &QAction::triggered, this, [this]() { copyFile(fileAt(table_->currentIndex().row())); });
+    connect(copyPathAction_, &QAction::triggered, this, [this]() { copyPath(fileAt(table_->currentIndex().row())); });
     connect(table_, &QWidget::customContextMenuRequested, this, &FileListWindow::showContextMenu);
     connect(rankCheck_, &QCheckBox::toggled, this, [this]() {
         if (queryApplied_ && query_.needsNames()) startFilter();
@@ -277,6 +290,16 @@ void FileListWindow::showInMainWindow(EntryRef ref) {
     if (hub_ && ref.valid()) hub_->requestShowEntry(ref);
 }
 
+void FileListWindow::copyFile(EntryRef ref) const {
+    if (!hub_ || !ref.valid()) return;
+    copyFilesToClipboard({entryFullPath(hub_->entries(), hub_->names(), ref)});
+}
+
+void FileListWindow::copyPath(EntryRef ref) const {
+    if (!hub_ || !ref.valid()) return;
+    copyPathsToClipboard({entryFullPath(hub_->entries(), hub_->names(), ref)});
+}
+
 void FileListWindow::showContextMenu(QPoint pos) {
     const QModelIndex index = table_->indexAt(pos);
     // The clicked file, not the current row: a filter or sort published while the menu is open resets the
@@ -285,10 +308,23 @@ void FileListWindow::showContextMenu(QPoint pos) {
     if (!hub_ || !ref.valid()) return;
     table_->setCurrentIndex(index);
     QMenu menu(this);
-    QAction *showAction = menu.addAction(showAction_->text());
-    showAction->setShortcuts(showAction_->shortcuts()); // shown only; Enter still goes to showAction_
-    showAction->setShortcutContext(Qt::WidgetShortcut);
-    if (menu.exec(table_->viewport()->mapToGlobal(pos)) == showAction) showInMainWindow(ref);
+    auto addDisplayAction = [&menu](const QAction *templateAction) {
+        QAction *action = menu.addAction(templateAction->icon(), templateAction->text());
+        action->setShortcuts(templateAction->shortcuts()); // shown only; shortcuts still go to table_ actions
+        action->setShortcutContext(Qt::WidgetShortcut);
+        return action;
+    };
+    const QAction *showAction = addDisplayAction(showAction_);
+    menu.addSeparator();
+    const QAction *copyAction = addDisplayAction(copyAction_);
+    const QAction *copyPathAction = addDisplayAction(copyPathAction_);
+    const QAction *chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
+    if (chosen == showAction)
+        showInMainWindow(ref);
+    else if (chosen == copyAction)
+        copyFile(ref);
+    else if (chosen == copyPathAction)
+        copyPath(ref);
 }
 
 void FileListWindow::cancelJobs() {

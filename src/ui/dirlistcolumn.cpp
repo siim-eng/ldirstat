@@ -541,7 +541,7 @@ void DirListColumn::requestFocusedContextMenu() {
 
 void DirListColumn::requestContextMenu(int childIndex, QPoint globalPos) {
     if (selectionFlags_[childIndex] == 0) {
-        setSelectionState(childIndex, true);
+        setSingleSelection(childIndex);
         update();
     }
     emit contextMenuRequested(children_[childIndex].ref, globalPos);

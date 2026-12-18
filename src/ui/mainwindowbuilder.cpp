@@ -135,11 +135,17 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
                          MainWindow::tr("Open Terminal"),
                          QKeySequence(Qt::CTRL | Qt::Key_T),
                          &MainWindow::openCurrentEntryTerminal);
+    configureEntryAction(w->copyEntryAction_,
+                         QStringLiteral("edit-copy-symbolic"),
+                         QStyle::SP_FileIcon,
+                         MainWindow::tr("Copy"),
+                         QKeySequence(Qt::CTRL | Qt::Key_C),
+                         &MainWindow::copyCurrentEntry);
     configureEntryAction(w->copyEntryPathAction_,
                          QStringLiteral("edit-copy-symbolic"),
                          QStyle::SP_FileIcon,
-                         MainWindow::tr("Copy to Clipboard"),
-                         QKeySequence(Qt::CTRL | Qt::Key_C),
+                         MainWindow::tr("Copy Path"),
+                         QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C),
                          &MainWindow::copyCurrentEntryPath);
     configureEntryAction(w->trashEntryAction_,
                          QStringLiteral("user-trash-symbolic"),

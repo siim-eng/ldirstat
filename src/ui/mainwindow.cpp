@@ -2,6 +2,7 @@
 #include "appsettings.h"
 #include "mainwindowbuilder.h"
 
+#include "clipboardutil.h"
 #include "dirlistview.h"
 #include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
@@ -17,7 +18,6 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
-#include <QClipboard>
 #include <QCloseEvent>
 #include <QDesktopServices>
 #include <QDialog>
@@ -27,7 +27,6 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QKeyEvent>
@@ -149,6 +148,11 @@ bool MainWindow::isGraphPageVisible() const {
            && flameStack_->currentWidget() == graphTypeStack_;
 }
 
+bool MainWindow::entryShortcutAllowed() const {
+    if (!isGraphPageVisible()) return false;
+    return contextMenuFromDirList_ || !qobject_cast<QLineEdit *>(QApplication::focusWidget());
+}
+
 EntryRef MainWindow::graphFocusForEntry(EntryRef ref) const {
     if (!currentRoot_.valid()) return kNoEntry;
     if (!ref.valid()) return currentRoot_;
@@ -218,13 +222,14 @@ void MainWindow::openEntryTerminal(EntryRef ref) {
                              .arg(dir));
 }
 
-void MainWindow::copyEntryPath(EntryRef ref) {
-    if (!ref.valid() || !isGraphPageVisible()) return;
+void MainWindow::copyEntries(const std::vector<EntryRef> &refs) {
+    if (!isGraphPageVisible()) return;
+    copyFilesToClipboard(pathsForEntries(refs));
+}
 
-    const QString path = pathForEntry(ref);
-    if (path.isEmpty()) return;
-
-    QGuiApplication::clipboard()->setText(path);
+void MainWindow::copyEntryPaths(const std::vector<EntryRef> &refs) {
+    if (!isGraphPageVisible()) return;
+    copyPathsToClipboard(pathsForEntries(refs));
 }
 
 void MainWindow::syncGraphHighlight() {
@@ -246,6 +251,7 @@ void MainWindow::updateEntryActions() {
     const bool enabled = isGraphPageVisible() && currentEntry_.valid();
     if (openEntryAction_) openEntryAction_->setEnabled(enabled);
     if (openEntryTerminalAction_) openEntryTerminalAction_->setEnabled(enabled);
+    if (copyEntryAction_) copyEntryAction_->setEnabled(enabled);
     if (copyEntryPathAction_) copyEntryPathAction_->setEnabled(enabled);
     if (trashEntryAction_) trashEntryAction_->setEnabled(enabled && currentEntry_ != currentRoot_);
     if (deleteEntryPermanentlyAction_) deleteEntryPermanentlyAction_->setEnabled(enabled && currentEntry_ != currentRoot_);
@@ -267,6 +273,16 @@ std::vector<EntryRef> MainWindow::actionTargets() const {
     if (currentEntry_.valid() && currentEntry_ != currentRoot_) refs.push_back(currentEntry_);
 
     return collapseNestedTargets(refs);
+}
+
+std::vector<EntryRef> MainWindow::copyTargets(EntryRef fallback) const {
+    if (dirListSelectionIsActive()) {
+        std::vector<EntryRef> refs = dirListView_->selectedEntries();
+        if (!refs.empty()) return refs;
+    }
+
+    if (fallback.valid()) return {fallback};
+    return {};
 }
 
 std::vector<EntryRef> MainWindow::collapseNestedTargets(const std::vector<EntryRef> &refs) const {
@@ -399,21 +415,23 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
     if (!ref.valid()) return;
 
     contextMenuFromDirList_ = fromDirList;
-
-    QMenu menu(this);
-    if (fromDirList) {
-        menu.addAction(openEntryAction_->icon(), openEntryAction_->text(), this, [this, ref]() { openEntry(ref); });
-        menu.addAction(openEntryTerminalAction_->icon(), openEntryTerminalAction_->text(), this, [this, ref]() {
-            openEntryTerminal(ref);
-        });
-        menu.addAction(copyEntryPathAction_->icon(), copyEntryPathAction_->text(), this, [this, ref]() { copyEntryPath(ref); });
-    } else {
+    if (!fromDirList) {
         setCurrentEntry(ref);
         syncGraphHighlight();
-        menu.addAction(openEntryAction_);
-        menu.addAction(openEntryTerminalAction_);
-        menu.addAction(copyEntryPathAction_);
     }
+
+    const std::vector<EntryRef> targets = fromDirList ? copyTargets(ref) : std::vector<EntryRef>{ref};
+
+    QMenu menu(this);
+    auto addActionCopy = [&menu, this](const QAction *templateAction, auto slot) {
+        QAction *action = menu.addAction(templateAction->icon(), templateAction->text(), this, std::move(slot));
+        action->setShortcut(templateAction->shortcut());
+        action->setShortcutContext(Qt::WidgetShortcut);
+    };
+    addActionCopy(openEntryAction_, [this, ref]() { openEntry(ref); });
+    addActionCopy(openEntryTerminalAction_, [this, ref]() { openEntryTerminal(ref); });
+    addActionCopy(copyEntryAction_, [this, targets]() { copyEntries(targets); });
+    addActionCopy(copyEntryPathAction_, [this, targets]() { copyEntryPaths(targets); });
     addDirectoryActions(&menu, ref);
     if (entryStore_[ref].isMountPoint()) {
         menu.addAction(tr("Continue Scanning at Mount Point"), this, [this, ref]() { startContinueScan(ref); });
@@ -478,6 +496,16 @@ void MainWindow::showFileListEntry(EntryRef ref) {
 QString MainWindow::pathForEntry(EntryRef ref) const {
     if (!ref.valid()) return {};
     return entryFullPath(entryStore_, nameStore_, ref);
+}
+
+QStringList MainWindow::pathsForEntries(const std::vector<EntryRef> &refs) const {
+    QStringList paths;
+    paths.reserve(static_cast<qsizetype>(refs.size()));
+    for (EntryRef ref : refs) {
+        const QString path = pathForEntry(ref);
+        if (!path.isEmpty()) paths.push_back(path);
+    }
+    return paths;
 }
 
 EntryRef MainWindow::breadcrumbDirectory() const {
@@ -928,18 +956,24 @@ void MainWindow::openCurrentEntryTerminal() {
     openEntryTerminal(currentEntry_);
 }
 
+void MainWindow::copyCurrentEntry() {
+    if (!entryShortcutAllowed()) return;
+
+    copyEntries(copyTargets(currentEntry_));
+}
+
 void MainWindow::copyCurrentEntryPath() {
-    copyEntryPath(currentEntry_);
+    if (!entryShortcutAllowed()) return;
+
+    copyEntryPaths(copyTargets(currentEntry_));
 }
 
 void MainWindow::copyCurrentDirectoryPath() {
     const EntryRef focusDir = breadcrumbDirectory();
-    if (!focusDir.valid()) return;
-
     const QString path = pathForEntry(focusDir);
     if (path.isEmpty()) return;
 
-    QGuiApplication::clipboard()->setText(path);
+    copyPathsToClipboard({path});
 }
 
 void MainWindow::clearDirectoryBreadcrumb() {
@@ -991,11 +1025,7 @@ void MainWindow::showAboutDialog() {
 }
 
 void MainWindow::trashCurrentEntry() {
-    if (!isGraphPageVisible()) return;
-    if (!contextMenuFromDirList_) {
-        QWidget *focusWidget = QApplication::focusWidget();
-        if (qobject_cast<QLineEdit *>(focusWidget)) return;
-    }
+    if (!entryShortcutAllowed()) return;
 
     const std::vector<EntryRef> refs = actionTargets();
     if (refs.empty()) return;
@@ -1026,11 +1056,7 @@ void MainWindow::trashCurrentEntry() {
 }
 
 void MainWindow::deleteCurrentEntryPermanently() {
-    if (!isGraphPageVisible()) return;
-    if (!contextMenuFromDirList_) {
-        QWidget *focusWidget = QApplication::focusWidget();
-        if (qobject_cast<QLineEdit *>(focusWidget)) return;
-    }
+    if (!entryShortcutAllowed()) return;
 
     const std::vector<EntryRef> refs = actionTargets();
     if (refs.empty()) return;

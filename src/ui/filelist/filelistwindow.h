@@ -62,6 +62,8 @@ private:
     EntryRef fileAt(int viewRow) const;
     // Show in Main Window; ignored for kNoEntry or once detached from the hub.
     void showInMainWindow(EntryRef ref);
+    void copyFile(EntryRef ref) const;
+    void copyPath(EntryRef ref) const;
     void showContextMenu(QPoint pos);
     // force: run even when the parsed query equals the last applied one.
     void applyQuery(bool force);
@@ -102,7 +104,9 @@ private:
     QCheckBox *rankCheck_ = nullptr; // "Best matches": QueryRequest::rankMatches
     QLabel *diagnosticLabel_ = nullptr;
     QTableView *table_ = nullptr;
-    QAction *showAction_ = nullptr; // Show in Main Window for the current row: Enter
+    QAction *showAction_ = nullptr;     // Show in Main Window for the current row: Enter
+    QAction *copyAction_ = nullptr;     // Copy the current row's file: Ctrl+C
+    QAction *copyPathAction_ = nullptr; // Copy the current row's path: Ctrl+Alt+C
     QLabel *countsLabel_ = nullptr;
     QLabel *busyLabel_ = nullptr;
     QProgressBar *busyBar_ = nullptr;
