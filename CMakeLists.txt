@@ -233,6 +233,12 @@ if(BUILD_TESTING)
     target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
     add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
 
+    add_executable(dirlist_tests tests/dirlist_tests.cpp)
+    target_include_directories(dirlist_tests PRIVATE third_party)
+    target_link_libraries(dirlist_tests PRIVATE ldirstat_ui)
+    add_test(NAME dirlist_tests COMMAND dirlist_tests)
+    set_tests_properties(dirlist_tests PROPERTIES TIMEOUT 30)
+
     add_executable(scanerrorui_tests tests/scanerrorui_tests.cpp)
     target_include_directories(scanerrorui_tests PRIVATE third_party)
     target_link_libraries(scanerrorui_tests PRIVATE ldirstat_ui)

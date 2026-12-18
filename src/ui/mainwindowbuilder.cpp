@@ -105,6 +105,8 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
 
     w->rescanAction_ = w->toolbar_->addAction(themedIcon(w, QStringLiteral("view-refresh-symbolic"), QStyle::SP_BrowserReload),
                                               MainWindow::tr("Rescan"));
+    w->rescanAction_->setShortcut(QKeySequence(Qt::Key_F5));
+    w->rescanAction_->setAutoRepeat(false);
     QObject::connect(w->rescanAction_, &QAction::triggered, w, &MainWindow::onRescan);
 
     auto configureEntryAction = [w](QAction *&action,

@@ -25,7 +25,7 @@ class DirListView : public QWidget {
 public:
     explicit DirListView(QWidget *parent = nullptr);
 
-    bool handleArrowKey(int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+    bool handleKeyPress(const QKeyEvent &event);
     std::vector<EntryRef> selectedEntries() const;
     void setThemeColors(const ThemeColors &colors);
     void setRoot(const DirEntryStore &store, const NameStore &names, EntryRef root);
@@ -49,6 +49,8 @@ private slots:
     void onColumnContextMenuRequested(ldirstat::EntryRef ref, QPoint globalPos);
 
 private:
+    void moveToParentColumn();
+    void enterFocusedDirectory();
     void applyFocusInColumn(int columnIndex,
                             int rowIndex,
                             Qt::KeyboardModifiers modifiers = Qt::NoModifier,

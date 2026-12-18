@@ -93,7 +93,7 @@ private:
     void clampFrameIfNeeded();
     void setMountInProgress(bool inProgress, const QString &status = {});
     bool isGraphPageVisible() const;
-    bool shouldForwardDirListArrowKey(QObject *watched, QEvent *event) const;
+    bool shouldForwardDirListKey(QObject *watched, QEvent *event) const;
     EntryRef graphFocusForEntry(EntryRef ref) const;
     bool isEntryInSubtree(EntryRef ref, EntryRef ancestor) const;
     void setCurrentEntry(EntryRef ref);

@@ -321,6 +321,10 @@ void DirListColumn::rebuild(uint64_t rootSize) {
     if (focusedRef() != previousFocus) emitFocusChanged();
 }
 
+int DirListColumn::rowsPerPage() const {
+    return std::max(1, listRect().height() / kRowHeight);
+}
+
 int DirListColumn::focusedIndex() const {
     if (focusedChildIndex_ < 0 || focusedChildIndex_ >= static_cast<int>(visibleRowByChild_.size())) return -1;
     return visibleRowByChild_[focusedChildIndex_];
@@ -526,6 +530,23 @@ bool DirListColumn::event(QEvent *event) {
     return true;
 }
 
+void DirListColumn::requestFocusedContextMenu() {
+    const int row = focusedIndex();
+    if (row < 0) return;
+
+    ensureRowVisible(row);
+    const int y = row * kRowHeight - scrollBar_->value() + kRowHeight / 2;
+    requestContextMenu(focusedChildIndex_, mapToGlobal(QPoint(listRect().center().x(), y)));
+}
+
+void DirListColumn::requestContextMenu(int childIndex, QPoint globalPos) {
+    if (selectionFlags_[childIndex] == 0) {
+        setSelectionState(childIndex, true);
+        update();
+    }
+    emit contextMenuRequested(children_[childIndex].ref, globalPos);
+}
+
 void DirListColumn::mousePressEvent(QMouseEvent *event) {
     emit activated();
 
@@ -534,11 +555,7 @@ void DirListColumn::mousePressEvent(QMouseEvent *event) {
     if (childIndex < 0) return;
 
     if (event->button() == Qt::RightButton) {
-        if (selectionFlags_[childIndex] == 0) {
-            setSelectionState(childIndex, true);
-            update();
-        }
-        emit contextMenuRequested(children_[childIndex].ref, event->globalPosition().toPoint());
+        requestContextMenu(childIndex, event->globalPosition().toPoint());
         return;
     }
 

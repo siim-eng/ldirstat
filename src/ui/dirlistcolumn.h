@@ -33,7 +33,9 @@ public:
     EntryRef dirRef() const { return dirRef_; }
     QMenu *directoryMenu() const { return directoryMenu_; }
     int rowCount() const { return static_cast<int>(visibleRows_.size()); }
+    int rowsPerPage() const;
     int focusedIndex() const;
+    void requestFocusedContextMenu();
     EntryRef focusedRef() const;
     std::vector<EntryRef> selectedRefs() const;
     int selectionCount() const { return selectedCount_; }
@@ -103,6 +105,7 @@ private:
     int hitTestRow(const QPoint &pos) const;
     void layoutChildWidgets();
     void applyMouseSelection(int childIndex, Qt::KeyboardModifiers modifiers, bool preserveSelection);
+    void requestContextMenu(int childIndex, QPoint globalPos);
     void setSingleSelection(int childIndex);
     void setSelectionState(int childIndex, bool selected);
     void selectVisibleRange(int firstChildIndex, int lastChildIndex);

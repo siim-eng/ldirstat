@@ -14,6 +14,7 @@
 #include "welcomewidget.h"
 #include "windowsettings.h"
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -578,9 +579,8 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         && watched == windowHandle()) {
         QTimer::singleShot(0, this, &MainWindow::clampFrameIfNeeded);
     }
-    if (shouldForwardDirListArrowKey(watched, event)) {
-        auto *keyEvent = static_cast<QKeyEvent *>(event);
-        if (dirListView_->handleArrowKey(keyEvent->key(), keyEvent->modifiers())) return true;
+    if (shouldForwardDirListKey(watched, event)) {
+        if (dirListView_->handleKeyPress(*static_cast<QKeyEvent *>(event))) return true;
     }
 
     return QMainWindow::eventFilter(watched, event);
@@ -604,28 +604,17 @@ void MainWindow::setMountInProgress(bool inProgress, const QString &status) {
     if (QApplication::overrideCursor()) QApplication::restoreOverrideCursor();
 }
 
-bool MainWindow::shouldForwardDirListArrowKey(QObject *watched, QEvent *event) const {
+bool MainWindow::shouldForwardDirListKey(QObject *watched, QEvent *event) const {
     if (!dirListView_ || event->type() != QEvent::KeyPress) return false;
-
-    auto *keyEvent = static_cast<QKeyEvent *>(event);
-    const Qt::KeyboardModifiers supportedModifiers = Qt::ShiftModifier | Qt::ControlModifier;
-    if ((keyEvent->modifiers() & ~supportedModifiers) != Qt::NoModifier) return false;
-
-    switch (keyEvent->key()) {
-    case Qt::Key_Up:
-    case Qt::Key_Down:
-    case Qt::Key_Left:
-    case Qt::Key_Right: break;
-    default: return false;
-    }
 
     if (!isGraphPageVisible()) return false;
     if (!dirListView_->isEnabled() || !dirListView_->isVisible()) return false;
     if (QApplication::activePopupWidget()) return false;
 
     auto *widget = qobject_cast<QWidget *>(watched);
-    if (!widget) return false;
-    if (qobject_cast<QLineEdit *>(widget)) return false;
+    // A key ignored by an editor may propagate through several parents.
+    if (!widget || widget == dirListView_ || (focusWidget() && widget != focusWidget())) return false;
+    if (qobject_cast<QLineEdit *>(widget) || qobject_cast<QAbstractButton *>(widget)) return false;
     if (widget->inherits("QTextEdit") || widget->inherits("QPlainTextEdit") || widget->inherits("QAbstractSpinBox")) {
         return false;
     }
@@ -666,7 +655,7 @@ void MainWindow::startScan(const QString &path) {
     overviewAction_->setText(tr("Overview"));
     rescanAction_->setVisible(true);
     overviewAction_->setEnabled(true);
-    rescanAction_->setEnabled(true);
+    rescanAction_->setEnabled(false);
 
     viewStack_->setCurrentIndex(1);
     flameStack_->setCurrentIndex(0);
@@ -887,6 +876,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     dirListView_->setEnabled(true);
 
     currentRoot_ = root;
+    rescanAction_->setEnabled(true);
     setCurrentEntry(kNoEntry);
     graphFocusDir_ = root;
 

@@ -54,98 +54,93 @@ void DirListView::setThemeColors(const ThemeColors &colors) {
         col->setThemeColors(colors);
 }
 
-bool DirListView::handleArrowKey(int key, Qt::KeyboardModifiers modifiers) {
-    const Qt::KeyboardModifiers supportedModifiers = Qt::ShiftModifier | Qt::ControlModifier;
-    if ((modifiers & ~supportedModifiers) != Qt::NoModifier) return false;
+bool DirListView::handleKeyPress(const QKeyEvent &event) {
+    const auto modifiers = event.modifiers() & ~Qt::KeypadModifier;
+    if (modifiers & ~(Qt::ShiftModifier | Qt::ControlModifier)) return false;
 
+    if (activeColumnIndex_ < 0 || activeColumnIndex_ >= static_cast<int>(columns_.size())) return false;
+
+    const int key = event.key();
+    const bool menu =
+        (key == Qt::Key_Space && modifiers == Qt::NoModifier) || (key == Qt::Key_F10 && modifiers == Qt::ShiftModifier);
+    DirListColumn *column = columns_[activeColumnIndex_];
+    if (menu) {
+        if (event.isAutoRepeat() || column->focusedIndex() < 0) return true;
+        setFocus(Qt::OtherFocusReason);
+        scrollArea_->ensureWidgetVisible(column);
+        column->requestFocusedContextMenu();
+        return true;
+    }
+
+    const int row = column->focusedIndex();
+    const int last = column->rowCount() - 1;
+    int targetRow = 0;
     switch (key) {
-    case Qt::Key_Up:
-    case Qt::Key_Down:
+    case Qt::Key_Home: break;
+    case Qt::Key_End: targetRow = last; break;
+    case Qt::Key_Up: targetRow = row < 0 ? last : row - 1; break;
+    case Qt::Key_Down: targetRow = row + 1; break;
+    case Qt::Key_PageUp: targetRow = row - column->rowsPerPage(); break;
+    case Qt::Key_PageDown: targetRow = row + column->rowsPerPage(); break;
+    case Qt::Key_Backspace:
     case Qt::Key_Left:
-    case Qt::Key_Right: break;
+        if (modifiers != Qt::NoModifier) return false;
+        setFocus(Qt::OtherFocusReason);
+        moveToParentColumn();
+        return true;
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+    case Qt::Key_Right:
+        if (modifiers != Qt::NoModifier) return false;
+        setFocus(Qt::OtherFocusReason);
+        enterFocusedDirectory();
+        return true;
     default: return false;
     }
 
-    if (!hasFocus()) setFocus(Qt::OtherFocusReason);
+    setFocus(Qt::OtherFocusReason);
+    if (last >= 0)
+        applyFocusInColumn(activeColumnIndex_, std::clamp(targetRow, 0, last), modifiers, modifiers == Qt::ControlModifier);
+    return true;
+}
 
-    if (columns_.empty()) return true;
+void DirListView::moveToParentColumn() {
+    if (rootFocused_) return;
+    if (activeColumnIndex_ == 0) {
+        enterRootFocus();
+        return;
+    }
 
-    if (activeColumnIndex_ < 0 || activeColumnIndex_ >= static_cast<int>(columns_.size())) activeColumnIndex_ = 0;
+    DirListColumn *column = columns_[activeColumnIndex_];
+    const EntryRef focusedDir = column->dirRef();
+    const EntryRef parentDir = (*store_)[focusedDir].parent;
 
+    suppressColumnFocusChanges_ = true;
+    truncateColumnsAfter(activeColumnIndex_);
+    setActiveColumnIndex(activeColumnIndex_ - 1);
+    column->clearFocusedEntry();
+    columns_[activeColumnIndex_]->setFocusedRef(focusedDir, true);
+    syncPathHighlights();
+    suppressColumnFocusChanges_ = false;
+
+    emit entrySelected(focusedDir);
+    emit directorySelected(parentDir.valid() ? parentDir : focusedDir);
+}
+
+void DirListView::enterFocusedDirectory() {
     if (rootFocused_) {
-        if (key == Qt::Key_Left) return true;
-
-        const DirListColumn *rootColumn = columns_.front();
-        if (rootColumn->rowCount() == 0) return true;
-
-        const int targetRow = key == Qt::Key_Up ? rootColumn->rowCount() - 1 : 0;
-        applyFocusInColumn(0,
-                           targetRow,
-                           modifiers,
-                           modifiers.testFlag(Qt::ControlModifier) && !modifiers.testFlag(Qt::ShiftModifier));
-        return true;
+        applyFocusInColumn(0, 0);
+        return;
     }
 
     const DirListColumn *column = columns_[activeColumnIndex_];
-    if (!column) return true;
+    const int next = activeColumnIndex_ + 1;
+    if (!column->rowIsDir(column->focusedIndex()) || next >= static_cast<int>(columns_.size())) return;
 
-    if (key == Qt::Key_Left) {
-        if (modifiers != Qt::NoModifier) return true;
-        if (activeColumnIndex_ == 0) {
-            enterRootFocus();
-            return true;
-        }
-
-        const int focusedColumnIndex = activeColumnIndex_;
-        const EntryRef focusedDir = columns_[focusedColumnIndex]->dirRef();
-        const EntryRef parentDir = (*store_)[focusedDir].parent;
-        const int parentColumnIndex = focusedColumnIndex - 1;
-
-        suppressColumnFocusChanges_ = true;
-        truncateColumnsAfter(focusedColumnIndex);
-        setActiveColumnIndex(parentColumnIndex);
-        if (focusedColumnIndex < static_cast<int>(columns_.size())) columns_[focusedColumnIndex]->clearFocusedEntry();
-        rootFocused_ = false;
-        columns_[parentColumnIndex]->setFocusedRef(focusedDir, true);
-        syncPathHighlights();
-        suppressColumnFocusChanges_ = false;
-
-        emit entrySelected(focusedDir);
-        emit directorySelected(parentDir.valid() ? parentDir : focusedDir);
-        return true;
-    }
-
-    if (key == Qt::Key_Right) {
-        if (modifiers != Qt::NoModifier) return true;
-        const int focusedRow = column->focusedIndex();
-        if (focusedRow < 0 || !column->rowIsDir(focusedRow)) return true;
-        if (activeColumnIndex_ + 1 >= static_cast<int>(columns_.size())) return true;
-
-        const DirListColumn *nextColumn = columns_[activeColumnIndex_ + 1];
-        if (nextColumn->rowCount() > 0)
-            applyFocusInColumn(activeColumnIndex_ + 1, 0);
-        else {
-            setActiveColumnIndex(activeColumnIndex_ + 1);
-            rootFocused_ = false;
-        }
-        return true;
-    }
-
-    if (column->rowCount() == 0) return true;
-
-    int focusedRow = column->focusedIndex();
-    if (focusedRow < 0)
-        focusedRow = key == Qt::Key_Up ? column->rowCount() - 1 : 0;
-    else if (key == Qt::Key_Up)
-        focusedRow = std::max(0, focusedRow - 1);
+    if (columns_[next]->rowCount() > 0)
+        applyFocusInColumn(next, 0);
     else
-        focusedRow = std::min(column->rowCount() - 1, focusedRow + 1);
-
-    applyFocusInColumn(activeColumnIndex_,
-                       focusedRow,
-                       modifiers,
-                       modifiers.testFlag(Qt::ControlModifier) && !modifiers.testFlag(Qt::ShiftModifier));
-    return true;
+        setActiveColumnIndex(next);
 }
 
 void DirListView::setRoot(const DirEntryStore &store, const NameStore &names, EntryRef root) {
@@ -227,7 +222,7 @@ void DirListView::selectEntry(EntryRef ref) {
 }
 
 void DirListView::keyPressEvent(QKeyEvent *event) {
-    if (handleArrowKey(event->key(), event->modifiers())) {
+    if (hasFocus() && handleKeyPress(*event)) {
         event->accept();
         return;
     }

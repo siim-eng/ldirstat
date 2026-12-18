@@ -187,8 +187,14 @@ Notes:
 | Shortcut | Action |
 |---|---|
 | Up / Down | Move between items in the current column |
-| Left | Move to the parent column |
-| Right | Open the selected directory |
+| Page Up / Page Down | Move by one page of visible rows in the current column |
+| Home / End | Move to the first or last item that matches the column filter |
+| Shift + Up, Down, Page Up, Page Down, Home or End | Extend the selection to the focused row |
+| Ctrl + Up, Down, Page Up, Page Down, Home or End | Move focus without changing the selection |
+| Left / Backspace | Move to the parent column |
+| Right / Enter | Enter the focused directory. Files stay closed |
+| Space / Shift+F10 | Open the focused item's menu in the directory list |
+| F5 | Rescan from the original starting directory |
 | Ctrl+O | Open the selected file or directory |
 | Ctrl+T | Open a terminal at the selected location |
 | Ctrl+C | Copy the selected item path |
