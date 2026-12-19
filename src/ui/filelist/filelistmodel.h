@@ -54,6 +54,7 @@ public:
 
     // The file row (of the index) at a view row; nullopt for a section row or out of range.
     std::optional<uint32_t> fileRowAt(int viewRow) const;
+    const DirEntry &fileEntry(uint32_t fileRow) const { return entries_[index_->fileRef(fileRow)]; }
     // The Folder and Name cells of a file row as UTF-8 bytes, for highlighting.
     std::string folderPathUtf8(uint32_t fileRow) const;
     std::string_view fileName(uint32_t fileRow) const;

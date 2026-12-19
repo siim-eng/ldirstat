@@ -120,7 +120,12 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 
 - Type in the search field to match paths, or select **Filename only** to search just file names
 - Use **Type** and **Modified** to narrow the results
-- Right-click a result to **Show in Main Window**, **Show in File Manager**, **Copy** the file, or **Copy Path**
+- Ctrl+click to toggle a file, or Shift+click or Shift+arrow to extend the selection. **Actions** lets you select all matches, invert the selection, or clear it.
+- The footer shows the selected count and size on disk. A **≥** means some sizes are unknown. Selecting a file in **Best matches** also selects its copy in the full list. It counts once.
+- Sorting or toggling **Best matches** keeps the selection. Changing the search terms, **Filename only**, **Type**, or **Modified** clears it.
+- Use **Actions** or right-click a selected file to **Copy** the files or **Copy Paths** in result order. Right-clicking an unselected file selects only that file.
+- **Show in Main Window** reveals the current file. **Show in File Manager** requests all selected files. If the desktop cannot reveal them, the first file's folder opens.
+- If a selected path cannot be represented exactly, Find Files warns you and cancels the entire copy or file manager request.
 - Press **Ctrl+F** in the main window to search the entire scan
 
 ### File Category Statistics
@@ -208,6 +213,7 @@ Notes:
 | Delete | Move selected items to trash |
 | Ctrl+Delete | Permanently delete selected items |
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
+| Ctrl+A in Find Files results | Select all filtered matches, including files off screen |
 | Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
 | Delete on the Type or Modified button in Find Files | Clear that filter |
 | Escape or Ctrl+Q in the main window | Quit without confirmation and stop any scan in progress |

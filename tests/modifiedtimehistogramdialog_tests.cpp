@@ -20,6 +20,7 @@
 #include <QTimer>
 #include <QToolButton>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -133,8 +134,8 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, stays
     REQUIRE(window != nullptr);
 
     const QList<QToolButton *> filterButtons = window->findChildren<QToolButton *>(Qt::FindDirectChildrenOnly);
-    REQUIRE(filterButtons.size() == 2);
-    CHECK(filterButtons[1]->text() == QStringLiteral("Custom range"));
+    CHECK(std::ranges::any_of(filterButtons,
+                              [](const QToolButton *button) { return button->text() == QStringLiteral("Custom range"); }));
 
     const QString countsText = waitForPublishedResult(window);
     auto *table = window->findChild<QTableView *>();

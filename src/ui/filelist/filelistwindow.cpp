@@ -5,6 +5,7 @@
 #include "filelistdelegate.h"
 #include "filelisthub.h"
 #include "filelistmodel.h"
+#include "filelistselection.h"
 #include "filemanager.h"
 #include "filetypepicker.h"
 #include "iconutil.h"
@@ -16,13 +17,16 @@
 #include <QCheckBox>
 #include <QDateTime>
 #include <QEvent>
+#include <QFile>
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
 #include <QMenu>
+#include <QMessageBox>
 #include <QProgressBar>
 #include <QScreen>
 #include <QScrollBar>
@@ -64,17 +68,21 @@ bool sameQuery(const FileQuery &a, const FileQuery &b) {
 }
 
 // Total allocated size of rows, for the counts line. Returns false when the request was cancelled.
-bool sumBytes(const std::vector<uint32_t> &rows, const QueryRequest &request, uint64_t &bytes) {
-    bytes = 0;
+bool sumBytes(const std::vector<uint32_t> &rows, const QueryRequest &request, FileListSize &size) {
+    size = {};
     uint32_t sinceCheck = 0;
     for (const uint32_t row : rows) {
         if (++sinceCheck == kSumCheckInterval) {
             sinceCheck = 0;
             if (request.cancel.cancelled()) return false;
         }
-        bytes += (*request.entries)[request.index->fileRef(row)].allocatedSize;
+        size.add((*request.entries)[request.index->fileRef(row)]);
     }
     return true;
+}
+
+QString formatListSize(FileListSize size) {
+    return (size.unknown ? QStringLiteral("≥") : QString()) + formatSizePrecise(size.bytes);
 }
 
 } // namespace
@@ -113,7 +121,8 @@ FileListWindow::FileListWindow(FileListHub *hub,
 
     typeButton_ = new QToolButton(this);
     modifiedButton_ = new QToolButton(this);
-    for (QToolButton *button : {typeButton_, modifiedButton_}) {
+    auto *actionsButton = new QToolButton(this);
+    for (QToolButton *button : {typeButton_, modifiedButton_, actionsButton}) {
         button->setPopupMode(QToolButton::InstantPopup);
         button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         button->setIconSize(QSize(12, 12));
@@ -151,7 +160,12 @@ FileListWindow::FileListWindow(FileListHub *hub,
     table_->setItemDelegateForColumn(FileListModel::NameColumn, delegate);
     table_->setItemDelegateForColumn(FileListModel::FolderColumn, delegate);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    selection_ = new FileListSelection(*model_, table_);
+    auto *defaultSelection = table_->selectionModel();
+    table_->setSelectionModel(selection_);
+    delete defaultSelection;
+    table_->installEventFilter(this);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setShowGrid(false);
     table_->setWordWrap(false);
@@ -175,26 +189,6 @@ FileListWindow::FileListWindow(FileListHub *hub,
     table_->setColumnWidth(FileListModel::GroupColumn, 90);
     table_->setColumnWidth(FileListModel::PermissionsColumn, 112);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
-    showAction_ = new QAction(tr("Show in Main Window"), table_);
-    showAction_->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
-    showAction_->setShortcutContext(Qt::WidgetShortcut);
-    table_->addAction(showAction_);
-    showInFileManagerAction_ =
-        new QAction(themedIcon(this, QStringLiteral("system-file-manager-symbolic"), QStyle::SP_DirOpenIcon),
-                    tr("Show in File Manager"),
-                    table_);
-    showInFileManagerAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
-    showInFileManagerAction_->setShortcutContext(Qt::WidgetShortcut);
-    table_->addAction(showInFileManagerAction_);
-    copyAction_ = new QAction(themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon), tr("Copy"), table_);
-    copyAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_C));
-    copyAction_->setShortcutContext(Qt::WidgetShortcut);
-    table_->addAction(copyAction_);
-    copyPathAction_ =
-        new QAction(themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon), tr("Copy Path"), table_);
-    copyPathAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
-    copyPathAction_->setShortcutContext(Qt::WidgetShortcut);
-    table_->addAction(copyPathAction_);
     layout->addWidget(table_, 1);
     // Wide enough to show every column at its initial width, but no wider than the screen.
     int columnsWidth = 0;
@@ -218,7 +212,10 @@ FileListWindow::FileListWindow(FileListHub *hub,
     busyBar_->setMaximumWidth(120);
     busyBar_->setVisible(false);
     statusLayout->addWidget(busyBar_);
+    selectionLabel_ = new QLabel(this);
+    statusLayout->addWidget(selectionLabel_);
     layout->addLayout(statusLayout);
+    buildActions(actionsButton);
 
     debounceTimer_ = new QTimer(this);
     debounceTimer_->setSingleShot(true);
@@ -234,6 +231,11 @@ FileListWindow::FileListWindow(FileListHub *hub,
         applyQuery(false);
     });
     connect(filenameOnlyCheck_, &QCheckBox::toggled, this, [this](bool checked) {
+        // With no terms the scope changes without launching a new query.
+        if (query_.terms.empty()) {
+            selection_->clear();
+            table_->scrollToTop();
+        }
         searchEdit_->setPlaceholderText(checked ? tr("Search filenames (all words must match)")
                                                 : tr("Search paths (all words must match)"));
         debounceTimer_->stop();
@@ -248,12 +250,6 @@ FileListWindow::FileListWindow(FileListHub *hub,
     connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex &index) {
         showInMainWindow(fileAt(index.row()));
     });
-    connect(showAction_, &QAction::triggered, this, [this]() { showInMainWindow(fileAt(table_->currentIndex().row())); });
-    connect(showInFileManagerAction_, &QAction::triggered, this, [this]() {
-        showFileInManager(fileAt(table_->currentIndex().row()));
-    });
-    connect(copyAction_, &QAction::triggered, this, [this]() { copyFile(fileAt(table_->currentIndex().row())); });
-    connect(copyPathAction_, &QAction::triggered, this, [this]() { copyPath(fileAt(table_->currentIndex().row())); });
     connect(table_, &QWidget::customContextMenuRequested, this, &FileListWindow::showContextMenu);
     connect(rankCheck_, &QCheckBox::toggled, this, [this]() {
         if (queryApplied_ && query_.needsNames()) startFilter();
@@ -279,6 +275,10 @@ FileListWindow::~FileListWindow() {
 
 bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
     if (watched == rootLabel_ && event->type() == QEvent::Resize) updateRootLabel();
+    // When Copy is disabled QTableView would still copy the current cell as text.
+    if (watched == table_ && event->type() == QEvent::KeyPress && !selection_->count()
+        && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy))
+        return true;
     return QWidget::eventFilter(watched, event);
 }
 
@@ -301,49 +301,91 @@ void FileListWindow::showInMainWindow(EntryRef ref) {
     if (hub_ && ref.valid()) hub_->requestShowEntry(ref);
 }
 
-void FileListWindow::showFileInManager(EntryRef ref) {
-    if (!hub_ || !ref.valid()) return;
-    showInFileManager(this, {entryFullPath(hub_->entries(), hub_->names(), ref)});
+void FileListWindow::buildActions(QToolButton *button) {
+    actionsMenu_ = new QMenu(button);
+    button->setText(tr("Actions"));
+    button->setMenu(actionsMenu_);
+    selectAllAction_ = actionsMenu_->addAction(tr("Select All"));
+    selectAllAction_->setShortcut(QKeySequence::SelectAll);
+    invertAction_ = actionsMenu_->addAction(tr("Invert Selection"));
+    clearAction_ = actionsMenu_->addAction(tr("Clear Selection"));
+    actionsMenu_->addSeparator();
+    showAction_ = actionsMenu_->addAction(tr("Show in Main Window"));
+    showAction_->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
+    showInFileManagerAction_ =
+        actionsMenu_->addAction(themedIcon(this, QStringLiteral("system-file-manager-symbolic"), QStyle::SP_DirOpenIcon),
+                                tr("Show in File Manager"));
+    showInFileManagerAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
+    actionsMenu_->addSeparator();
+    const QIcon copyIcon = themedIcon(this, QStringLiteral("edit-copy-symbolic"), QStyle::SP_FileIcon);
+    copyAction_ = actionsMenu_->addAction(copyIcon, tr("Copy"));
+    copyAction_->setShortcuts(QKeySequence::Copy);
+    copyPathAction_ = actionsMenu_->addAction(copyIcon, tr("Copy Path"));
+    copyPathAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
+    for (QAction *action : {selectAllAction_, showAction_, showInFileManagerAction_, copyAction_, copyPathAction_}) {
+        action->setShortcutContext(Qt::WidgetShortcut);
+        table_->addAction(action);
+    }
+    connect(selectAllAction_, &QAction::triggered, this, [this] { selection_->selectAll(); });
+    connect(invertAction_, &QAction::triggered, selection_, &FileListSelection::invert);
+    connect(clearAction_, &QAction::triggered, selection_, &QItemSelectionModel::clearSelection);
+    connect(showAction_, &QAction::triggered, this, [this] { showInMainWindow(fileAt(table_->currentIndex().row())); });
+    connect(showInFileManagerAction_, &QAction::triggered, this, [this] { showInFileManager(this, selectedPaths()); });
+    connect(copyAction_, &QAction::triggered, this, [this] { copyFilesToClipboard(selectedPaths()); });
+    connect(copyPathAction_, &QAction::triggered, this, [this] { copyPathsToClipboard(selectedPaths()); });
+    connect(selection_, &QItemSelectionModel::selectionChanged, this, &FileListWindow::updateActions);
+    connect(selection_, &QItemSelectionModel::currentRowChanged, this, &FileListWindow::updateActions);
+    connect(model_, &QAbstractItemModel::modelReset, this, &FileListWindow::updateActions);
+    updateActions();
 }
 
-void FileListWindow::copyFile(EntryRef ref) const {
-    if (!hub_ || !ref.valid()) return;
-    copyFilesToClipboard({entryFullPath(hub_->entries(), hub_->names(), ref)});
+void FileListWindow::updateActions() {
+    // Both entry points share this popup. Never leave it open against a different selection or snapshot.
+    if (actionsMenu_->isVisible()) actionsMenu_->close();
+    const int count = selection_->count();
+    selectAllAction_->setEnabled(model_->rowCount() > 0);
+    invertAction_->setEnabled(model_->rowCount() > 0);
+    showAction_->setEnabled(count && fileAt(selection_->currentIndex().row()).valid());
+    for (QAction *action : {clearAction_, showInFileManagerAction_, copyAction_, copyPathAction_})
+        action->setEnabled(count > 0);
+    copyPathAction_->setText(count > 1 ? tr("Copy Paths") : tr("Copy Path"));
+    selectionLabel_->setText(count ? tr("%1 selected · %2").arg(QLocale().toString(count), formatListSize(selection_->size()))
+                                   : QString());
 }
 
-void FileListWindow::copyPath(EntryRef ref) const {
-    if (!hub_ || !ref.valid()) return;
-    copyPathsToClipboard({entryFullPath(hub_->entries(), hub_->names(), ref)});
+QStringList FileListWindow::selectedPaths() {
+    QStringList paths;
+    if (!hub_) return paths;
+    paths.reserve(selection_->count());
+    for (const auto &range : selection_->mainSelection()) {
+        for (int row = range.top(); row <= range.bottom(); ++row) {
+            const QByteArray bytes = entryPathBytes(hub_->entries(), hub_->names(), fileAt(row));
+            const QString path = QString::fromUtf8(bytes);
+            // A replacement character could point to a different file.
+            if (QFile::encodeName(path) != bytes) {
+                auto *warning = new QMessageBox(
+                    QMessageBox::Warning,
+                    tr("Find Files"),
+                    tr("A selected path cannot be represented exactly. No paths were copied or sent to the file manager."),
+                    QMessageBox::Ok,
+                    this);
+                warning->setAttribute(Qt::WA_DeleteOnClose);
+                warning->open();
+                return {};
+            }
+            paths.append(path);
+        }
+    }
+    return paths;
 }
 
 void FileListWindow::showContextMenu(QPoint pos) {
     const QModelIndex index = table_->indexAt(pos);
-    // The clicked file, not the current row: a filter or sort published while the menu is open resets the
-    // rows. The ref stays valid as long as the window is attached (the hub detaches before stores change).
-    const EntryRef ref = index.isValid() ? fileAt(index.row()) : kNoEntry;
-    if (!hub_ || !ref.valid()) return;
-    table_->setCurrentIndex(index);
-    QMenu menu(this);
-    auto addDisplayAction = [&menu](const QAction *templateAction) {
-        QAction *action = menu.addAction(templateAction->icon(), templateAction->text());
-        action->setShortcuts(templateAction->shortcuts()); // shown only; shortcuts still go to table_ actions
-        action->setShortcutContext(Qt::WidgetShortcut);
-        return action;
-    };
-    const QAction *showAction = addDisplayAction(showAction_);
-    const QAction *showInFileManagerAction = addDisplayAction(showInFileManagerAction_);
-    menu.addSeparator();
-    const QAction *copyAction = addDisplayAction(copyAction_);
-    const QAction *copyPathAction = addDisplayAction(copyPathAction_);
-    const QAction *chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
-    if (chosen == showAction)
-        showInMainWindow(ref);
-    else if (chosen == showInFileManagerAction)
-        showFileInManager(ref);
-    else if (chosen == copyAction)
-        copyFile(ref);
-    else if (chosen == copyPathAction)
-        copyPath(ref);
+    if (!hub_ || !fileAt(index.row()).valid()) return;
+    selection_->setCurrentIndex(index,
+                                selection_->isSelected(index) ? QItemSelectionModel::NoUpdate
+                                                              : QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    actionsMenu_->popup(table_->viewport()->mapToGlobal(pos));
 }
 
 void FileListWindow::cancelJobs() {
@@ -434,6 +476,7 @@ void FileListWindow::applyQuery(bool force) {
     parsed.query.scope = filenameOnlyCheck_->isChecked() ? TextScope::FileName : TextScope::RelativePath;
 
     if (!force && queryApplied_ && sameQuery(parsed.query, query_)) return;
+    selection_->clear();
     query_ = std::move(parsed.query);
     queryApplied_ = true;
     startFilter();
@@ -606,7 +649,7 @@ void FileListWindow::startFilter() {
         state->invalid = result.invalid;
         if (result.cancelled || result.invalid) return;
         auto snapshot = std::make_shared<FileListSnapshot>();
-        if (!sumBytes(result.rows, request, snapshot->bytes)) return;
+        if (!sumBytes(result.rows, request, snapshot->size)) return;
         snapshot->rows = std::make_shared<const std::vector<uint32_t>>(std::move(result.rows));
         if (!result.ranking.empty()) snapshot->ranking = std::make_shared<const MatchRanking>(std::move(result.ranking));
         snapshot->query = query;
@@ -669,10 +712,17 @@ void FileListWindow::publish(std::shared_ptr<const FileListSnapshot> snapshot) {
     filterRunning_ = false;
     pendingSnapshot_.reset();
     stopBusy();
+    // Only the order or the Best matches strip changed. The window keeps one index and root until detach.
+    const bool preserve = sameQuery(*model_->snapshot()->query, *snapshot->query);
+    FileListViewState state;
+    if (preserve) state = selection_->save(index_->rowsUnder(rootDir_, ListMode::Files));
     model_->setSnapshot(std::move(snapshot));
     updateSectionSpans();
     syncSortIndicator();
-    table_->scrollToTop();
+    if (preserve)
+        selection_->restore(state);
+    else
+        table_->scrollToTop();
     updateCounts();
 }
 
@@ -707,7 +757,7 @@ void FileListWindow::updateCounts() {
     countsLabel_->setText(tr("%1 of %2 files · %3 shown")
                               .arg(locale.toString(static_cast<qulonglong>(shown.rows->size())),
                                    locale.toString(static_cast<qulonglong>(totalFiles_)),
-                                   formatSizePrecise(shown.bytes)));
+                                   formatListSize(shown.size)));
 }
 
 } // namespace ldirstat

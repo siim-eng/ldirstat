@@ -32,17 +32,19 @@ public:
           mainSize_(mainSize) {}
 
     bool hasSections() const { return stripSize_ != 0; }
-    size_t size() const { return hasSections() ? stripSize_ + 2 + mainSize_ : mainSize_; }
+    size_t mainStart() const { return hasSections() ? stripSize_ + 2 : 0; }
+    size_t size() const { return mainStart() + mainSize_; }
     // Only with hasSections().
     static constexpr size_t stripSectionRow() { return 0; }
+    static constexpr size_t stripStart() { return 1; }
     size_t mainSectionRow() const { return stripSize_ + 1; }
 
     Row at(size_t viewRow) const {
         if (!hasSections()) return {Kind::Main, viewRow};
         if (viewRow == stripSectionRow()) return {Kind::StripSection, 0};
-        if (viewRow < mainSectionRow()) return {Kind::Strip, viewRow - 1};
+        if (viewRow < mainSectionRow()) return {Kind::Strip, viewRow - stripStart()};
         if (viewRow == mainSectionRow()) return {Kind::MainSection, 0};
-        return {Kind::Main, viewRow - mainSectionRow() - 1};
+        return {Kind::Main, viewRow - mainStart()};
     }
 
 private:

@@ -64,6 +64,7 @@ add_library(ldirstat_ui STATIC
     src/ui/filelist/filelistfilters.cpp
     src/ui/filelist/filelisthub.cpp
     src/ui/filelist/filelistmodel.cpp
+    src/ui/filelist/filelistselection.cpp
     src/ui/filelist/filelistsnapshot.cpp
     src/ui/filelist/filelistwindow.cpp
     src/ui/filelist/filetypepicker.cpp
@@ -234,9 +235,10 @@ if(BUILD_TESTING)
     target_link_libraries(filelistfilters_tests PRIVATE ldirstat_ui)
     add_test(NAME filelistfilters_tests COMMAND filelistfilters_tests)
 
+    find_package(Qt6 REQUIRED COMPONENTS Test)
     add_executable(dirlist_tests tests/dirlist_tests.cpp tests/fileurlrecorder.h)
     target_include_directories(dirlist_tests PRIVATE third_party)
-    target_link_libraries(dirlist_tests PRIVATE ldirstat_ui Qt6::DBus)
+    target_link_libraries(dirlist_tests PRIVATE ldirstat_ui Qt6::DBus Qt6::Test)
     add_test(NAME dirlist_tests COMMAND dirlist_tests)
     set_tests_properties(dirlist_tests PROPERTIES TIMEOUT 30)
 

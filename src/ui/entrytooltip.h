@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QDateTime>
 #include <QHash>
 #include <QObject>
@@ -21,19 +22,23 @@
 
 namespace ldirstat {
 
-inline QString entryFullPath(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
+inline QByteArray entryPathBytes(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
     std::vector<std::string_view> parts;
     EntryRef cur = ref;
     while (cur.valid()) {
         parts.push_back(names.get(store[cur].name));
         cur = store[cur].parent;
     }
-    QString path;
+    QByteArray path;
     for (int i = static_cast<int>(parts.size()) - 1; i >= 0; --i) {
         if (!path.isEmpty() && !path.endsWith('/')) path += '/';
-        path += QString::fromUtf8(parts[i].data(), static_cast<int>(parts[i].size()));
+        path.append(parts[i].data(), static_cast<qsizetype>(parts[i].size()));
     }
     return path;
+}
+
+inline QString entryFullPath(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
+    return QString::fromUtf8(entryPathBytes(store, names, ref));
 }
 
 inline QString formatSizePrecise(uint64_t bytes) {
