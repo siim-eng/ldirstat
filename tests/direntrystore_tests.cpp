@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <set>
 #include <thread>
 #include <vector>
@@ -161,4 +162,205 @@ TEST_CASE("page allocation failure returns an invalid cursor") {
     store.clear();
     auto again = store.allocateAppendCursor();
     CHECK(again.valid());
+}
+
+namespace {
+
+using ldirstat::EntryType;
+using ldirstat::kNoEntry;
+using ldirstat::ScanProblem;
+
+struct RemovalTree {
+    DirEntryStore store;
+    DirEntryStore::AppendCursor cursor;
+
+    EntryRef leaf(uint64_t size, EntryType type = EntryType::File, uint32_t links = 1) {
+        const EntryRef ref = store.add(cursor);
+        auto &entry = store[ref];
+        entry.type = type;
+        entry.allocatedSize = size;
+        entry.apparentSize = size * 3 + 1;
+        entry.hardLinks = links;
+        return ref;
+    }
+
+    // Children in descending size order. Keep the directory's own bytes in its totals.
+    EntryRef directory(std::initializer_list<EntryRef> children, ScanProblem problem = ScanProblem::None) {
+        const EntryRef ref = store.add(cursor);
+        auto &dir = store[ref];
+        dir.type = EntryType::Directory;
+        dir.allocatedSize = 1;
+        dir.apparentSize = 7;
+        dir.setScanProblem(problem);
+        EntryRef *next = &dir.firstChild;
+        for (EntryRef child : children) {
+            auto &entry = store[child];
+            entry.parent = ref;
+            *next = child;
+            next = &entry.nextSibling;
+            ++dir.childCount;
+            dir.allocatedSize += entry.allocatedSize;
+            dir.apparentSize += apparentContribution(entry);
+            dir.fileCount += entry.isDir() ? entry.fileCount : entry.isFile();
+            if (entry.isDir()) dir.dirCount += entry.dirCount + 1;
+            if (entry.hasIncompleteTotal()) dir.flags |= DirEntry::kIncompleteSubtreeFlag;
+        }
+        return ref;
+    }
+};
+
+} // namespace
+
+TEST_CASE("removeFiles accepts only files and symlinks for a single target") {
+    RemovalTree tree;
+    auto &store = tree.store;
+    const auto file = tree.leaf(8);
+    const auto link = tree.leaf(4, EntryType::Symlink);
+    const auto dir = tree.directory({file, link});
+    const auto root = tree.directory({dir});
+
+    store.removeFiles(std::vector{kNoEntry});
+    store.removeFiles(std::vector{dir});
+    CHECK(store[root].firstChild == dir);
+    CHECK(store[dir].parent == root);
+    CHECK(store[dir].childCount == 2);
+    CHECK(store[root].allocatedSize == 14);
+
+    store.removeFiles(std::vector{file});
+    CHECK_FALSE(store[file].parent.valid());
+    CHECK(store[dir].firstChild == link);
+    CHECK(store[root].fileCount == 0);
+    CHECK(store[root].allocatedSize == 6);
+
+    store.removeFiles(std::vector{link});
+    CHECK_FALSE(store[link].parent.valid());
+    CHECK(store[dir].childCount == 0);
+    CHECK(store[root].allocatedSize == 2);
+}
+
+TEST_CASE("removeFiles matches single removals across branches with shared ancestors") {
+    RemovalTree batch;
+    RemovalTree singles;
+    auto build = [](RemovalTree &tree) {
+        const auto hardLink = tree.leaf(90, EntryType::File, 2);
+        const auto missing = tree.leaf(0);
+        tree.store[missing].setScanProblem(ScanProblem::StatFailed);
+        const auto a = tree.directory({hardLink, tree.leaf(20), missing});
+        tree.store[a].setCacheSubtree(true);
+        const auto symlink = tree.leaf(70, EntryType::Symlink);
+        const auto b = tree.directory({symlink, tree.leaf(30)});
+        const auto direct = tree.leaf(60);
+        const auto group = tree.directory({a, b, direct, tree.leaf(40)});
+        const auto top = tree.leaf(80);
+        tree.directory({group, tree.leaf(110), top, tree.leaf(20)});
+        return std::vector{direct, missing, top, symlink, hardLink};
+    };
+    const auto targets = build(batch);
+    for (EntryRef ref : build(singles))
+        singles.store.remove(ref);
+    batch.store.removeFiles(targets);
+    batch.store.removeFiles(targets); // Detached targets are harmless.
+
+    for (uint32_t i = 0; i < batch.cursor.page->used; ++i) {
+        CAPTURE(i);
+        const auto ref = EntryRef::make(0, i);
+        const auto &actual = batch.store[ref];
+        const auto &expected = singles.store[ref];
+        CHECK(actual.parent == expected.parent);
+        CHECK(actual.firstChild == expected.firstChild);
+        CHECK(actual.nextSibling == expected.nextSibling);
+        CHECK(actual.childCount == expected.childCount);
+        CHECK(actual.allocatedSize == expected.allocatedSize);
+        CHECK(actual.apparentSize == expected.apparentSize);
+        CHECK(actual.flags == expected.flags);
+        if (actual.isDir()) {
+            CHECK(actual.fileCount == expected.fileCount);
+            CHECK(actual.dirCount == expected.dirCount);
+        }
+    }
+}
+
+TEST_CASE("removeFiles keeps problems on surviving entries and ignores unsupported targets") {
+    RemovalTree tree;
+    auto &store = tree.store;
+    const auto special = tree.leaf(8, EntryType::Other);
+    const auto removed = tree.leaf(0);
+    const auto remaining = tree.leaf(0, EntryType::Symlink);
+    store[removed].setScanProblem(ScanProblem::StatFailed);
+    store[remaining].setScanProblem(ScanProblem::StatFailed);
+    const auto dir = tree.directory({removed, remaining}, ScanProblem::ReadFailed);
+    const auto root = tree.directory({special, dir});
+
+    store.removeFiles({});
+    store.removeFiles(std::vector{root, dir, kNoEntry, removed, special, removed});
+    CHECK(store[root].firstChild == special);
+    CHECK(store[special].nextSibling == dir);
+    CHECK(store[dir].firstChild == remaining);
+    CHECK(store[dir].childCount == 1);
+    CHECK(store[root].fileCount == 0);
+    CHECK(store[root].dirCount == 1);
+    CHECK(store[root].allocatedSize == 10);
+    CHECK((store[dir].flags & DirEntry::kIncompleteSubtreeFlag) != 0);
+
+    store.removeFiles(std::vector{remaining, remaining});
+    CHECK_FALSE(store[dir].firstChild.valid());
+    CHECK(store[dir].childCount == 0);
+    CHECK((store[dir].flags & DirEntry::kIncompleteSubtreeFlag) == 0);
+    CHECK(store[dir].scanProblem() == ScanProblem::ReadFailed);
+    CHECK(store[root].hasIncompleteTotal());
+}
+
+TEST_CASE("removeFiles preserves original sibling order on ties regardless of target order") {
+    RemovalTree tree;
+    auto &store = tree.store;
+    const auto first = tree.leaf(100);
+    const auto second = tree.leaf(50);
+    const auto a = tree.directory({first});
+    const auto b = tree.directory({second});
+    const auto c = tree.leaf(1);
+    const auto root = tree.directory({a, b, c});
+
+    SUBCASE("first branch first") {
+        store.removeFiles(std::vector{first, second});
+    }
+    SUBCASE("second branch first") {
+        store.removeFiles(std::vector{second, first});
+    }
+    CHECK(store[root].firstChild == a);
+    CHECK(store[a].nextSibling == b);
+    CHECK(store[b].nextSibling == c);
+    CHECK_FALSE(store[c].nextSibling.valid());
+}
+
+TEST_CASE("removeFiles handles sparse targets and reverse-order removal across arena pages") {
+    RemovalTree tree;
+    auto &store = tree.store;
+    const auto root = tree.directory({});
+    auto &dir = store[root];
+    std::vector<EntryRef> targets;
+    for (uint32_t i = 0; i < DirEntryStore::kEntriesPerPage + 3; ++i) {
+        const auto ref = tree.leaf(1);
+        auto &file = store[ref];
+        file.parent = root;
+        file.nextSibling = dir.firstChild;
+        dir.firstChild = ref;
+        ++dir.fileCount;
+        ++dir.childCount;
+        dir.allocatedSize += file.allocatedSize;
+        dir.apparentSize += file.apparentSize;
+        targets.push_back(ref);
+    }
+
+    store.removeFiles(std::vector{targets.front(), targets[100], targets.back()});
+    CHECK(dir.childCount == DirEntryStore::kEntriesPerPage);
+    CHECK(dir.firstChild == targets[targets.size() - 2]);
+    CHECK(store[targets[101]].nextSibling == targets[99]);
+    CHECK_FALSE(store[targets[1]].nextSibling.valid());
+
+    store.removeFiles(targets);
+    CHECK_FALSE(dir.firstChild.valid());
+    CHECK(dir.childCount == 0);
+    CHECK(dir.fileCount == 0);
+    CHECK(dir.allocatedSize == 1);
+    CHECK(dir.apparentSize == 7);
 }

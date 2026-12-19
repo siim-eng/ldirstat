@@ -7,6 +7,7 @@
 #include <mutex>
 #include <new>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 
 #include "direntry.h"
@@ -139,6 +140,11 @@ public:
         entry.parent = kNoEntry;
         entry.nextSibling = kNoEntry;
     }
+
+    // Exclusive post-scan update on a propagated, size-sorted tree. Detach regular files
+    // and symlinks once each. Ignore kNoEntry, detached entries and other types.
+    // All valid refs must belong to this store.
+    void removeFiles(std::span<const EntryRef> refs);
 
     uint32_t pageCount() const {
         std::shared_lock lock(mutex_);

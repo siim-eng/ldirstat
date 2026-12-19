@@ -34,6 +34,7 @@ endif()
 
 # Core library (no Qt).
 add_library(ldirstat_core STATIC
+    src/core/direntrystore.cpp
     src/core/scanner.cpp
     src/core/scanproblems.cpp
     src/core/scanio.cpp
