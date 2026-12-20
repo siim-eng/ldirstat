@@ -134,7 +134,7 @@ int main(int argc, char *argv[]) {
 
     qInstallMessageHandler(fileMessageHandler);
 
-    ldirstat::MainWindow window;
+    ldirstat::MainWindow window(nullptr, scanPath.isEmpty());
     window.show();
     if (!scanPath.isEmpty()) QTimer::singleShot(0, &window, [&window, scanPath]() { window.scanDirectory(scanPath); });
 

@@ -10,7 +10,6 @@
 #include <string_view>
 #include <unordered_map>
 
-#include <sys/stat.h>
 #include <sys/statvfs.h>
 
 namespace ldirstat {
@@ -183,19 +182,19 @@ std::vector<MountInfo> readProcMounts() {
         mountPoint = decodeProcMountField(mountPoint);
         fsType = decodeProcMountField(fsType);
 
-        struct stat st{};
-        if (stat(mountPoint.c_str(), &st) != 0) continue;
+        // A mount point whose directory was removed: nothing can be scanned there.
+        if (mountPoint.ends_with(" (deleted)")) continue;
 
         MountInfo info;
         info.device = std::move(device);
         info.mountPoint = std::move(mountPoint);
         info.fsType = std::move(fsType);
-        info.dev = st.st_dev;
         info.kind = FileSystems::classifyFileSystem(info.fsType);
         info.totalBytes = 0;
         info.availBytes = 0;
 
-        if (info.kind == FileSystemType::Real || info.kind == FileSystemType::Network) {
+        // Skip Network mounts: statvfs() on a stalled NFS/CIFS share blocks in uninterruptible sleep.
+        if (info.kind == FileSystemType::Real) {
             struct statvfs svfs{};
             if (statvfs(info.mountPoint.c_str(), &svfs) == 0) {
                 info.totalBytes = static_cast<uint64_t>(svfs.f_blocks) * svfs.f_frsize;
@@ -403,13 +402,6 @@ void FileSystems::refresh() {
 
 void FileSystems::readMounts() {
     refresh();
-}
-
-const MountInfo *FileSystems::findByDevice(dev_t dev) const {
-    for (const auto &mount : mounts_) {
-        if (mount.dev == dev) return &mount;
-    }
-    return nullptr;
 }
 
 const VolumeInfo *FileSystems::findVolumeByDevice(std::string_view devicePath) const {

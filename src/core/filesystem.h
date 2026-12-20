@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <sys/types.h>
 #include <vector>
 
 namespace ldirstat {
@@ -21,7 +20,6 @@ struct MountInfo {
     std::string device;
     std::string mountPoint;
     std::string fsType;
-    dev_t dev = 0;
     FileSystemType kind = FileSystemType::Unknown;
     uint64_t totalBytes = 0;
     uint64_t availBytes = 0;
@@ -46,14 +44,11 @@ struct VolumeInfo {
 // Reads mounted filesystems and a unified welcome-screen volume list.
 class FileSystems {
 public:
+    // Reads /proc/mounts and lsblk. Skips stat/statvfs on network mounts so a stalled share cannot block.
     void refresh();
 
     // Compatibility wrapper for existing callers.
     void readMounts();
-
-    // Returns the MountInfo for the mount point that contains the given device,
-    // or nullptr if not found.
-    const MountInfo *findByDevice(dev_t dev) const;
 
     const VolumeInfo *findVolumeByDevice(std::string_view devicePath) const;
 

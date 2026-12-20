@@ -47,7 +47,7 @@ class MainWindow : public QMainWindow {
     friend class MainWindowBuilder;
 
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(QWidget *parent = nullptr, bool loadWelcome = true);
     ~MainWindow() override;
 
     void scanDirectory(const QString &path);

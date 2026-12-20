@@ -22,7 +22,7 @@ Below that is a list of available filesystems and devices.
 
 - Click a mounted filesystem to scan it
 - Click an unmounted device to mount it and then start scanning
-- Mounted entries show the device path, mount point, and free space
+- Mounted entries show the device path, mount point, and free space (network shares show **Mounted** without querying free space, so a stalled share cannot block startup)
 - Currently free space reporting for btrfs file system is not supported
 
 ![Welcome screen](images/welcome.png)

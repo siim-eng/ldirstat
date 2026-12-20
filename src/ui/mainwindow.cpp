@@ -53,7 +53,7 @@
 
 namespace ldirstat {
 
-MainWindow::MainWindow(QWidget *parent)
+MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
     : QMainWindow(parent),
       scanner_(entryStore_, nameStore_) {
     fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
@@ -74,7 +74,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(fileListHub_, &FileListHub::removalRequested, this, &MainWindow::beginRemoval);
 
-    refreshWelcomeScreen();
+    if (loadWelcome) refreshWelcomeScreen();
     updateBreadcrumbPath();
 
     connect(this, &MainWindow::scanComplete, this, &MainWindow::onScanFinished, Qt::QueuedConnection);
