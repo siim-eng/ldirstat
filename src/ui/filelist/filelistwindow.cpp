@@ -18,6 +18,7 @@
 #include <QDateTime>
 #include <QEvent>
 #include <QFile>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -32,6 +33,7 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSizePolicy>
+#include <QStyle>
 #include <QTableView>
 #include <QTimer>
 #include <QToolButton>
@@ -48,6 +50,10 @@ namespace {
 constexpr int kDebounceMs = 150;
 constexpr int kBusyDelayMs = 200;
 constexpr uint32_t kSumCheckInterval = 65536;
+constexpr int kInitialNameWidth = 280;
+constexpr int kInitialFolderWidth = 340;
+constexpr int kMinNameFloor = 140;
+constexpr int kMinFolderFloor = 160;
 
 // First click on a header: size, date and links largest / newest first; name, folder, owner, group and
 // permissions ascending.
@@ -180,14 +186,26 @@ FileListWindow::FileListWindow(FileListHub *hub,
     header->setHighlightSections(false);
     header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     header->setStretchLastSection(false);
-    table_->setColumnWidth(FileListModel::NameColumn, 280);
-    table_->setColumnWidth(FileListModel::FolderColumn, 340);
-    table_->setColumnWidth(FileListModel::SizeColumn, 90);
-    table_->setColumnWidth(FileListModel::ModifiedColumn, 130);
-    table_->setColumnWidth(FileListModel::LinksColumn, 50);
-    table_->setColumnWidth(FileListModel::OwnerColumn, 90);
-    table_->setColumnWidth(FileListModel::GroupColumn, 90);
-    table_->setColumnWidth(FileListModel::PermissionsColumn, 112);
+    const QFontMetrics metrics = table_->fontMetrics();
+    const QFontMetrics fixedMetrics(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    const QStyle *style = table_->style();
+    const int cellPad = 2 * (style->pixelMetric(QStyle::PM_FocusFrameHMargin, nullptr, table_) + 1) + 6;
+    const int sortArrow = style->pixelMetric(QStyle::PM_HeaderMarkSize, nullptr, header);
+    const auto fitFixedColumn = [this, header, sortArrow](int column, int minWidth, int contentWidth) {
+        table_->setColumnWidth(column, std::max({minWidth, header->sectionSizeHint(column) + sortArrow, contentWidth}));
+    };
+    minNameWidth_ = std::max(kMinNameFloor, metrics.averageCharWidth() * 20);
+    minFolderWidth_ = std::max(kMinFolderFloor, metrics.averageCharWidth() * 24);
+    nameShare_ = static_cast<double>(kInitialNameWidth) / (kInitialNameWidth + kInitialFolderWidth);
+    table_->setColumnWidth(FileListModel::NameColumn, kInitialNameWidth);
+    table_->setColumnWidth(FileListModel::FolderColumn, kInitialFolderWidth);
+    fitFixedColumn(FileListModel::SizeColumn, 90, metrics.horizontalAdvance(QStringLiteral("999.9 GB")) + cellPad);
+    fitFixedColumn(FileListModel::ModifiedColumn, 130, metrics.horizontalAdvance(QStringLiteral("2099-12-31 23:59")) + cellPad);
+    fitFixedColumn(FileListModel::LinksColumn, 50, metrics.horizontalAdvance(QStringLiteral("9999")) + cellPad);
+    fitFixedColumn(FileListModel::OwnerColumn, 90, 0);
+    fitFixedColumn(FileListModel::GroupColumn, 90, 0);
+    fitFixedColumn(FileListModel::PermissionsColumn, 112, fixedMetrics.horizontalAdvance(QStringLiteral("rwxr-xr-x")) + cellPad);
+    table_->viewport()->installEventFilter(this);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(table_, 1);
     // Wide enough to show every column at its initial width, but no wider than the screen.
@@ -250,6 +268,13 @@ FileListWindow::FileListWindow(FileListHub *hub,
         busyBar_->setVisible(true);
     });
     connect(header, &QHeaderView::sectionClicked, this, &FileListWindow::onHeaderClicked);
+    connect(header, &QHeaderView::sectionResized, this, [this](int section) {
+        if (resizingColumns_) return;
+        if (section != FileListModel::NameColumn && section != FileListModel::FolderColumn) return;
+        const int nameWidth = table_->columnWidth(FileListModel::NameColumn);
+        const int folderWidth = table_->columnWidth(FileListModel::FolderColumn);
+        if (nameWidth + folderWidth > 0) nameShare_ = static_cast<double>(nameWidth) / (nameWidth + folderWidth);
+    });
     // Not QAbstractItemView::activated: some styles activate on a single click.
     connect(table_, &QTableView::doubleClicked, this, [this](const QModelIndex &index) {
         showInMainWindow(fileAt(index.row()));
@@ -290,6 +315,7 @@ FileListWindow::~FileListWindow() {
 
 bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
     if (watched == rootLabel_ && event->type() == QEvent::Resize) updateRootLabel();
+    if (table_ && watched == table_->viewport() && event->type() == QEvent::Resize) resizeNameAndFolderColumns();
     // When Copy is disabled QTableView would still copy the current cell as text.
     if (watched == table_ && event->type() == QEvent::KeyPress && !selection_->count()
         && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy))
@@ -299,6 +325,31 @@ bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
 
 void FileListWindow::updateRootLabel() {
     rootLabel_->setText(rootLabel_->fontMetrics().elidedText(rootPath_, Qt::ElideMiddle, rootLabel_->contentsRect().width()));
+}
+
+void FileListWindow::resizeNameAndFolderColumns() {
+    const int viewportWidth = table_->viewport()->width();
+    if (viewportWidth <= 0) return;
+
+    int fixedWidth = 0;
+    for (int column = 0; column < FileListModel::ColumnCount; ++column) {
+        if (column != FileListModel::NameColumn && column != FileListModel::FolderColumn)
+            fixedWidth += table_->columnWidth(column);
+    }
+
+    const int available = viewportWidth - fixedWidth;
+    int nameWidth = minNameWidth_;
+    int folderWidth = minFolderWidth_;
+    if (available > minNameWidth_ + minFolderWidth_) {
+        nameWidth = std::clamp(qRound(available * nameShare_), minNameWidth_, available - minFolderWidth_);
+        folderWidth = available - nameWidth;
+    }
+
+    resizingColumns_ = true;
+    if (table_->columnWidth(FileListModel::NameColumn) != nameWidth) table_->setColumnWidth(FileListModel::NameColumn, nameWidth);
+    if (table_->columnWidth(FileListModel::FolderColumn) != folderWidth)
+        table_->setColumnWidth(FileListModel::FolderColumn, folderWidth);
+    resizingColumns_ = false;
 }
 
 void FileListWindow::focusSearch() {

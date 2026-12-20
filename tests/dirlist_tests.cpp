@@ -1371,6 +1371,78 @@ TEST_CASE("Main window removal uses the shared confirmation and closes open sear
     CHECK_FALSE((window && window->isVisible()));
 }
 
+TEST_CASE("Find Files resizes Name and Folder columns with window while enforcing minimums") {
+    test::DialogTestTree tree("/tree");
+    tree.file(tree.root, "file.txt", 4096);
+
+    FileListHub hub(tree.entries, tree.names, nullptr);
+    hub.openWindow(tree.root, tree.root);
+    auto *window = test::findOpenFileListWindow();
+    REQUIRE(window);
+    test::waitForPublishedResult(window);
+
+    auto *table = window->findChild<QTableView *>();
+    REQUIRE(table);
+    auto *header = table->horizontalHeader();
+    REQUIRE(header);
+
+    const auto totalColumnWidth = [table]() {
+        int sum = 0;
+        for (int c = 0; c < FileListModel::ColumnCount; ++c)
+            sum += table->columnWidth(c);
+        return sum;
+    };
+    const auto fixedWidth = [table]() {
+        int sum = 0;
+        for (int c = 0; c < FileListModel::ColumnCount; ++c) {
+            if (c != FileListModel::NameColumn && c != FileListModel::FolderColumn) sum += table->columnWidth(c);
+        }
+        return sum;
+    };
+    const auto resizeAndFlush = [window](int width) {
+        window->resize(width, 620);
+        QApplication::processEvents();
+        QApplication::processEvents();
+    };
+
+    const int initialFixed = fixedWidth();
+    for (int c = 0; c < FileListModel::ColumnCount; ++c) {
+        if (c != FileListModel::NameColumn && c != FileListModel::FolderColumn)
+            CHECK(table->columnWidth(c) >= header->sectionSizeHint(c));
+    }
+
+    // Widening fills the viewport by expanding Name and Folder, leaving other columns fixed.
+    resizeAndFlush(1500);
+    const int wideName = table->columnWidth(FileListModel::NameColumn);
+    const int wideFolder = table->columnWidth(FileListModel::FolderColumn);
+    CHECK(fixedWidth() == initialFixed);
+    CHECK(totalColumnWidth() == table->viewport()->width());
+    CHECK(wideName > 280);
+    CHECK(wideFolder > 340);
+
+    // Shrinking past the minimum clamps Name and Folder at their minimum widths.
+    resizeAndFlush(600);
+    CHECK(fixedWidth() == initialFixed);
+    CHECK(table->columnWidth(FileListModel::NameColumn) >= 140);
+    CHECK(table->columnWidth(FileListModel::FolderColumn) >= 160);
+    CHECK(totalColumnWidth() > table->viewport()->width());
+
+    // Re-growing restores the exact Name/Folder split without drift.
+    resizeAndFlush(1500);
+    CHECK(table->columnWidth(FileListModel::NameColumn) == wideName);
+    CHECK(table->columnWidth(FileListModel::FolderColumn) == wideFolder);
+
+    // A manual Name resize becomes the new share used on future window resizes.
+    table->setColumnWidth(FileListModel::NameColumn, 600);
+    table->setColumnWidth(FileListModel::FolderColumn, 200);
+    QApplication::processEvents();
+    resizeAndFlush(1600);
+    CHECK(totalColumnWidth() == table->viewport()->width());
+    CHECK(table->columnWidth(FileListModel::NameColumn) > table->columnWidth(FileListModel::FolderColumn) * 2);
+
+    hub.closeAll();
+}
+
 int main(int argc, char **argv) {
     QTemporaryDir config;
     if (!config.isValid()) return 1;

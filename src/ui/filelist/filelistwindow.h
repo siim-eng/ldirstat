@@ -91,6 +91,7 @@ private:
     void publish(std::shared_ptr<const FileListSnapshot> snapshot);
     void updateSectionSpans();
     void updateRootLabel();
+    void resizeNameAndFolderColumns();
     void startBusy(const QString &text);
     void stopBusy();
     void showStatus(const QString &text);
@@ -156,6 +157,10 @@ private:
     // Bumped by every new filter or sort, by cancelJobs() and on close. Jobs hold a pointer to it, so the
     // window joins its jobs before it is destroyed.
     std::atomic<uint64_t> cancel_{0};
+    int minNameWidth_ = 0;
+    int minFolderWidth_ = 0;
+    double nameShare_ = 0.0;
+    bool resizingColumns_ = false;
 };
 
 } // namespace ldirstat
