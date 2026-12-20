@@ -51,7 +51,12 @@ public:
 
     // Called by the hub's fence: cancelJobs() before it joins the jobs, detachFromHub() after.
     void cancelJobs();
-    void detachFromHub();
+    void detachFromHub(bool refreshing = false);
+    void attachToHub(FileListHub *hub);
+    bool attachedTo(const FileListHub *hub) const { return hub_ == hub; }
+
+signals:
+    void detached();
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -65,6 +70,7 @@ private:
     void showInMainWindow(EntryRef ref);
     void buildActions(QToolButton *button);
     void updateActions();
+    void requestRemoval(bool permanent);
     QStringList selectedPaths();
     void showContextMenu(QPoint pos);
     // force: run even when the parsed query equals the last applied one.
@@ -115,6 +121,9 @@ private:
     QAction *showInFileManagerAction_ = nullptr;
     QAction *copyAction_ = nullptr;
     QAction *copyPathAction_ = nullptr;
+    QAction *trashAction_ = nullptr;
+    QAction *deleteAction_ = nullptr;
+    QLabel *coverageLabel_ = nullptr;
     QLabel *selectionLabel_ = nullptr;
     QLabel *countsLabel_ = nullptr;
     QLabel *busyLabel_ = nullptr;
@@ -125,6 +134,14 @@ private:
     std::shared_ptr<const FileIndex> index_;
     uint32_t rootDir_ = 0;
     bool ready_ = false;
+    bool published_ = false; // false during filter/sort and after a failed job
+    struct ScrollAnchor {
+        EntryRef top;
+        int vertical = 0;
+        int horizontal = 0;
+        bool inStrip = false;
+    };
+    std::optional<ScrollAnchor> refreshAnchor_;
     bool queryApplied_ = false;
     bool filterRunning_ = false; // until its rows are published, including a follow-up sort
     // A finished filter whose sort spec went stale while it ran: sorted again before it is published.

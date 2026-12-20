@@ -22,6 +22,7 @@ class FileTypePicker : public QWidget {
 public:
     explicit FileTypePicker(QWidget *parent);
 
+    void invalidateCounts() { hasCounts_ = false; }
     bool hasCounts() const { return hasCounts_; }
     // Fills the tree once: categories and types with files, largest first, after an "Any type" row.
     void setCounts(const FileCategoryCounter::Items &items,

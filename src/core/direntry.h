@@ -60,6 +60,7 @@ struct DirEntry {
     static constexpr uint8_t kCacheSubtreeFlag = 0x01;
     static constexpr uint8_t kIncompleteSubtreeFlag = 0x02; // Strict descendants only.
     static constexpr uint8_t kVanishedFlag = 0x04;          // Temporary, unlinked before propagation.
+    static constexpr uint8_t kContinuedMountFlag = 0x40;    // Scanned as a directory, still a mount boundary.
     static constexpr uint8_t kScanProblemShift = 3;
     static constexpr uint8_t kScanProblemMask = 0x07u << kScanProblemShift; // 3-bit ScanProblem value.
 
@@ -96,6 +97,7 @@ struct DirEntry {
 
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }
+    bool isMountBoundary() const { return isMountPoint() || (flags & kContinuedMountFlag) != 0; }
     bool isFile() const { return type == EntryType::File; }
     ScanProblem scanProblem() const { return static_cast<ScanProblem>((flags & kScanProblemMask) >> kScanProblemShift); }
     void setScanProblem(ScanProblem problem) {

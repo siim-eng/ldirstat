@@ -100,7 +100,19 @@ void FileListHub::ensureIndex() {
     });
 }
 
-void FileListHub::closeAll() {
+void FileListHub::setRemovalBusy(bool busy) {
+    removalBusy_ = busy;
+    emit removalBusyChanged();
+}
+
+void FileListHub::reattach(FileListWindow *window, EntryRef scanRoot) {
+    if (!window || !window->isVisible()) return;
+    scanRoot_ = scanRoot;
+    windows_.push_back({window, nullptr});
+    window->attachToHub(this);
+}
+
+void FileListHub::closeAll(const FileListWindow *keep) {
     // Cancel first so every job stops at its next check, then join them all.
     ++indexCancel_;
     for (const OpenWindow &entry : windows_)
@@ -111,8 +123,9 @@ void FileListHub::closeAll() {
 
     const std::vector<OpenWindow> windows = std::exchange(windows_, {});
     for (const OpenWindow &entry : windows) {
-        entry.window->detachFromHub();
-        entry.window->close();
+        const bool refreshing = keep && entry.window == keep;
+        entry.window->detachFromHub(refreshing);
+        if (!refreshing) entry.window->close();
     }
 
     const std::vector<QPointer<QWidget>> auxWindows = std::exchange(auxWindows_, {});

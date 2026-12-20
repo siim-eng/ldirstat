@@ -199,7 +199,8 @@ FileListWindow::FileListWindow(FileListHub *hub,
                       + margins.right();
     resize(std::min(width, screen()->availableGeometry().width()), 620);
 
-    if (hub_->entries()[root_].hasIncompleteTotal()) layout->addWidget(new QLabel(coverageWarning(), this));
+    coverageLabel_ = new QLabel(this);
+    layout->addWidget(coverageLabel_);
     auto *statusLayout = new QHBoxLayout;
     countsLabel_ = new QLabel(this);
     statusLayout->addWidget(countsLabel_, 1);
@@ -224,7 +225,10 @@ FileListWindow::FileListWindow(FileListHub *hub,
     busyTimer_->setSingleShot(true);
     busyTimer_->setInterval(kBusyDelayMs);
 
-    connect(searchEdit_, &QLineEdit::textChanged, debounceTimer_, qOverload<>(&QTimer::start));
+    connect(searchEdit_, &QLineEdit::textChanged, this, [this] {
+        debounceTimer_->start();
+        updateActions();
+    });
     connect(debounceTimer_, &QTimer::timeout, this, [this]() { applyQuery(false); });
     connect(searchEdit_, &QLineEdit::returnPressed, this, [this]() {
         debounceTimer_->stop();
@@ -256,6 +260,15 @@ FileListWindow::FileListWindow(FileListHub *hub,
     });
     syncSortIndicator();
 
+    attachToHub(hub);
+}
+
+void FileListWindow::attachToHub(FileListHub *hub) {
+    hub_ = hub;
+    connect(hub_, &FileListHub::removalBusyChanged, this, &FileListWindow::updateActions);
+    const bool incomplete = hub_->entries()[root_].hasIncompleteTotal();
+    coverageLabel_->setText(incomplete ? coverageWarning() : QString());
+    coverageLabel_->setVisible(incomplete);
     if (hub_->index() || hub_->indexFailed()) {
         onIndexReady();
     } else {
@@ -268,6 +281,8 @@ FileListWindow::FileListWindow(FileListHub *hub,
 FileListWindow::~FileListWindow() {
     ++cancel_;
     if (hub_) {
+        // A child confirmation can release the reservation while QWidget destroys its children.
+        disconnect(hub_, nullptr, this, nullptr);
         hub_->joinJobs(this);
         hub_->windowDestroyed(this);
     }
@@ -322,7 +337,20 @@ void FileListWindow::buildActions(QToolButton *button) {
     copyAction_->setShortcuts(QKeySequence::Copy);
     copyPathAction_ = actionsMenu_->addAction(copyIcon, tr("Copy Path"));
     copyPathAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
-    for (QAction *action : {selectAllAction_, showAction_, showInFileManagerAction_, copyAction_, copyPathAction_}) {
+    actionsMenu_->addSeparator();
+    trashAction_ = actionsMenu_->addAction(themedIcon(this, QStringLiteral("user-trash-symbolic"), QStyle::SP_TrashIcon),
+                                           tr("Move to Trash…"));
+    trashAction_->setShortcut(QKeySequence(Qt::Key_Delete));
+    deleteAction_ =
+        actionsMenu_->addAction(themedIcon(this, QStringLiteral("edit-delete-symbolic"), QStyle::SP_DialogDiscardButton),
+                                tr("Delete Permanently…"));
+    deleteAction_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Delete));
+    trashAction_->setAutoRepeat(false);
+    deleteAction_->setAutoRepeat(false);
+    connect(trashAction_, &QAction::triggered, this, [this] { requestRemoval(false); });
+    connect(deleteAction_, &QAction::triggered, this, [this] { requestRemoval(true); });
+    for (QAction *action :
+         {selectAllAction_, showAction_, showInFileManagerAction_, copyAction_, copyPathAction_, trashAction_, deleteAction_}) {
         action->setShortcutContext(Qt::WidgetShortcut);
         table_->addAction(action);
     }
@@ -348,9 +376,23 @@ void FileListWindow::updateActions() {
     showAction_->setEnabled(count && fileAt(selection_->currentIndex().row()).valid());
     for (QAction *action : {clearAction_, showInFileManagerAction_, copyAction_, copyPathAction_})
         action->setEnabled(count > 0);
+    const bool removable = count && hub_ && published_ && !debounceTimer_->isActive() && !hub_->removalBusy();
+    trashAction_->setEnabled(removable);
+    deleteAction_->setEnabled(removable);
     copyPathAction_->setText(count > 1 ? tr("Copy Paths") : tr("Copy Path"));
     selectionLabel_->setText(count ? tr("%1 selected · %2").arg(QLocale().toString(count), formatListSize(selection_->size()))
                                    : QString());
+}
+
+void FileListWindow::requestRemoval(bool permanent) {
+    if (!hub_ || !published_ || debounceTimer_->isActive() || hub_->removalBusy() || !selection_->count()) return;
+    std::vector<EntryRef> refs;
+    refs.reserve(selection_->count());
+    for (const auto &range : selection_->mainSelection())
+        for (int row = range.top(); row <= range.bottom(); ++row)
+            refs.push_back(fileAt(row));
+    const bool all = refs.size() == model_->snapshot()->rows->size();
+    emit hub_->removalRequested(this, std::move(refs), permanent, all);
 }
 
 QStringList FileListWindow::selectedPaths() {
@@ -392,7 +434,23 @@ void FileListWindow::cancelJobs() {
     ++cancel_;
 }
 
-void FileListWindow::detachFromHub() {
+void FileListWindow::detachFromHub(bool refreshing) {
+    if (refreshing) {
+        const int vertical = table_->verticalScrollBar()->value();
+        const int row = table_->rowAt(0);
+        refreshAnchor_ = ScrollAnchor{vertical ? fileAt(row) : kNoEntry,
+                                      vertical,
+                                      table_->horizontalScrollBar()->value(),
+                                      row < static_cast<int>(model_->rowMap().mainStart())};
+        showStatus(tr("Updating results…"));
+        setEnabled(false);
+    }
+    emit detached();
+    published_ = false;
+    filterRunning_ = false;
+    queryApplied_ = false;
+    pendingSnapshot_.reset();
+    typePicker_->invalidateCounts();
     if (hub_) disconnect(hub_, nullptr, this, nullptr);
     hub_ = nullptr;
     ready_ = false;
@@ -400,8 +458,7 @@ void FileListWindow::detachFromHub() {
     // The Type menu counts files in the stores: no more of it once detached.
     typeMenu_->hide();
     modifiedMenu_->hide();
-    typeButton_->setEnabled(false);
-    modifiedButton_->setEnabled(false);
+    actionsMenu_->hide();
     stopBusy();
     model_->clear();
     index_.reset();
@@ -413,12 +470,14 @@ void FileListWindow::onIndexReady() {
 
     index_ = hub_->index();
     if (!index_) {
+        setEnabled(true);
         showStatus(tr("The file index could not be built."));
         return;
     }
     const std::optional<uint32_t> rootDir = index_->dirIndexOf(root_);
     if (!rootDir) {
         index_.reset();
+        setEnabled(true);
         showStatus(tr("This folder is not part of the scan."));
         return;
     }
@@ -475,7 +534,10 @@ void FileListWindow::applyQuery(bool force) {
     parsed.query.modifiedTime = modifiedTime_;
     parsed.query.scope = filenameOnlyCheck_->isChecked() ? TextScope::FileName : TextScope::RelativePath;
 
-    if (!force && queryApplied_ && sameQuery(parsed.query, query_)) return;
+    if (!force && queryApplied_ && sameQuery(parsed.query, query_)) {
+        updateActions();
+        return;
+    }
     selection_->clear();
     query_ = std::move(parsed.query);
     queryApplied_ = true;
@@ -577,9 +639,11 @@ void FileListWindow::buildModifiedMenu() {
 
 void FileListWindow::editModifiedRange() {
     if (!hub_) return;
-    ModifiedRangeDialog dialog(modifiedTime_, this);
-    if (dialog.exec() != QDialog::Accepted) return;
-    setModifiedFilter(ModifiedPreset::Custom, dialog.range());
+    auto *dialog = new ModifiedRangeDialog(modifiedTime_, this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(this, &FileListWindow::detached, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::accepted, this, [this, dialog] { setModifiedFilter(ModifiedPreset::Custom, dialog->range()); });
+    dialog->open();
 }
 
 void FileListWindow::updateFilterButtons() {
@@ -632,6 +696,8 @@ void FileListWindow::startFilter() {
     const uint64_t ticket = ++cancel_;
     filterRunning_ = true;
     pendingSnapshot_.reset();
+    published_ = false;
+    updateActions();
     startBusy(tr("Searching…"));
 
     struct State {
@@ -661,6 +727,8 @@ void FileListWindow::startFilter() {
         if (!state->snapshot) {
             filterRunning_ = false;
             stopBusy();
+            setEnabled(true);
+            queryApplied_ = false;
             if (state->invalid) showStatus(tr("The search could not be run."));
             return;
         }
@@ -675,11 +743,13 @@ void FileListWindow::startFilter() {
 }
 
 void FileListWindow::startSort() {
-    if (!hub_ || !ready_) return;
+    if (!hub_ || !ready_ || !queryApplied_) return;
     // A running filter re-sorts its own result by the latest sort_ when it finishes (see startFilter).
     if (filterRunning_ && !pendingSnapshot_) return;
 
     const uint64_t ticket = ++cancel_;
+    published_ = false;
+    updateActions();
     startBusy(tr("Sorting…"));
 
     // Immutable snapshot: the model keeps showing it while the worker sorts a copy of its rows and re-picks
@@ -701,6 +771,8 @@ void FileListWindow::startSort() {
         if (!*sorted) {
             filterRunning_ = false;
             pendingSnapshot_.reset();
+            queryApplied_ = false;
+            setEnabled(true);
             stopBusy();
             return;
         }
@@ -713,13 +785,33 @@ void FileListWindow::publish(std::shared_ptr<const FileListSnapshot> snapshot) {
     pendingSnapshot_.reset();
     stopBusy();
     // Only the order or the Best matches strip changed. The window keeps one index and root until detach.
-    const bool preserve = sameQuery(*model_->snapshot()->query, *snapshot->query);
+    published_ = true;
+    const bool preserve = !refreshAnchor_ && sameQuery(*model_->snapshot()->query, *snapshot->query);
     FileListViewState state;
     if (preserve) state = selection_->save(index_->rowsUnder(rootDir_, ListMode::Files));
     model_->setSnapshot(std::move(snapshot));
     updateSectionSpans();
     syncSortIndicator();
-    if (preserve)
+    if (refreshAnchor_) {
+        const auto anchor = *refreshAnchor_;
+        refreshAnchor_.reset();
+        setEnabled(true);
+        // The intermediate empty model reset the scroll range to zero. Let Qt
+        // compute the new range before clamping either scroll position.
+        table_->doItemsLayout();
+        table_->verticalScrollBar()->setValue(anchor.vertical);
+        if (anchor.top.valid()) {
+            // Stay in the main list even if the same file also appears in Best matches.
+            const int first = anchor.inStrip ? 0 : static_cast<int>(model_->rowMap().mainStart());
+            for (int row = first; row < model_->rowCount(); ++row) {
+                if (fileAt(row) == anchor.top) {
+                    table_->scrollTo(model_->index(row, 0), QAbstractItemView::PositionAtTop);
+                    break;
+                }
+            }
+        }
+        table_->horizontalScrollBar()->setValue(anchor.horizontal);
+    } else if (preserve)
         selection_->restore(state);
     else
         table_->scrollToTop();

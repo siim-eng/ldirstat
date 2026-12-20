@@ -20,6 +20,7 @@
 namespace ldirstat {
 
 class FileListWindow;
+Q_MOC_INCLUDE("filelist/filelistwindow.h")
 
 // Owns the FileIndex shared by every File List window and runs their worker jobs (index build, filter,
 // sort). Owned by MainWindow, GUI thread only. File List and tracked scan windows (statistics, histogram)
@@ -27,7 +28,7 @@ class FileListWindow;
 // those still alive when it is destroyed.
 //
 // Single-writer rule: no job or window may read the stores while they change. Before any store mutation
-// MainWindow calls closeAll(), which cancels and joins every job, closes every window and drops the index.
+// MainWindow calls closeAll(), which cancels and joins every job, detaches every window and drops the index.
 class FileListHub : public QObject {
     Q_OBJECT
 
@@ -52,8 +53,13 @@ public:
     // Show in Main Window: emits showEntryRequested(ref) for a file of a window's result.
     void requestShowEntry(EntryRef ref) { emit showEntryRequested(ref); }
 
-    // Mutation fence: cancel, then join, every job; close every window; drop the index.
-    void closeAll();
+    bool removalBusy() const { return removalBusy_; }
+    void setRemovalBusy(bool busy);
+
+    // Cancel and join all jobs before mutation. Only a file-only removal can keep its
+    // initiating window, detached until the store update is complete.
+    void closeAll(const FileListWindow *keep = nullptr);
+    void reattach(FileListWindow *window, EntryRef scanRoot);
 
     // Null until built (or when the build failed). Starts the build on a worker if needed.
     std::shared_ptr<const FileIndex> index() const { return index_; }
@@ -76,6 +82,8 @@ public:
 
 signals:
     void indexReady();
+    void removalBusyChanged();
+    void removalRequested(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all);
     void showEntryRequested(EntryRef ref);
 
 private:
@@ -111,6 +119,7 @@ private:
 
     EntryRef scanRoot_ = kNoEntry;
     std::shared_ptr<const FileIndex> index_;
+    bool removalBusy_ = false;
     bool indexBuilding_ = false;
     bool indexFailed_ = false;
     uint64_t generation_ = 1;

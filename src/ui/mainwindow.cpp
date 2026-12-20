@@ -7,7 +7,9 @@
 #include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
 #include "filelist/filelisthub.h"
+#include "filelist/filelistwindow.h"
 #include "filemanager.h"
+#include "fileremoval.h"
 #include "graphwidget.h"
 #include "modifiedtimehistogramdialog.h"
 #include "recentdirectories.h"
@@ -29,13 +31,14 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
-#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QThread>
@@ -49,17 +52,6 @@
 #include <algorithm>
 
 namespace ldirstat {
-
-namespace {
-
-bool permanentlyRemovePath(const QString &path) {
-    const QFileInfo info(path);
-    // Check symlinks before isDir(); following a directory symlink here would be dangerous.
-    if (info.isSymLink() || !info.isDir()) return QFile::remove(path);
-    return QDir(path).removeRecursively();
-}
-
-} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent),
@@ -80,6 +72,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
+    connect(fileListHub_, &FileListHub::removalRequested, this, &MainWindow::beginRemoval);
+
     refreshWelcomeScreen();
     updateBreadcrumbPath();
 
@@ -88,6 +82,10 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow() {
     if (qApp) qApp->removeEventFilter(this);
+
+    // Request Stop and join before the stores or the origin are torn down.
+    removalWorker_ = {};
+    removal_.reset();
 
     // File List jobs read the stores: join them before anything else is torn down.
     fileListHub_->closeAll();
@@ -255,8 +253,9 @@ void MainWindow::updateEntryActions() {
     if (openEntryTerminalAction_) openEntryTerminalAction_->setEnabled(enabled);
     if (copyEntryAction_) copyEntryAction_->setEnabled(enabled);
     if (copyEntryPathAction_) copyEntryPathAction_->setEnabled(enabled);
-    if (trashEntryAction_) trashEntryAction_->setEnabled(enabled && currentEntry_ != currentRoot_);
-    if (deleteEntryPermanentlyAction_) deleteEntryPermanentlyAction_->setEnabled(enabled && currentEntry_ != currentRoot_);
+    if (trashEntryAction_) trashEntryAction_->setEnabled(enabled && !removal_ && currentEntry_ != currentRoot_);
+    if (deleteEntryPermanentlyAction_)
+        deleteEntryPermanentlyAction_->setEnabled(enabled && !removal_ && currentEntry_ != currentRoot_);
 }
 
 bool MainWindow::dirListSelectionIsActive() const {
@@ -316,6 +315,7 @@ std::vector<EntryRef> MainWindow::collapseNestedTargets(const std::vector<EntryR
 void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs) {
     if (!currentRoot_.valid()) return;
 
+    const bool filesOnly = removal_->fileRoot.valid();
     bool currentEntryRemoved = false;
     bool graphFocusRemoved = false;
     EntryRef fallbackDir = currentRoot_;
@@ -323,6 +323,10 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
     for (EntryRef ref : removedRefs) {
         if (!ref.valid()) continue;
 
+        if (filesOnly) {
+            if (ref == currentEntry_) currentEntryRemoved = true;
+            continue;
+        }
         const EntryRef parentDir = entryStore_[ref].parent;
         if (parentDir.valid()) fallbackDir = parentDir;
 
@@ -330,17 +334,22 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
         graphFocusRemoved = graphFocusRemoved || (graphFocusDir_.valid() && isEntryInSubtree(graphFocusDir_, ref));
     }
 
-    fileListHub_->closeAll();
-    for (EntryRef ref : removedRefs) {
-        if (!isEntryInSubtree(ref, currentRoot_)) continue;
-        entryStore_.remove(ref);
+    if (filesOnly) {
+        fileListHub_->closeAll(removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : nullptr);
+        entryStore_.removeFiles(removedRefs);
+        fileListHub_->reattach(removalOrigin_, currentRoot_);
+    } else {
+        fileListHub_->closeAll();
+        for (EntryRef ref : removedRefs) {
+            if (isEntryInSubtree(ref, currentRoot_)) entryStore_.remove(ref);
+        }
     }
     scanner_.pruneProblems(currentRoot_);
     scanErrorBar_->refresh(/*reveal=*/false);
 
     if (currentEntryRemoved) setCurrentEntry(kNoEntry);
 
-    if (currentEntry_.valid())
+    if (!filesOnly && currentEntry_.valid())
         graphFocusDir_ = graphFocusForEntry(currentEntry_);
     else if (graphFocusRemoved)
         graphFocusDir_ = fallbackDir.valid() ? fallbackDir : currentRoot_;
@@ -353,26 +362,8 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
     syncGraphSelection();
 }
 
-void MainWindow::showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths) {
-    if (failedPaths.isEmpty()) return;
-
-    QStringList lines;
-    const int limit = 8;
-    const int shownCount = std::min(limit, static_cast<int>(failedPaths.size()));
-    for (int i = 0; i < shownCount; ++i)
-        lines.push_back(failedPaths[i]);
-    if (failedPaths.size() > shownCount) lines.push_back(tr("...and %1 more").arg(failedPaths.size() - shownCount));
-
-    QMessageBox::warning(this,
-                         title,
-                         tr("Failed to %1 %2 entr%3:\n%4")
-                             .arg(actionDescription)
-                             .arg(failedPaths.size())
-                             .arg(failedPaths.size() == 1 ? tr("y") : tr("ies"))
-                             .arg(lines.join('\n')));
-}
-
 void MainWindow::startContinueScan(EntryRef ref) {
+    if (removal_) return;
     if (!ref.valid() || !currentRoot_.valid()) return;
     if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
     if (!entryStore_[ref].isMountPoint()) return;
@@ -678,6 +669,7 @@ void MainWindow::onRescan() {
 }
 
 void MainWindow::startScan(const QString &path) {
+    if (removal_) return;
     if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
 
     activeScanMode_ = ScanMode::FullRootScan;
@@ -744,6 +736,7 @@ void MainWindow::scanDirectory(const QString &path) {
 }
 
 void MainWindow::mountAndScan(const QString &devicePath) {
+    if (removal_) return;
     if (devicePath.isEmpty() || mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
 
     setCurrentEntry(kNoEntry);
@@ -1034,70 +1027,175 @@ void MainWindow::showAboutDialog() {
 }
 
 void MainWindow::trashCurrentEntry() {
-    if (!entryShortcutAllowed()) return;
-
-    const std::vector<EntryRef> refs = actionTargets();
-    if (refs.empty()) return;
-
-    const QString prompt = refs.size() == 1 ? tr("Move \"%1\" to trash?").arg(pathForEntry(refs.front()))
-                                            : tr("Move %1 selected entries to trash?").arg(refs.size());
-    const auto answer =
-        QMessageBox::question(this, tr("Move to Trash"), prompt, QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes) return;
-
-    std::vector<EntryRef> removedRefs;
-    removedRefs.reserve(refs.size());
-    QStringList failedPaths;
-    for (EntryRef ref : refs) {
-        const QString path = pathForEntry(ref);
-        if (path.isEmpty()) continue;
-        if (!QFile::moveToTrash(path)) {
-            failedPaths.push_back(path);
-            continue;
-        }
-        removedRefs.push_back(ref);
-    }
-
-    if (removedRefs.empty() && failedPaths.isEmpty()) return;
-
-    if (!removedRefs.empty()) applyPostRemovalState(removedRefs);
-    showBatchFailureDialog(tr("Move to Trash"), tr("move to trash"), failedPaths);
+    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, actionTargets(), false, false);
 }
 
 void MainWindow::deleteCurrentEntryPermanently() {
-    if (!entryShortcutAllowed()) return;
+    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, actionTargets(), true, false);
+}
 
-    const std::vector<EntryRef> refs = actionTargets();
-    if (refs.empty()) return;
+void MainWindow::beginRemoval(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all) {
+    if (removal_ || scanThread_ || mountProcess_ || !currentRoot_.valid() || refs.empty()) return;
+    if (origin && (!origin->attachedTo(fileListHub_) || !origin->isVisible())) return;
+    removalOrigin_ = origin;
+    removal_ = std::make_unique<RemovalBatch>(entryStore_,
+                                              nameStore_,
+                                              currentRoot_,
+                                              origin ? origin->root() : kNoEntry,
+                                              permanent,
+                                              all,
+                                              std::move(refs));
+    fileListHub_->setRemovalBusy(true);
+    updateEntryActions();
+    runRemovalJob(true);
+}
 
-    QString prompt;
-    if (refs.size() == 1) {
-        prompt = tr("Type yes to permanently delete \"%1\".").arg(pathForEntry(refs.front()));
-    } else {
-        prompt = tr("Type yes to permanently delete %1 selected entries.").arg(refs.size());
-    }
+namespace {
 
-    bool ok = false;
-    const QString confirmation = QInputDialog::getText(this, tr("Delete Permanently"), prompt, QLineEdit::Normal, {}, &ok);
-    if (!ok || confirmation != QStringLiteral("yes")) return;
-
-    std::vector<EntryRef> removedRefs;
-    removedRefs.reserve(refs.size());
-    QStringList failedPaths;
-    for (EntryRef ref : refs) {
-        const QString path = pathForEntry(ref);
-        if (path.isEmpty()) continue;
-        if (!permanentlyRemovePath(path)) {
-            failedPaths.push_back(path);
-            continue;
+// Stop, Escape and the title-bar close button all request cancellation.
+// Only the worker completion dismisses the modal dialog.
+class RemovalProgress final : public QDialog {
+public:
+    RemovalProgress(QWidget *parent, const RemovalBatch &batch, bool preparing, std::jthread &worker)
+        : QDialog(parent) {
+        setWindowTitle(batch.title());
+        setWindowModality(Qt::ApplicationModal);
+        auto *layout = new QVBoxLayout(this);
+        auto *label = new QLabel(preparing ? tr("Checking selection…") : tr("Processing files…"), this);
+        layout->addWidget(label);
+        auto *bar = new QProgressBar(this);
+        bar->setRange(0, preparing ? 0 : static_cast<int>(batch.targets.size()));
+        bar->setFormat(QStringLiteral("%v / %m"));
+        layout->addWidget(bar);
+        stop_ = new QPushButton(tr("Stop"), this);
+        layout->addWidget(stop_, 0, Qt::AlignRight);
+        connect(stop_, &QPushButton::clicked, this, [this, &worker, label] {
+            worker.request_stop();
+            stop_->setEnabled(false);
+            label->setText(tr("Stopping…"));
+        });
+        if (!preparing) {
+            auto *timer = new QTimer(this);
+            connect(timer, &QTimer::timeout, this, [&batch, bar] { bar->setValue(batch.processed.load()); });
+            timer->start(100);
         }
-        removedRefs.push_back(ref);
+        QTimer::singleShot(300, this, &QWidget::show);
     }
 
-    if (removedRefs.empty() && failedPaths.isEmpty()) return;
+    void reject() override { stop_->click(); }
 
-    if (!removedRefs.empty()) applyPostRemovalState(removedRefs);
-    showBatchFailureDialog(tr("Delete Permanently"), tr("delete permanently"), failedPaths);
+private:
+    QPushButton *stop_;
+};
+
+} // namespace
+
+QWidget *MainWindow::removalParent() {
+    return removalOrigin_ && removalOrigin_->isVisible() ? static_cast<QWidget *>(removalOrigin_) : this;
+}
+
+void MainWindow::runRemovalJob(bool preparing) {
+    QPointer<QDialog> progress = new RemovalProgress(removalParent(), *removal_, preparing, removalWorker_);
+
+    // Independent of the hub: closing the origin must not drop a partially completed batch.
+    const auto done = [this, preparing, progress] {
+        if (removalWorker_.joinable()) removalWorker_.join();
+        delete progress.data();
+        if (!preparing) {
+            if (!removal_->removed.empty()) applyPostRemovalState(removal_->removed);
+            finishRemoval(removal_->report());
+        } else if (removalWorker_.get_stop_token().stop_requested() || !removalOriginReady()) {
+            finishRemoval({});
+        } else if (!removal_->error.isEmpty() || removal_->targets.empty()) {
+            finishRemoval(removal_->error.isEmpty() ? removal_->prompt : removal_->error);
+        } else {
+            confirmRemoval();
+        }
+    };
+    try {
+        removalWorker_ = std::jthread([this, preparing, done](const std::stop_token &stop) {
+            try {
+                if (preparing)
+                    removal_->prepare(stop);
+                else
+                    removal_->run(stop, [](const QString &path) { return QFile::moveToTrash(path); });
+            } catch (const std::exception &e) {
+                removal_->error = QString::fromLocal8Bit(e.what());
+            } catch (...) {
+                removal_->error = tr("An unexpected error interrupted the operation.");
+            }
+            QMetaObject::invokeMethod(this, done, Qt::QueuedConnection);
+        });
+    } catch (const std::system_error &e) {
+        removal_->error = QString::fromLocal8Bit(e.what());
+        done();
+    }
+}
+
+bool MainWindow::removalOriginReady() const {
+    return !removal_->fileRoot.valid()
+           || (removalOrigin_ && removalOrigin_->isVisible() && removalOrigin_->attachedTo(fileListHub_));
+}
+
+void MainWindow::confirmRemoval() {
+    auto *dialog = new QDialog(removalParent());
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowModality(Qt::ApplicationModal);
+    dialog->setWindowTitle(removal_->title());
+    auto *layout = new QVBoxLayout(dialog);
+    auto *label = new QLabel(dialog);
+    label->setTextFormat(Qt::PlainText);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setWordWrap(true);
+    label->setText(removal_->prompt);
+    layout->addWidget(label);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
+    auto *accept = buttons->addButton(removal_->title(), QDialogButtonBox::AcceptRole);
+    accept->setAutoDefault(false);
+    if (removal_->permanent) {
+        auto *input = new QLineEdit(dialog);
+        layout->addWidget(input);
+        input->setFocus();
+        accept->setEnabled(false);
+        connect(input, &QLineEdit::textChanged, dialog, [accept](const QString &text) {
+            accept->setEnabled(text == QStringLiteral("yes"));
+            accept->setDefault(accept->isEnabled());
+        });
+    } else {
+        buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+    }
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    if (removalOrigin_) connect(removalOrigin_, &FileListWindow::detached, dialog, &QDialog::reject);
+    // Deleting the parent can destroy a dialog without emitting finished().
+    const auto destroyed = connect(dialog, &QObject::destroyed, this, [this] {
+        if (removal_) finishRemoval({});
+    });
+    connect(dialog, &QDialog::finished, this, [this, destroyed, accept](int result) {
+        disconnect(destroyed);
+        if (!removal_) return;
+        if (result != QDialog::Accepted || !accept->isEnabled() || !removalOriginReady()) {
+            finishRemoval({});
+            return;
+        }
+        runRemovalJob(false);
+    }, Qt::SingleShotConnection);
+    dialog->show();
+}
+
+void MainWindow::finishRemoval(const QString &message) {
+    if (!message.isEmpty()) {
+        auto *box = new QMessageBox(QMessageBox::Warning, removal_->title(), {}, QMessageBox::Ok, removalParent());
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->setTextFormat(Qt::PlainText);
+        box->setText(message);
+        box->open();
+    }
+    removal_.reset();
+    removalOrigin_.clear();
+    fileListHub_->setRemovalBusy(false);
+    updateEntryActions();
 }
 
 void MainWindow::showEntryContextMenu(EntryRef ref, QPoint globalPos) {

@@ -57,6 +57,7 @@ target_link_libraries(ldirstat_core PRIVATE pthread)
 # UI library (Qt).
 add_library(ldirstat_ui STATIC
     src/ui/mainwindow.cpp
+    src/ui/fileremoval.cpp
     src/ui/mainwindowbuilder.cpp
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp

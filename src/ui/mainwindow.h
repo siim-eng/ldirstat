@@ -1,8 +1,11 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QThread>
+#include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "direntrystore.h"
@@ -28,6 +31,8 @@ namespace ldirstat {
 
 class DirListView;
 class FileListHub;
+class FileListWindow;
+struct RemovalBatch;
 class FlameGraphWidget;
 class GraphWidget;
 class HeaderTreeMapWidget;
@@ -113,10 +118,15 @@ private:
     std::vector<EntryRef> actionTargets() const;
     std::vector<EntryRef> selectedEntriesOr(EntryRef fallback) const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
+    void beginRemoval(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all);
+    void runRemovalJob(bool preparing);
+    bool removalOriginReady() const;
+    QWidget *removalParent();
+    void confirmRemoval();
+    void finishRemoval(const QString &message);
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
     void clearScanData();
     void showTruncatedScanWarning();
-    void showBatchFailureDialog(const QString &title, const QString &actionDescription, const QStringList &failedPaths);
     void startContinueScan(EntryRef ref);
     void addDirectoryActions(QMenu *menu, EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
@@ -148,6 +158,10 @@ private:
     EntryRef graphFocusDir_ = kNoEntry;
     ThemeColors themeColors_;
     FileListHub *fileListHub_ = nullptr; // child QObject; closeAll() before every store mutation
+
+    std::unique_ptr<RemovalBatch> removal_;
+    QPointer<FileListWindow> removalOrigin_;
+    std::jthread removalWorker_;
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;

@@ -257,6 +257,7 @@ void Scanner::commitContinueScan(EntryRef root) {
 
     DirEntry &rootEntry = entryStore_[root];
     rootEntry.type = EntryType::Directory;
+    rootEntry.flags |= DirEntry::kContinuedMountFlag;
     publishedProblems_.merge(std::move(pendingProblems_));
 
     EntryRef ancestor = rootEntry.parent;

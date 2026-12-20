@@ -711,6 +711,8 @@ TEST_CASE("revertContinueScan restores ancestor totals exactly and commit adds b
 
     REQUIRE(fixture.scanner.continueScan(fixture.mountRef, 3));
     fixture.scanner.commitContinueScan(fixture.mountRef);
+    CHECK(fixture.entryStore[fixture.mountRef].isMountBoundary());
+    CHECK_FALSE(fixture.entryStore[fixture.mountRef].isMountPoint());
     CHECK(root.allocatedSize == 4096 + continued.allocatedSize);
     CHECK(root.apparentSize == 123 + continued.apparentSize);
     CHECK(root.fileCount == continued.fileCount);

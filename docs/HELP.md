@@ -128,6 +128,15 @@ Open **Directory Actions** next to a column's filter to analyze that column's di
 - If a selected path cannot be represented exactly, Find Files warns you and cancels the entire copy or file manager request.
 - Press **Ctrl+F** in the main window to search the entire scan
 
+#### Removing search results
+
+Choose **Move to Trash…** or **Delete Permanently…** from **Actions** or the right-click menu. Only selected results are included. Wait for a pending search or sort to finish first.
+
+- Review the count, size on disk and path preview. Find Files skips special files, entries with unreadable metadata and paths it cannot represent exactly. Removing a symbolic link leaves its target intact.
+- **Move to Trash** defaults to **Cancel**. If Trash is unavailable, the file stays in place. Permanent deletion requires typing `yes` and cannot be undone.
+- For longer operations, **Stop** finishes the current item and leaves the rest untouched. The dialog shows **Stopping…** until that item finishes. The result shows any failures, skipped items and unprocessed items. Trash and hard links can keep space in use.
+- After any success, the same search refreshes with an empty selection. Other scan-related windows close. If no files were removed, the selection stays in place.
+
 ### File Category Statistics
 
 **File Category Statistics…** shows a category breakdown for the current subtree.
@@ -182,6 +191,8 @@ Common actions include:
 
 For scanned directories, the menu also includes **Find Files…**, **File Category Statistics…**, and **Modified Time Histogram…**. For skipped mount points, choose **Continue Scanning at Mount Point**.
 
+**Move to Trash** and **Delete Permanently** skip mount points and folders containing them, even after you continue a scan. To remove files on a mounted drive, select the files inside it. Permanent folder deletion stops if it encounters a new mount point. Files already removed before that error cannot be recovered by LDirStat.
+
 Notes:
 
 - **Show in File Manager** selects the items in their containing folder without launching them. If your file manager doesn't support selection, LDirStat opens the folder instead
@@ -210,8 +221,8 @@ Notes:
 | Ctrl+T | Open a terminal at the selected location |
 | Ctrl+C | Copy the selected item(s) in the main window or Find Files |
 | Ctrl+Alt+C | Copy the selected item path(s) in the main window or Find Files |
-| Delete | Move selected items to trash |
-| Ctrl+Delete | Permanently delete selected items |
+| Delete | Move selected items to Trash in the main window or Find Files results |
+| Ctrl+Delete | Permanently delete selected items in the main window or Find Files results |
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
 | Ctrl+A in Find Files results | Select all filtered matches, including files off screen |
 | Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
