@@ -12,6 +12,7 @@
 #include "fileremoval.h"
 #include "graphwidget.h"
 #include "modifiedtimehistogramdialog.h"
+#include "mountspacebar.h"
 #include "recentdirectories.h"
 #include "scanerrors.h"
 #include "scanprogresswidget.h"
@@ -77,6 +78,7 @@ MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
     if (loadWelcome) refreshWelcomeScreen();
     updateBreadcrumbPath();
 
+    qRegisterMetaType<MountInfo>();
     connect(this, &MainWindow::scanComplete, this, &MainWindow::onScanFinished, Qt::QueuedConnection);
 }
 
@@ -388,9 +390,10 @@ void MainWindow::startContinueScan(EntryRef ref) {
     pendingContinueMount_ = ref;
 
     const int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
-    scanThread_ = QThread::create([this, ref, workers]() {
+    const auto path = entryPathBytes(entryStore_, nameStore_, ref).toStdString();
+    scanThread_ = QThread::create([this, ref, workers, path]() {
         const bool success = scanner_.continueScan(ref, workers);
-        emit scanComplete(success ? ref : kNoEntry);
+        emit scanComplete(success ? ref : kNoEntry, success && !scanner_.stopped() ? queryMountInfo(path) : MountInfo{});
     });
     scanThread_->start();
 }
@@ -515,6 +518,16 @@ EntryRef MainWindow::breadcrumbDirectory() const {
     return currentRoot_;
 }
 
+const MountInfo *MainWindow::mountInfoFor(EntryRef directory) const {
+    // Even an unidentified continued mount owns its subtree. Only skipped mounts fall through.
+    for (EntryRef dir = directory; dir.valid(); dir = entryStore_[dir].parent) {
+        for (const auto &[root, info] : mountInfos_) {
+            if (root == dir) return &info;
+        }
+    }
+    return nullptr;
+}
+
 void MainWindow::navigateToEntry(EntryRef ref) {
     if (!ref.valid()) return;
 
@@ -533,6 +546,7 @@ void MainWindow::updateBreadcrumbPath() {
     }
 
     const EntryRef focusDir = breadcrumbDirectory();
+    mountSpaceBar_->setMount(mountInfoFor(focusDir));
     const QString path = pathForEntry(focusDir);
     const QString rootPath = pathForEntry(currentRoot_);
 
@@ -719,12 +733,14 @@ void MainWindow::startScan(const QString &path) {
             scanner_.propagate(root);
             scanner_.sortBySize(workers);
         }
-        emit scanComplete(root);
+        emit scanComplete(root, root.valid() && !scanner_.stopped() ? queryMountInfo(scanPath) : MountInfo{});
     });
     scanThread_->start();
 }
 
 void MainWindow::clearScanData() {
+    mountInfos_.clear();
+    mountSpaceBar_->setMount(nullptr);
     fileListHub_->closeAll();
     scanner_.clearProblems();
     entryStore_.clear();
@@ -806,7 +822,7 @@ void MainWindow::onStopScan() {
     scanner_.stop();
 }
 
-void MainWindow::onScanFinished(EntryRef root) {
+void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
     scanPollTimer_->stop();
 
     if (scanThread_) {
@@ -832,6 +848,7 @@ void MainWindow::onScanFinished(EntryRef root) {
         } else {
             onScanPollTick();
             scanner_.commitContinueScan(continuedMount);
+            mountInfos_.emplace_back(continuedMount, std::move(mount));
             continueSucceeded = true;
         }
 
@@ -902,6 +919,7 @@ void MainWindow::onScanFinished(EntryRef root) {
     dirListView_->setEnabled(true);
 
     currentRoot_ = root;
+    mountInfos_.emplace_back(root, std::move(mount));
     rescanAction_->setEnabled(true);
     setCurrentEntry(kNoEntry);
     graphFocusDir_ = root;
@@ -1097,11 +1115,23 @@ QWidget *MainWindow::removalParent() {
 void MainWindow::runRemovalJob(bool preparing) {
     QPointer<QDialog> progress = new RemovalProgress(removalParent(), *removal_, preparing, removalWorker_);
 
+    // A deletion or Trash destination can affect other roots on the same storage pool.
+    std::vector<std::pair<EntryRef, std::string>> localRoots;
+    if (!preparing) {
+        for (const auto &[root, info] : mountInfos_) {
+            if (info.isLocal()) localRoots.emplace_back(root, entryPathBytes(entryStore_, nameStore_, root).toStdString());
+        }
+    }
+
     // Independent of the hub: closing the origin must not drop a partially completed batch.
-    const auto done = [this, preparing, progress] {
+    const auto done = [this, preparing, progress](MountInfos refreshed) {
         if (removalWorker_.joinable()) removalWorker_.join();
         delete progress.data();
         if (!preparing) {
+            for (auto &[root, info] : refreshed) {
+                auto it = std::ranges::find(mountInfos_, root, &MountInfos::value_type::first);
+                if (it != mountInfos_.end()) it->second = std::move(info);
+            }
             if (!removal_->removed.empty()) applyPostRemovalState(removal_->removed);
             finishRemoval(removal_->report());
         } else if (removalWorker_.get_stop_token().stop_requested() || !removalOriginReady()) {
@@ -1113,22 +1143,30 @@ void MainWindow::runRemovalJob(bool preparing) {
         }
     };
     try {
-        removalWorker_ = std::jthread([this, preparing, done](const std::stop_token &stop) {
+        removalWorker_ = std::jthread([this, preparing, done, localRoots = std::move(localRoots)](const std::stop_token &stop) {
+            MountInfos refreshed;
             try {
                 if (preparing)
                     removal_->prepare(stop);
-                else
+                else {
                     removal_->run(stop, [](const QString &path) { return QFile::moveToTrash(path); });
+                    if (!removal_->removed.empty()) {
+                        for (const auto &[root, path] : localRoots)
+                            refreshed.emplace_back(root, queryMountInfo(path));
+                    }
+                }
             } catch (const std::exception &e) {
                 removal_->error = QString::fromLocal8Bit(e.what());
             } catch (...) {
                 removal_->error = tr("An unexpected error interrupted the operation.");
             }
-            QMetaObject::invokeMethod(this, done, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(this, [done, refreshed = std::move(refreshed)]() mutable {
+                done(std::move(refreshed));
+            }, Qt::QueuedConnection);
         });
     } catch (const std::system_error &e) {
         removal_->error = QString::fromLocal8Bit(e.what());
-        done();
+        done({});
     }
 }
 

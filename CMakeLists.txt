@@ -59,6 +59,7 @@ add_library(ldirstat_ui STATIC
     src/ui/mainwindow.cpp
     src/ui/fileremoval.cpp
     src/ui/mainwindowbuilder.cpp
+    src/ui/mountspacebar.cpp
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
@@ -183,6 +184,12 @@ if(BUILD_TESTING)
     target_link_libraries(headertreemap_tests PRIVATE ldirstat_core)
     add_test(NAME headertreemap_tests COMMAND headertreemap_tests)
 
+    add_executable(filesystem_tests tests/filesystem_tests.cpp)
+    target_include_directories(filesystem_tests PRIVATE third_party)
+    target_link_libraries(filesystem_tests PRIVATE ldirstat_core)
+    add_test(NAME filesystem_tests COMMAND filesystem_tests)
+    set_tests_properties(filesystem_tests PROPERTIES TIMEOUT 30)
+
     add_executable(scanner_tests tests/scanner_tests.cpp)
     target_include_directories(scanner_tests PRIVATE third_party)
     target_link_libraries(scanner_tests PRIVATE ldirstat_core)
@@ -221,6 +228,12 @@ if(BUILD_TESTING)
     target_include_directories(filelist_tests PRIVATE third_party)
     target_link_libraries(filelist_tests PRIVATE ldirstat_core)
     add_test(NAME filelist_tests COMMAND filelist_tests)
+
+    add_executable(mountspacebar_tests tests/mountspacebar_tests.cpp)
+    target_include_directories(mountspacebar_tests PRIVATE third_party)
+    target_link_libraries(mountspacebar_tests PRIVATE ldirstat_ui)
+    add_test(NAME mountspacebar_tests COMMAND mountspacebar_tests)
+    set_tests_properties(mountspacebar_tests PROPERTIES TIMEOUT 30)
 
     add_executable(recentdirectories_tests tests/recentdirectories_tests.cpp)
     target_include_directories(recentdirectories_tests PRIVATE third_party)

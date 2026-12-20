@@ -23,7 +23,17 @@ struct MountInfo {
     FileSystemType kind = FileSystemType::Unknown;
     uint64_t totalBytes = 0;
     uint64_t availBytes = 0;
+    uint64_t freeBytes = 0;
+    bool readOnly = false;
+
+    bool isLocal() const { return kind == FileSystemType::Real || kind == FileSystemType::Temporary; }
+    bool hasSpace() const { return totalBytes > 0; }
+    uint64_t usedBytes() const { return totalBytes > freeBytes ? totalBytes - freeBytes : 0; }
+    uint64_t reservedBytes() const { return freeBytes > availBytes ? freeBytes - availBytes : 0; }
 };
+
+// Path resolution can block. Query only on a worker.
+MountInfo queryMountInfo(const std::string &path);
 
 struct VolumeInfo {
     std::string devicePath;
@@ -44,7 +54,7 @@ struct VolumeInfo {
 // Reads mounted filesystems and a unified welcome-screen volume list.
 class FileSystems {
 public:
-    // Reads /proc/mounts and lsblk. Skips stat/statvfs on network mounts so a stalled share cannot block.
+    // Reads /proc/self/mountinfo and lsblk. Skips stat/statvfs on network mounts so a stalled share cannot block.
     void refresh();
 
     // Compatibility wrapper for existing callers.

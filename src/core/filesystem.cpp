@@ -1,16 +1,20 @@
 #include "filesystem.h"
+#include "mountinfo_p.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <fstream>
-#include <sstream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
+#include <fcntl.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 namespace ldirstat {
 
@@ -90,12 +94,11 @@ bool betterMountPoint(std::string_view candidate, std::string_view current) {
     return candidate.size() < current.size();
 }
 
-uint64_t parseUint64(std::string_view input) {
+std::optional<uint64_t> parseNumber(std::string_view text) {
+    if (text.empty()) return std::nullopt;
     uint64_t value = 0;
-    for (const char ch : input) {
-        if (!std::isdigit(static_cast<unsigned char>(ch))) return 0;
-        value = value * 10 + static_cast<uint64_t>(ch - '0');
-    }
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
     return value;
 }
 
@@ -164,47 +167,69 @@ bool parseLsblkLine(const std::string &line, std::unordered_map<std::string, std
     return true;
 }
 
+constexpr auto kMountInfoPath = "/proc/self/mountinfo";
+
+struct MountRecord {
+    uint64_t id = 0;
+    MountInfo info;
+};
+
+std::optional<MountRecord> parseMountRecord(std::string_view line) {
+    // Only spaces separate fields. Other control characters can occur in Linux names.
+    const auto next = [&line] {
+        const auto end = line.find(' ');
+        const auto field = line.substr(0, end);
+        line = end == std::string_view::npos ? std::string_view{} : line.substr(end + 1);
+        return field;
+    };
+    const auto id = parseNumber(next());
+    if (!id || !parseNumber(next())) return std::nullopt; // mount and parent IDs
+    const auto deviceNumber = next();
+    const auto colon = deviceNumber.find(':');
+    if (colon == std::string_view::npos || !parseNumber(deviceNumber.substr(0, colon))
+        || !parseNumber(deviceNumber.substr(colon + 1)))
+        return std::nullopt;
+    if (next().empty()) return std::nullopt; // root within the filesystem
+    const auto point = next();
+    const auto options = next();
+    if (!point.starts_with('/') || options.empty()) return std::nullopt;
+    for (auto field = next(); field != "-"; field = next()) {
+        if (field.empty()) return std::nullopt;
+    }
+    const auto type = next();
+    const auto source = next(); // proc and tmpfs can have an empty source field.
+    const auto superOptions = next();
+    if (type.empty() || superOptions.empty()) return std::nullopt;
+
+    MountInfo info;
+    info.mountPoint = decodeProcMountField(point);
+    if (info.mountPoint.ends_with(" (deleted)")) return std::nullopt;
+    info.device = decodeProcMountField(source);
+    info.fsType = decodeProcMountField(type);
+    info.kind = FileSystems::classifyFileSystem(info.fsType);
+    const auto readOnly = [](std::string_view flags) {
+        return flags.substr(0, flags.find(',')) == "ro";
+    };
+    info.readOnly = readOnly(options) || readOnly(superOptions);
+    return MountRecord{*id, std::move(info)};
+}
+
 std::vector<MountInfo> readProcMounts() {
     std::vector<MountInfo> mounts;
-
-    std::ifstream file("/proc/mounts");
-    if (!file.is_open()) return mounts;
-
+    std::ifstream file(kMountInfoPath);
     std::string line;
     while (std::getline(file, line)) {
-        std::istringstream iss(line);
-        std::string device;
-        std::string mountPoint;
-        std::string fsType;
-        if (!(iss >> device >> mountPoint >> fsType)) continue;
+        auto record = parseMountRecord(line);
+        if (!record) continue;
+        auto &info = record->info;
 
-        device = decodeProcMountField(device);
-        mountPoint = decodeProcMountField(mountPoint);
-        fsType = decodeProcMountField(fsType);
-
-        // A mount point whose directory was removed: nothing can be scanned there.
-        if (mountPoint.ends_with(" (deleted)")) continue;
-
-        MountInfo info;
-        info.device = std::move(device);
-        info.mountPoint = std::move(mountPoint);
-        info.fsType = std::move(fsType);
-        info.kind = FileSystems::classifyFileSystem(info.fsType);
-        info.totalBytes = 0;
-        info.availBytes = 0;
-
-        // Skip Network mounts: statvfs() on a stalled NFS/CIFS share blocks in uninterruptible sleep.
+        // The welcome screen only needs local disk capacity. Network queries can stall.
         if (info.kind == FileSystemType::Real) {
-            struct statvfs svfs{};
-            if (statvfs(info.mountPoint.c_str(), &svfs) == 0) {
-                info.totalBytes = static_cast<uint64_t>(svfs.f_blocks) * svfs.f_frsize;
-                info.availBytes = static_cast<uint64_t>(svfs.f_bavail) * svfs.f_frsize;
-            }
+            struct statvfs stats{};
+            if (statvfs(info.mountPoint.c_str(), &stats) == 0) mountdetail::applyCapacity(info, stats);
         }
-
         mounts.push_back(std::move(info));
     }
-
     return mounts;
 }
 
@@ -309,7 +334,7 @@ bool appendLsblkVolumes(const std::vector<MountInfo> &mounts, std::vector<Volume
         volume.devicePath = devicePath;
         volume.fsType = fsType;
         volume.kind = kind;
-        volume.sizeBytes = parseUint64(fields["SIZE"]);
+        volume.sizeBytes = parseNumber(fields["SIZE"]).value_or(0);
         volume.label = fields["LABEL"];
         volume.uuid = fields["UUID"];
         volume.removable = fields["RM"] == "1";
@@ -356,12 +381,56 @@ bool appendLsblkVolumes(const std::vector<MountInfo> &mounts, std::vector<Volume
 
 } // namespace
 
+MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
+    std::string line;
+    while (std::getline(fdInfo, line)) {
+        if (!line.starts_with("mnt_id:")) continue;
+        const auto start = line.find_first_not_of(" \t", sizeof("mnt_id:") - 1);
+        if (start == std::string::npos) return {};
+        const auto id = parseNumber(std::string_view(line).substr(start));
+        if (!id) return {};
+        while (std::getline(mounts, line)) {
+            auto record = parseMountRecord(line);
+            if (record && record->id == *id) return std::move(record->info);
+        }
+        break;
+    }
+    return {};
+}
+
+void mountdetail::applyCapacity(MountInfo &info, const struct statvfs &stats) {
+    info.readOnly = info.readOnly || (stats.f_flag & ST_RDONLY) != 0;
+    const auto unit = stats.f_frsize != 0 ? stats.f_frsize : stats.f_bsize;
+    if (unit == 0 || stats.f_blocks == 0) return;
+    info.totalBytes = static_cast<uint64_t>(stats.f_blocks) * unit;
+    info.freeBytes = static_cast<uint64_t>(stats.f_bfree) * unit;
+    info.availBytes = static_cast<uint64_t>(stats.f_bavail) * unit;
+}
+
+MountInfo queryMountInfo(const std::string &path) {
+    const int fd = open(path.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct CloseDirectory {
+        int fd;
+        ~CloseDirectory() { close(fd); }
+    } guard{fd};
+
+    std::ifstream fdInfo("/proc/self/fdinfo/" + std::to_string(fd));
+    std::ifstream mounts(kMountInfoPath);
+    auto info = mountdetail::findMount(fdInfo, mounts);
+    if (info.isLocal()) {
+        struct statvfs stats{};
+        if (fstatvfs(fd, &stats) == 0) mountdetail::applyCapacity(info, stats);
+    }
+    return info;
+}
+
 FileSystemType FileSystems::classifyFileSystem(std::string_view fsType) {
     if (fsType == "ext4" || fsType == "xfs" || fsType == "btrfs" || fsType == "f2fs" || fsType == "zfs" || fsType == "vfat"
         || fsType == "exfat" || fsType == "ntfs" || fsType == "ntfs3")
         return FileSystemType::Real;
 
-    if (fsType == "nfs" || fsType == "nfs4" || fsType == "cifs" || fsType == "smb3" || fsType == "sshfs")
+    if (fsType == "nfs" || fsType == "nfs4" || fsType == "cifs" || fsType == "smb3" || fsType == "fuse.sshfs")
         return FileSystemType::Network;
 
     if (fsType == "tmpfs" || fsType == "ramfs") return FileSystemType::Temporary;

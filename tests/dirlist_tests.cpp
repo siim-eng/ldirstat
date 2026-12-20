@@ -808,7 +808,7 @@ TEST_CASE("Find Files preserves the current file, selection and scroll anchor on
     CHECK_FALSE(menu->isVisible());
 }
 
-TEST_CASE("Find Files clears selection when Delete clears a Type or Modified filter") {
+TEST_CASE("Find Files clears the filter highlight and selection when Delete clears a Type or Modified filter") {
     test::DialogTestTree tree("/tree");
     tree.file(tree.root, "clip.mp4", 10, 100);
     tree.file(tree.root, "note.txt", 5, 100);
@@ -818,20 +818,41 @@ TEST_CASE("Find Files clears selection when Delete clears a Type or Modified fil
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
     test::waitForPublishedResult(window);
+    auto *actions = control<QToolButton>(window, "Actions");
+    auto *type = control<QToolButton>(window, "Video");
+    auto *modified = control<QToolButton>(window, "Custom range");
+    const auto background = [](QToolButton *button) {
+        return button->palette().button().color();
+    };
+    const QColor initial = background(type);
+    CHECK(initial != background(actions));
+    CHECK(background(modified) == initial);
+
+    QPalette dark;
+    dark.setColor(QPalette::Window, QColor("#202020"));
+    dark.setColor(QPalette::Button, QColor("#303030"));
+    dark.setColor(QPalette::ButtonText, Qt::white);
+    dark.setColor(QPalette::Highlight, QColor("#70a0ff"));
+    window->setPalette(dark);
+    CHECK(background(type) != initial);
+    CHECK(background(type) != background(actions));
+    CHECK(background(modified) == background(type));
+
     auto *table = window->findChild<QTableView *>();
     REQUIRE(table);
-    const auto clear = [&](const QString &label, int before) {
+    const auto clear = [&](QToolButton *button, int before) {
         REQUIRE(table->model()->rowCount() == before);
         clickRow(table, 0);
         REQUIRE(table->selectionModel()->hasSelection());
-        auto *button = control<QToolButton>(window, label);
+        CHECK(background(button) != background(actions));
         button->setFocus();
         press(*button, Qt::Key_Delete);
         waitUntil([&] { return table->model()->rowCount() == before + 1; });
+        CHECK(background(button) == background(actions));
         CHECK_FALSE(table->selectionModel()->hasSelection());
     };
-    clear("Video", 1);
-    clear("Custom range", 2);
+    clear(type, 1);
+    clear(modified, 2);
     hub.closeAll();
 }
 

@@ -1,5 +1,6 @@
 #include "welcomewidget.h"
 #include "appsettings.h"
+#include "capacityformat.h"
 #include "filesystem.h"
 #include "iconutil.h"
 #include "recentdirectories.h"
@@ -45,22 +46,6 @@ QLabel *makeSectionHeader(const QString &text) {
 // A '&' in a button text marks a mnemonic; a folder name such as "R&D" must show the '&' itself.
 QString escapeMnemonics(QString text) {
     return text.replace(QLatin1Char('&'), QStringLiteral("&&"));
-}
-
-QString formatSize(uint64_t bytes) {
-    if (bytes < 1024) return QString::number(bytes) + " B";
-
-    double kb = bytes / 1024.0;
-    if (kb < 1024.0) return QString::number(kb, 'f', 1) + " KB";
-
-    double mb = kb / 1024.0;
-    if (mb < 1024.0) return QString::number(mb, 'f', 1) + " MB";
-
-    double gb = mb / 1024.0;
-    if (gb < 1024.0) return QString::number(gb, 'f', 1) + " GB";
-
-    const double tb = gb / 1024.0;
-    return QString::number(tb, 'f', 1) + " TB";
 }
 
 QString volumeTitle(const VolumeInfo &volume) {
@@ -196,12 +181,10 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
 
         QString text;
         if (volume.mounted) {
-            const double freePct =
-                volume.totalBytes > 0 ? (static_cast<double>(volume.availBytes) / volume.totalBytes) * 100.0 : 0.0;
-            const QString capacityLine = volume.totalBytes > 0 ? QString("%1 free of %2 (%3% free)")
-                                                                     .arg(formatSize(volume.availBytes))
-                                                                     .arg(formatSize(volume.totalBytes))
-                                                                     .arg(QString::number(freePct, 'f', 0))
+            const QString capacityLine = volume.totalBytes > 0 ? tr("%1 free of %2 (%3 free)")
+                                                                     .arg(formatCapacity(volume.availBytes),
+                                                                          formatCapacity(volume.totalBytes),
+                                                                          formatFreePercent(volume.availBytes, volume.totalBytes))
                                                                : tr("Mounted");
 
             text = QString("%1\n%2\n%3\n%4")
@@ -213,7 +196,7 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
             QString stateLine = tr("Not mounted");
             if (volume.readOnly) stateLine += tr(" (read-only)");
 
-            const QString sizeLine = volume.sizeBytes > 0 ? formatSize(volume.sizeBytes) : tr("Size unavailable");
+            const QString sizeLine = volume.sizeBytes > 0 ? formatCapacity(volume.sizeBytes) : tr("Size unavailable");
 
             text = QString("%1\n%2\n%3\n%4")
                        .arg(volumeTitle(volume))

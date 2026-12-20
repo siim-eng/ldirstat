@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "direntrystore.h"
@@ -37,6 +38,7 @@ class FlameGraphWidget;
 class GraphWidget;
 class HeaderTreeMapWidget;
 class MainWindowBuilder;
+class MountSpaceBar;
 class PackedTreeMapWidget;
 class ScanProgressWidget;
 class ScanErrorBar;
@@ -45,6 +47,7 @@ class WelcomeWidget;
 class MainWindow : public QMainWindow {
     Q_OBJECT
     friend class MainWindowBuilder;
+    friend struct MountSpaceTest;
 
 public:
     explicit MainWindow(QWidget *parent = nullptr, bool loadWelcome = true);
@@ -58,12 +61,12 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 signals:
-    void scanComplete(EntryRef root);
+    void scanComplete(EntryRef root, MountInfo mount);
 
 private slots:
     void onOverview();
     void onRescan();
-    void onScanFinished(EntryRef root);
+    void onScanFinished(EntryRef root, MountInfo mount);
     void onDirSelected(EntryRef ref);
     void onEntrySelected(EntryRef ref);
     void onGraphEntrySelected(EntryRef ref);
@@ -114,6 +117,7 @@ private:
     void updateEntryActions();
     void updateBreadcrumbPath();
     EntryRef breadcrumbDirectory() const;
+    const MountInfo *mountInfoFor(EntryRef directory) const;
     bool dirListSelectionIsActive() const;
     std::vector<EntryRef> actionTargets() const;
     std::vector<EntryRef> selectedEntriesOr(EntryRef fallback) const;
@@ -149,6 +153,8 @@ private:
 
     // Core state.
     FileSystems fileSystems_;
+    using MountInfos = std::vector<std::pair<EntryRef, MountInfo>>;
+    MountInfos mountInfos_;
     DirEntryStore entryStore_;
     NameStore nameStore_;
     Scanner scanner_;
@@ -189,6 +195,7 @@ private:
     HeaderTreeMapWidget *headerTreeMapWidget_ = nullptr;
     PackedTreeMapWidget *packedTreeMapWidget_ = nullptr;
     GraphWidget *graphWidget_ = nullptr;
+    MountSpaceBar *mountSpaceBar_ = nullptr;
     ScanErrorBar *scanErrorBar_ = nullptr;
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;

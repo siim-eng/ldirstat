@@ -28,6 +28,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPalette>
 #include <QProgressBar>
 #include <QScreen>
 #include <QScrollBar>
@@ -311,6 +312,11 @@ FileListWindow::~FileListWindow() {
         hub_->joinJobs(this);
         hub_->windowDestroyed(this);
     }
+}
+
+void FileListWindow::changeEvent(QEvent *event) {
+    if (event->type() == QEvent::PaletteChange) updateFilterButtons();
+    QWidget::changeEvent(event);
 }
 
 bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
@@ -698,6 +704,20 @@ void FileListWindow::editModifiedRange() {
 }
 
 void FileListWindow::updateFilterButtons() {
+    // Native styles can lighten the button face, so use less highlight behind light text.
+    const QColor base = palette().color(QPalette::Button);
+    const QColor highlight = palette().color(QPalette::Highlight);
+    const int weight = palette().color(QPalette::ButtonText).lightness() > 127 ? 2 : 1;
+    const auto tint = [weight](int button, int accent) {
+        return (weight * button + accent) / (weight + 1);
+    };
+    QPalette active;
+    active.setColor(
+        QPalette::Button,
+        QColor(tint(base.red(), highlight.red()), tint(base.green(), highlight.green()), tint(base.blue(), highlight.blue())));
+    typeButton_->setPalette(typeFilter_.active() ? active : QPalette{});
+    modifiedButton_->setPalette(modifiedTime_ ? active : QPalette{});
+
     const QColor border = palette().color(QPalette::Mid);
     const ThemeColors colors = ThemeColors::fromPalette(palette());
     const QString clearHint = tr("Delete clears the filter.");
@@ -725,8 +745,7 @@ void FileListWindow::updateFilterButtons() {
     }
     }
 
-    typeButton_->setAccessibleName(typeFilter_.kind == TypeFilter::Kind::None ? tr("Type")
-                                                                              : tr("Type: %1").arg(typeButton_->text()));
+    typeButton_->setAccessibleName(typeFilter_.active() ? tr("Type: %1").arg(typeButton_->text()) : tr("Type"));
 
     if (!modifiedTime_) {
         modifiedButton_->setText(tr("Modified"));

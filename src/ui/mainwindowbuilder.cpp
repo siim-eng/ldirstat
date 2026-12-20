@@ -6,6 +6,7 @@
 #include "flamegraphwidget.h"
 #include "headertreemapwidget.h"
 #include "iconutil.h"
+#include "mountspacebar.h"
 #include "packedtreemapwidget.h"
 #include "scanerrors.h"
 #include "scanprogresswidget.h"
@@ -41,7 +42,7 @@ void MainWindowBuilder::build(MainWindow *w) {
     connectCoreSignals(w);
     connectGraphTypeSignals(w, graphTypeActions);
     connectVisibilitySignals(w);
-    updateGraphTypeButtonVisibility(w);
+    updateGraphControlsVisibility(w);
 }
 
 void MainWindowBuilder::configureWindow(MainWindow *w) {
@@ -217,10 +218,18 @@ void MainWindowBuilder::buildCentralView(MainWindow *w) {
     int totalHeight = w->height();
     mainSplitter->setSizes({totalHeight * 60 / 100, totalHeight * 40 / 100});
 
+    auto *analysis = new QWidget(w);
+    auto *layout = new QVBoxLayout(analysis);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    layout->addWidget(mainSplitter, 1);
+    w->mountSpaceBar_ = new MountSpaceBar(analysis);
+    layout->addWidget(w->mountSpaceBar_);
+
     w->welcomeWidget_ = new WelcomeWidget(w);
     w->viewStack_ = new QStackedWidget(w);
     w->viewStack_->addWidget(w->welcomeWidget_);
-    w->viewStack_->addWidget(mainSplitter);
+    w->viewStack_->addWidget(analysis);
     w->setCentralWidget(w->viewStack_);
 }
 
@@ -320,22 +329,19 @@ void MainWindowBuilder::connectGraphTypeSignals(MainWindow *w, const GraphTypeAc
 
 void MainWindowBuilder::connectVisibilitySignals(MainWindow *w) {
     QObject::connect(w->viewStack_, &QStackedWidget::currentChanged, w, [w](int) {
-        updateGraphTypeButtonVisibility(w);
+        updateGraphControlsVisibility(w);
         w->updateEntryActions();
     });
     QObject::connect(w->flameStack_, &QStackedWidget::currentChanged, w, [w](int) {
-        updateGraphTypeButtonVisibility(w);
+        updateGraphControlsVisibility(w);
         w->updateEntryActions();
     });
 }
 
-void MainWindowBuilder::updateGraphTypeButtonVisibility(MainWindow *w) {
-    if (!w->graphTypeAction_) return;
-
-    const bool graphVisible = w->viewStack_ && w->flameStack_ && w->viewStack_->currentWidget() != w->welcomeWidget_
-                              && w->flameStack_->currentWidget() == w->graphTypeStack_;
-
+void MainWindowBuilder::updateGraphControlsVisibility(MainWindow *w) {
+    const bool graphVisible = w->isGraphPageVisible();
     w->graphTypeAction_->setVisible(graphVisible);
+    w->mountSpaceBar_->setVisible(graphVisible);
 }
 
 void MainWindowBuilder::activateGraphWidget(MainWindow *w, GraphWidget *widget, const QString &label) {
