@@ -1,14 +1,11 @@
 #pragma once
 
+#include <QObject>
 #include <QString>
 #include <cstdint>
+#include <string_view>
 
 namespace ldirstat {
-
-inline QString formatFreePercent(uint64_t availBytes, uint64_t totalBytes) {
-    const double percent = totalBytes > 0 ? (static_cast<double>(availBytes) / totalBytes) * 100.0 : 0.0;
-    return QString::number(percent, 'f', 0) + '%';
-}
 
 inline QString formatCapacity(uint64_t bytes) {
     if (bytes < 1024) return QString::number(bytes) + " B";
@@ -24,6 +21,15 @@ inline QString formatCapacity(uint64_t bytes) {
 
     const double tb = gb / 1024.0;
     return QString::number(tb, 'f', 1) + " TB";
+}
+
+inline QString formatAvailableSpace(std::string_view fsType, uint64_t availBytes, uint64_t totalBytes) {
+    const auto available = formatCapacity(availBytes);
+    // ZFS reports a moving dataset total (referenced + available), not pool capacity.
+    if (fsType == "zfs" || totalBytes == 0) return QObject::tr("%1 available").arg(available);
+    const double percent = static_cast<double>(availBytes) / totalBytes * 100.0;
+    return QObject::tr("%1 available of %2 (%3% available)")
+        .arg(available, formatCapacity(totalBytes), QString::number(percent, 'f', 0));
 }
 
 } // namespace ldirstat

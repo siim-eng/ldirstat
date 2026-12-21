@@ -1,13 +1,16 @@
 #pragma once
 
 #include "direntrystore.h"
+#include "filesystem.h"
 #include "namestore.h"
 
 #include <QStringList>
 
 #include <atomic>
 #include <functional>
+#include <span>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 namespace ldirstat {
@@ -32,7 +35,7 @@ struct RemovalBatch {
     std::atomic<int> processed{0};
 
     QString title() const;
-    void prepare(const std::stop_token &stop);
+    void prepare(const std::stop_token &stop, std::span<const std::pair<EntryRef, MountInfo>> mountInfos = {});
     using Trash = std::function<bool(const QString &)>;
     void run(const std::stop_token &stop, const Trash &trash);
     QString report() const;

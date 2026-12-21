@@ -181,11 +181,8 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
 
         QString text;
         if (volume.mounted) {
-            const QString capacityLine = volume.totalBytes > 0 ? tr("%1 free of %2 (%3 free)")
-                                                                     .arg(formatCapacity(volume.availBytes),
-                                                                          formatCapacity(volume.totalBytes),
-                                                                          formatFreePercent(volume.availBytes, volume.totalBytes))
-                                                               : tr("Mounted");
+            const QString capacityLine =
+                volume.totalBytes > 0 ? formatAvailableSpace(volume.fsType, volume.availBytes, volume.totalBytes) : tr("Mounted");
 
             text = QString("%1\n%2\n%3\n%4")
                        .arg(volumeTitle(volume))

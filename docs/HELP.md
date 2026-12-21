@@ -22,8 +22,7 @@ Below that is a list of available filesystems and devices.
 
 - Click a mounted filesystem to scan it
 - Click an unmounted device to mount it and then start scanning
-- Mounted entries show the device path, mount point, and free space (network shares show **Mounted** without querying free space, so a stalled share cannot block startup)
-- Currently free space reporting for btrfs file system is not supported
+- Mounted entries show the device or dataset, mount point and available space when known. Network shares show **Mounted** so a stalled share cannot block startup.
 
 ![Welcome screen](images/welcome.png)
 
@@ -63,6 +62,12 @@ When a scan finishes, the window shows two stacked areas:
 The directory list and graph stay in sync, so selecting an item in one updates the other.
 
 ![Main screen](images/main2.png)
+
+### Available space
+
+The mount bar shows how much space the filesystem reports as available at the scanned location. Hover over the bar for details. **Free** includes space that ordinary users may be unable to use. For example, ext4 can reserve space for privileged users. The percentage uses **Available** divided by **Total**.
+
+On Btrfs, the difference between **Free** and **Available** can reflect how the filesystem allocates space for data and metadata. On ZFS, the reported total changes with the dataset's referenced and available space. LDirStat shows the available amount alone because a percentage would give a misleading picture of how full the pool is.
 
 ## Top Bar and Breadcrumb
 
@@ -134,7 +139,7 @@ Choose **Move to Trash…** or **Delete Permanently…** from **Actions** or the
 
 - Review the count, size on disk and path preview. Find Files skips special files, entries with unreadable metadata and paths it cannot represent exactly. Removing a symbolic link leaves its target intact.
 - **Move to Trash** defaults to **Cancel**. If Trash is unavailable, the file stays in place. Permanent deletion requires typing `yes` and cannot be undone.
-- For longer operations, **Stop** finishes the current item and leaves the rest untouched. The dialog shows **Stopping…** until that item finishes. The result shows any failures, skipped items and unprocessed items. Trash and hard links can keep space in use.
+- For longer operations, **Stop** finishes the current item and leaves the rest untouched. The dialog shows **Stopping…** until that item finishes. The result shows any failures, skipped items and unprocessed items.
 - After any success, the same search refreshes with an empty selection. Other scan-related windows close. If no files were removed, the selection stays in place.
 
 ### File Category Statistics
@@ -202,6 +207,16 @@ Notes:
 - **Open Terminal** opens a terminal in the selected directory, or in the parent folder if you selected a file
 - **Open Terminal** uses `$TERMINAL` if set, then `xdg-terminal-exec`, then the first of `konsole`,
   `gnome-terminal`, `xfce4-terminal` or `xterm` that is installed. If none can be started, a warning is shown
+
+### How much space will deletion free?
+
+The **eligible** size in the confirmation dialog adds up the allocated sizes recorded during the scan for entries that can be removed. The size column and graphs use the same measure. LDirStat divides a file's allocation among its hard links.
+
+Moving items to Trash on the same filesystem frees no space. Even after you empty Trash or delete permanently, other hard links and open files can keep blocks in use. On thin-provisioned LVM volumes or virtual machine disk images, the underlying storage may need a discard operation such as `fstrim` to reclaim unused blocks.
+
+- **Btrfs** snapshots and reflink copies can keep shared blocks in use. Transparent compression can reduce the space recovered, and background cleanup can delay it.
+- **XFS** counts shared blocks in each reflink copy. Deleting one copy can free less than its size suggests, and available space may take a moment to update. Allocation can include pending writes, preallocated space and temporary blocks for copy-on-write operations. Small folders stored inline in the inode can show 0 B.
+- **ZFS** measures allocation after compression, counts extra copies set by `copies` and uses an approximate adjustment for RAIDZ parity. Pending writes and deletions can take a few seconds to appear while ZFS commits changes. Snapshots, clones, deduplication and pool checkpoints can keep blocks in use.
 
 ## Keyboard Shortcuts
 

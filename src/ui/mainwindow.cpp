@@ -1147,7 +1147,7 @@ void MainWindow::runRemovalJob(bool preparing) {
             MountInfos refreshed;
             try {
                 if (preparing)
-                    removal_->prepare(stop);
+                    removal_->prepare(stop, mountInfos_);
                 else {
                     removal_->run(stop, [](const QString &path) { return QFile::moveToTrash(path); });
                     if (!removal_->removed.empty()) {

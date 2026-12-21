@@ -36,18 +36,26 @@ QString mountTooltip(const MountInfo &mount, const QString &point, const QString
         tip += QStringLiteral("<tr><td>%1</td><td>%2</td></tr>").arg(key.toHtmlEscaped(), value.toHtmlEscaped());
     };
     row(Bar::tr("Mount point"), point);
-    row(Bar::tr("Device"), singleLine(mount.device));
+    const bool zfs = mount.fsType == "zfs";
+    const auto source = singleLine(mount.device);
+    row(zfs ? Bar::tr("Dataset") : Bar::tr("Device"), source);
+    if (zfs && !source.isEmpty()) row(Bar::tr("Pool"), source.section('/', 0, 0).section('@', 0, 0));
     row(Bar::tr("Filesystem"), type);
     row(Bar::tr("Read-only"), mount.readOnly ? Bar::tr("Yes") : Bar::tr("No"));
     if (mount.isLocal() && mount.hasSpace()) {
         const auto bytes = [](uint64_t value) {
-            return Bar::tr("%1 bytes").arg(value);
+            const auto size = formatCapacity(value);
+            return value < 1024 ? size : Bar::tr("%1 (%2 bytes)").arg(size).arg(value);
         };
-        row(Bar::tr("Total"), bytes(mount.totalBytes));
+        if (!zfs) row(Bar::tr("Total"), bytes(mount.totalBytes));
         row(Bar::tr("Used"), bytes(mount.usedBytes()));
-        row(Bar::tr("Free"), bytes(mount.freeBytes));
+        if (!zfs) row(Bar::tr("Free"), bytes(mount.freeBytes));
         row(Bar::tr("Available"), bytes(mount.availBytes));
-        if (mount.reservedBytes() > 0) row(Bar::tr("Reserved"), bytes(mount.reservedBytes()));
+        if (!zfs && mount.fsType != "btrfs" && mount.reservedBytes() > 0) {
+            auto reserved = bytes(mount.reservedBytes());
+            if (mount.fsType == "ext4") reserved += Bar::tr(" set aside for privileged users");
+            row(Bar::tr("Reserved"), reserved);
+        }
     }
     return tip + "</table>";
 }
@@ -94,10 +102,7 @@ void MountSpaceBar::setMount(const MountInfo *mount) {
 
     QString space;
     if (mount->isLocal() && mount->hasSpace())
-        space = tr("%1 available of %2 (%3 free)")
-                    .arg(formatCapacity(mount->availBytes),
-                         formatCapacity(mount->totalBytes),
-                         formatFreePercent(mount->availBytes, mount->totalBytes));
+        space = formatAvailableSpace(mount->fsType, mount->availBytes, mount->totalBytes);
     else if (mount->kind == FileSystemType::Network || mount->fsType == "fuse.gvfsd-fuse")
         space = tr("Network drive");
     else

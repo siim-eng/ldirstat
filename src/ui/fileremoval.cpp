@@ -179,83 +179,157 @@ QString removeEntry(const RemovalBatch &batch,
     return {};
 }
 
+struct SpaceWarnings {
+    std::span<const std::pair<EntryRef, MountInfo>> mountInfos;
+    EntryRef lastMount = kNoEntry;
+    bool btrfs = false, xfs = false, zfs = false;
+
+    void record(const RemovalBatch &batch, EntryRef ref) {
+        // Find Files can span continued mounts. Count only the filesystems of eligible targets.
+        EntryRef root = batch.scanRoot;
+        if (mountInfos.size() > 1) {
+            root = batch.entries[ref].parent;
+            while (root != batch.scanRoot && !batch.entries[root].isMountBoundary())
+                root = batch.entries[root].parent;
+        }
+        if (root == lastMount) return;
+        lastMount = root;
+        for (const auto &[mountRoot, info] : mountInfos) {
+            if (mountRoot != root) continue;
+            btrfs |= info.fsType == "btrfs";
+            xfs |= info.fsType == "xfs";
+            zfs |= info.fsType == "zfs";
+            break;
+        }
+    }
+
+    QString message(bool permanent) const {
+        QString text;
+        if (!permanent) text += QObject::tr("\n\nMoving items to Trash on the same filesystem frees no space.");
+        text += permanent ? QObject::tr("\n\nDeletion may free less than the eligible size.")
+                          : QObject::tr("\nEmptying Trash may free less than the eligible size.");
+        text += QObject::tr(" Other hard links and open files can keep space in use.");
+        if (btrfs)
+            text += QObject::tr(
+                "\nOn Btrfs, snapshots, reflink copies and compression can reduce the space freed. "
+                "Background cleanup can delay it.");
+        if (xfs)
+            text += QObject::tr("\nOn XFS, reflink copies can keep blocks in use. Available space may take a moment to update.");
+        if (zfs)
+            text += QObject::tr(
+                "\nOn ZFS, snapshots, clones, deduplication and pool checkpoints can keep blocks in use. "
+                "ZFS may take a few seconds to commit changes.");
+        return text;
+    }
+};
+
+struct RemovalPreview {
+    size_t special = 0, unreadable = 0, invalid = 0, mounts = 0;
+    QString invalidExample;
+    QStringList paths;
+    uint64_t bytes = 0;
+    bool incomplete = false;
+
+    bool tryAdd(const RemovalBatch &batch, EntryRef ref, const std::stop_token &stop) {
+        const DirEntry &entry = batch.entries[ref];
+        if (entry.isDir() && containsMount(batch.entries, ref, stop)) {
+            ++mounts;
+            return false;
+        }
+        if (batch.fileRoot.valid() && entry.hasDirectProblem()) {
+            ++unreadable;
+            return false;
+        }
+        if (batch.fileRoot.valid() && !entry.isFile() && entry.type != EntryType::Symlink) {
+            ++special;
+            return false;
+        }
+        const QByteArray raw = entryPathBytes(batch.entries, batch.names, ref);
+        const QString path = QString::fromUtf8(raw);
+        if (raw.isEmpty() || raw.contains('\0') || QFile::encodeName(path) != raw) {
+            if (!invalid) invalidExample = QString::fromLatin1(raw.toPercentEncoding("/"));
+            ++invalid;
+            return false;
+        }
+        if (paths.size() < 5) paths.append(displayPath(path));
+        bytes += entry.allocatedSize;
+        incomplete |= entry.hasIncompleteTotal();
+        return true;
+    }
+
+    QString skippedDetails(size_t skipped) const {
+        if (!skipped) return {};
+        QString text = QObject::tr("\n\n%1 will be skipped").arg(skipped);
+        if (mounts) text += QObject::tr("\nMount points or folders containing them: %1").arg(mounts);
+        if (special) text += QObject::tr("\nSpecial files or folders: %1").arg(special);
+        if (unreadable) text += QObject::tr("\nUnavailable metadata: %1").arg(unreadable);
+        if (invalid) {
+            text += QObject::tr("\nPaths that cannot be represented exactly: %1").arg(invalid);
+            text += QObject::tr("\nFirst skipped path (percent-encoded): %1").arg(invalidExample);
+        }
+        return text;
+    }
+
+    QString summary(const RemovalBatch &batch) const {
+        const size_t eligible = batch.targets.size();
+        const size_t selected = eligible + batch.skipped;
+        if (!eligible) {
+            return selected == 1 ? QObject::tr("The selected entry cannot be removed.")
+                                 : QObject::tr("None of the %1 selected entries can be removed.").arg(selected);
+        }
+        QString count;
+        if (batch.fileRoot.valid())
+            count = eligible == 1 ? QObject::tr("1 file") : QObject::tr("%1 files").arg(eligible);
+        else
+            count = eligible == 1 ? QObject::tr("1 entry") : QObject::tr("%1 entries").arg(eligible);
+        QString prompt = (batch.permanent ? QObject::tr("Permanently delete %1?") : QObject::tr("Move %1 to Trash?")).arg(count);
+        prompt += QLatin1Char('\n');
+        prompt += (batch.all && selected > 1 ? QObject::tr("All %1 results selected") : QObject::tr("%1 selected")).arg(selected);
+        prompt += QObject::tr(" · %1 eligible").arg((incomplete ? QStringLiteral("≥") : QString()) + formatSizePrecise(bytes));
+        return prompt;
+    }
+
+    QString confirmation(const RemovalBatch &batch, const SpaceWarnings &warnings) const {
+        QString prompt = summary(batch) + skippedDetails(batch.skipped);
+        const size_t eligible = batch.targets.size();
+        if (!eligible) return prompt;
+        prompt += QStringLiteral("\n\n") + paths.join('\n');
+        if (eligible > static_cast<size_t>(paths.size())) prompt += QObject::tr("\n…and %1 more").arg(eligible - paths.size());
+        prompt += warnings.message(batch.permanent);
+        if (batch.permanent) prompt += QObject::tr("\n\nThis cannot be undone. Type yes to confirm.");
+        return prompt;
+    }
+};
+
 } // namespace
 
 QString RemovalBatch::title() const {
     return permanent ? QObject::tr("Delete Permanently") : QObject::tr("Move to Trash");
 }
 
-void RemovalBatch::prepare(const std::stop_token &stop) {
-    const size_t selected = targets.size();
-    size_t eligible = 0, special = 0, unreadable = 0, invalid = 0, mounts = 0;
-    uint64_t bytes = 0;
-    bool incomplete = false;
-    QStringList preview;
-    QString invalidExample;
+void RemovalBatch::prepare(const std::stop_token &stop, std::span<const std::pair<EntryRef, MountInfo>> mountInfos) {
     const EntryRef scope = fileRoot.valid() ? fileRoot : scanRoot;
     if (!under(entries, scope, scanRoot)) {
         error = QObject::tr("This folder is outside the current scan.");
         return;
     }
+
+    RemovalPreview preview;
+    SpaceWarnings warnings{mountInfos};
+    size_t eligible = 0;
     for (EntryRef ref : targets) {
         if (stop.stop_requested()) return;
         if (ref == scope || !under(entries, ref, scope)) {
             error = QObject::tr("The selection is outside the current folder.");
             return;
         }
-        const DirEntry &entry = entries[ref];
-        if (entry.isDir() && containsMount(entries, ref, stop)) {
-            ++mounts;
-            continue;
-        }
-        if (fileRoot.valid() && entry.hasDirectProblem()) {
-            ++unreadable;
-            continue;
-        }
-        if (fileRoot.valid() && !entry.isFile() && entry.type != EntryType::Symlink) {
-            ++special;
-            continue;
-        }
-        const QByteArray raw = entryPathBytes(entries, names, ref);
-        const QString path = QString::fromUtf8(raw);
-        if (raw.isEmpty() || raw.contains('\0') || QFile::encodeName(path) != raw) {
-            if (!invalid) invalidExample = QString::fromLatin1(raw.toPercentEncoding("/"));
-            ++invalid;
-            continue;
-        }
-        if (preview.size() < 5) preview.append(displayPath(path));
-        bytes += entry.allocatedSize;
-        incomplete |= entry.hasIncompleteTotal();
+        if (!preview.tryAdd(*this, ref, stop)) continue;
+        warnings.record(*this, ref);
         targets[eligible++] = ref;
     }
+    skipped = targets.size() - eligible;
     targets.resize(eligible);
-    skipped = selected - eligible;
-    if (eligible) {
-        const QString count = fileRoot.valid()
-                                  ? (eligible == 1 ? QObject::tr("1 file") : QObject::tr("%1 files").arg(eligible))
-                                  : (eligible == 1 ? QObject::tr("1 entry") : QObject::tr("%1 entries").arg(eligible));
-        prompt = (permanent ? QObject::tr("Permanently delete %1?") : QObject::tr("Move %1 to Trash?")).arg(count);
-        prompt += QStringLiteral("\n")
-                  + (all && selected > 1 ? QObject::tr("All %1 results selected") : QObject::tr("%1 selected")).arg(selected);
-        prompt += QObject::tr(" · %1 eligible").arg((incomplete ? QStringLiteral("≥") : QString()) + formatSizePrecise(bytes));
-    } else {
-        prompt = selected == 1 ? QObject::tr("The selected entry cannot be removed.")
-                               : QObject::tr("None of the %1 selected entries can be removed.").arg(selected);
-    }
-    if (skipped) {
-        prompt += QObject::tr("\n\n%1 will be skipped").arg(skipped);
-        if (mounts) prompt += QObject::tr("\nMount points or folders containing them: %1").arg(mounts);
-        if (special) prompt += QObject::tr("\nSpecial files or folders: %1").arg(special);
-        if (unreadable) prompt += QObject::tr("\nUnavailable metadata: %1").arg(unreadable);
-        if (invalid) {
-            prompt += QObject::tr("\nPaths that cannot be represented exactly: %1").arg(invalid);
-            prompt += QObject::tr("\nFirst skipped path (percent-encoded): %1").arg(invalidExample);
-        }
-    }
-    if (!eligible) return;
-    prompt += QStringLiteral("\n\n") + preview.join('\n');
-    if (eligible > static_cast<size_t>(preview.size())) prompt += QObject::tr("\n…and %1 more").arg(eligible - preview.size());
-    if (permanent) prompt += QObject::tr("\n\nThis cannot be undone. Type yes to confirm.");
+    prompt = preview.confirmation(*this, warnings);
 }
 
 void RemovalBatch::run(const std::stop_token &stop, const Trash &trash) {

@@ -58,33 +58,61 @@ TEST_CASE("mount labels stay plain and single-line, with exact byte counts in an
     CHECK(left->textFormat() == Qt::PlainText);
     CHECK(right->textFormat() == Qt::PlainText);
     CHECK(left->text() == "/<a>\\n\\t\\r&\\u0001 (<fs>)");
-    CHECK(right->text() == "1.0 KB available of 4.0 KB (25% free) · Read-only");
+    CHECK(right->text() == "1.0 KB available of 4.0 KB (25% available) · Read-only");
     const auto tip = bar.toolTip();
     CHECK(tip.contains("&lt;a&gt;"));
     CHECK(tip.contains("/dev/&lt;disk&gt;&amp;"));
     CHECK(tip.contains("&lt;fs&gt;"));
     CHECK(tip.contains("Read-only"));
     CHECK(tip.contains("Yes"));
-    CHECK(tip.contains("4096 bytes"));
-    CHECK(tip.contains("2560 bytes"));
-    CHECK(tip.contains("1536 bytes"));
-    CHECK(tip.contains("1024 bytes"));
+    CHECK(tip.contains("4.0 KB (4096 bytes)"));
+    CHECK(tip.contains("2.5 KB (2560 bytes)"));
+    CHECK(tip.contains("1.5 KB (1536 bytes)"));
+    CHECK(tip.contains("1.0 KB (1024 bytes)"));
     CHECK(tip.contains("Reserved"));
-    CHECK(tip.contains("512 bytes"));
+    CHECK(tip.contains("512 B"));
 
     mount.availBytes = mount.freeBytes = 0;
     mount.totalBytes = 1ULL << 40;
     mount.readOnly = false;
     bar.setMount(&mount);
-    CHECK(right->text() == "0 B available of 1.0 TB (0% free)");
+    CHECK(right->text() == "0 B available of 1.0 TB (0% available)");
     CHECK_FALSE(bar.toolTip().contains("Reserved"));
     mount.availBytes = mount.freeBytes = mount.totalBytes * 2 / 3;
     bar.setMount(&mount);
-    CHECK(right->text().endsWith("(67% free)"));
+    CHECK(right->text().endsWith("(67% available)"));
     bar.setMount(nullptr);
     CHECK(left->text().isEmpty());
     CHECK(right->text().isEmpty());
     CHECK(bar.toolTip().isEmpty());
+}
+
+TEST_CASE("mount capacity distinguishes ext4 reserves, Btrfs space and ZFS datasets") {
+    MountSpaceBar bar;
+    auto mount = local("/data");
+    bar.setMount(&mount);
+    CHECK(bar.toolTip().contains("privileged"));
+
+    mount.fsType = "btrfs";
+    bar.setMount(&mount);
+    CHECK_FALSE(bar.toolTip().contains("Reserved"));
+    CHECK(bar.toolTip().contains("Free"));
+    CHECK(bar.toolTip().contains("Available"));
+
+    mount.fsType = "zfs";
+    mount.device = "tank/home";
+    mount.freeBytes = mount.availBytes;
+    bar.setMount(&mount);
+    CHECK(label(bar, QSizePolicy::Fixed)->text() == "1.0 KB available");
+    const auto tip = bar.toolTip();
+    CHECK(tip.contains("Dataset"));
+    CHECK(tip.contains("tank/home"));
+    CHECK(tip.contains("Pool"));
+    CHECK(tip.contains(">tank<"));
+    CHECK(tip.contains("1.0 KB (1024 bytes)"));
+    CHECK_FALSE(tip.contains("Device"));
+    CHECK_FALSE(tip.contains("Total"));
+    CHECK_FALSE(tip.contains("4096"));
 }
 
 TEST_CASE("mount labels elide long paths without shrinking capacity and restore them on resize") {
@@ -188,11 +216,16 @@ struct MountSpaceTest {
         CHECK(bar.isVisible());
     }
 
-    void removeFiles(std::vector<EntryRef> targets) {
-        window.beginRemoval(nullptr, std::move(targets), true, false);
+    QDialog *previewRemoval(std::vector<EntryRef> targets, bool permanent) {
+        window.beginRemoval(nullptr, std::move(targets), permanent, false);
         waitUntil([] { return QApplication::activeModalWidget() != nullptr; });
         auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         REQUIRE(dialog);
+        return dialog;
+    }
+
+    void removeFiles(std::vector<EntryRef> targets) {
+        auto *dialog = previewRemoval(std::move(targets), true);
         auto *edit = dialog->findChild<QLineEdit *>();
         REQUIRE(edit);
         CHECK(records().front().second.mountPoint == "/old");
@@ -214,6 +247,40 @@ TEST_CASE_FIXTURE(MountSpaceTest, "scan, graph switching, Overview and Back keep
     records().front().second = local("/cached");
     switchGraphs();
     CHECK(bar.toolTip().contains("/cached"));
+}
+
+TEST_CASE_FIXTURE(MountSpaceTest, "removal explains space recovery for eligible mounts only") {
+    REQUIRE(QDir(dir.path()).mkpath("backup/inside"));
+    REQUIRE(QDir(dir.path()).mkdir("local"));
+    scan();
+    const auto backup = child("backup");
+    continueMount(backup, false);
+    records().front().second.fsType = "xfs";
+    records().back().second.fsType = "zfs";
+    const auto preview = [&](std::vector<EntryRef> refs, bool permanent) {
+        auto *dialog = previewRemoval(std::move(refs), permanent);
+        const auto *label = dialog->findChild<QLabel *>();
+        REQUIRE(label);
+        const auto text = label->text();
+        dialog->reject();
+        return text;
+    };
+    const auto inside = child("inside", backup);
+    const auto mixed = preview({child("local"), inside}, true);
+    CHECK(mixed.contains("hard links"));
+    CHECK(mixed.contains("open files"));
+    CHECK(mixed.contains("XFS"));
+    CHECK(mixed.contains("ZFS"));
+    CHECK(mixed.contains("snapshots"));
+    CHECK(mixed.endsWith("Type yes to confirm."));
+    const auto skipped = preview({child("local"), backup}, true);
+    CHECK(skipped.contains("XFS"));
+    CHECK_FALSE(skipped.contains("ZFS"));
+    records().back().second.fsType = "btrfs";
+    const auto nested = preview({inside}, true);
+    CHECK(nested.contains("Btrfs"));
+    CHECK_FALSE(nested.contains("XFS"));
+    CHECK(preview({inside}, false).contains("same filesystem"));
 }
 
 TEST_CASE_FIXTURE(MountSpaceTest, "cancelled and skipped mounts inherit space, committed nested mounts mask it") {
