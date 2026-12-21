@@ -24,6 +24,8 @@ struct MountInfo {
     uint64_t totalBytes = 0;
     uint64_t availBytes = 0;
     uint64_t freeBytes = 0;
+    uint64_t totalInodes = 0;
+    uint64_t freeInodes = 0;
     bool readOnly = false;
 
     bool isLocal() const { return kind == FileSystemType::Real || kind == FileSystemType::Temporary; }

@@ -400,6 +400,8 @@ MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
 
 void mountdetail::applyCapacity(MountInfo &info, const struct statvfs &stats) {
     info.readOnly = info.readOnly || (stats.f_flag & ST_RDONLY) != 0;
+    info.totalInodes = stats.f_files;
+    info.freeInodes = stats.f_ffree;
     const auto unit = stats.f_frsize != 0 ? stats.f_frsize : stats.f_bsize;
     if (unit == 0 || stats.f_blocks == 0) return;
     info.totalBytes = static_cast<uint64_t>(stats.f_blocks) * unit;

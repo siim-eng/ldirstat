@@ -65,7 +65,9 @@ The directory list and graph stay in sync, so selecting an item in one updates t
 
 ### Available space
 
-The mount bar shows how much space the filesystem reports as available at the scanned location. Hover over the bar for details. **Free** includes space that ordinary users may be unable to use. For example, ext4 can reserve space for privileged users. The percentage uses **Available** divided by **Total**.
+The mount bar shows how much space the filesystem reports as available at the scanned location. Click the info button at the right end of the bar for details. **Free** includes space that ordinary users may be unable to use. For example, ext4 can reserve space for privileged users. The percentage uses **Available** divided by **Total**.
+
+On ext4, the **Inodes** row shows how many inodes are used and how many are free. Each new file or folder needs an inode. The bar shows **Low inodes** when fewer than 5% are free. If they run out, you cannot create new files even when disk space is available.
 
 On Btrfs, the difference between **Free** and **Available** can reflect how the filesystem allocates space for data and metadata. On ZFS, the reported total changes with the dataset's referenced and available space. LDirStat shows the available amount alone because a percentage would give a misleading picture of how full the pool is.
 

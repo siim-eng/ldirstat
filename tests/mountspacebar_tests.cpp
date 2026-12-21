@@ -9,9 +9,11 @@
 #include <QDialog>
 #include <QDir>
 #include <QFile>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QTemporaryDir>
 #include <QToolButton>
 #include <QtCore/qtestsupport_core.h>
@@ -38,13 +40,17 @@ QLabel *label(MountSpaceBar &bar, QSizePolicy::Policy policy) {
     return nullptr;
 }
 
+QString grouped(int value) {
+    return QStringLiteral("%L1").arg(value);
+}
+
 void waitUntil(auto ready) {
     REQUIRE(QTest::qWaitFor(ready, 5000));
 }
 
 } // namespace
 
-TEST_CASE("mount labels stay plain and single-line, with exact byte counts in an escaped tooltip") {
+TEST_CASE("mount labels stay plain and single-line, with exact byte counts in escaped details") {
     MountSpaceBar bar;
     bar.resize(1000, 40);
     bar.show();
@@ -59,16 +65,16 @@ TEST_CASE("mount labels stay plain and single-line, with exact byte counts in an
     CHECK(right->textFormat() == Qt::PlainText);
     CHECK(left->text() == "/<a>\\n\\t\\r&\\u0001 (<fs>)");
     CHECK(right->text() == "1.0 KB available of 4.0 KB (25% available) · Read-only");
-    const auto tip = bar.toolTip();
+    const auto tip = bar.details();
     CHECK(tip.contains("&lt;a&gt;"));
     CHECK(tip.contains("/dev/&lt;disk&gt;&amp;"));
     CHECK(tip.contains("&lt;fs&gt;"));
     CHECK(tip.contains("Read-only"));
     CHECK(tip.contains("Yes"));
-    CHECK(tip.contains("4.0 KB (4096 bytes)"));
-    CHECK(tip.contains("2.5 KB (2560 bytes)"));
-    CHECK(tip.contains("1.5 KB (1536 bytes)"));
-    CHECK(tip.contains("1.0 KB (1024 bytes)"));
+    CHECK(tip.contains("4.0 KB (" + grouped(4096) + " bytes)"));
+    CHECK(tip.contains("2.5 KB (" + grouped(2560) + " bytes)"));
+    CHECK(tip.contains("1.5 KB (" + grouped(1536) + " bytes)"));
+    CHECK(tip.contains("1.0 KB (" + grouped(1024) + " bytes)"));
     CHECK(tip.contains("Reserved"));
     CHECK(tip.contains("512 B"));
 
@@ -77,42 +83,137 @@ TEST_CASE("mount labels stay plain and single-line, with exact byte counts in an
     mount.readOnly = false;
     bar.setMount(&mount);
     CHECK(right->text() == "0 B available of 1.0 TB (0% available)");
-    CHECK_FALSE(bar.toolTip().contains("Reserved"));
+    CHECK_FALSE(bar.details().contains("Reserved"));
     mount.availBytes = mount.freeBytes = mount.totalBytes * 2 / 3;
     bar.setMount(&mount);
     CHECK(right->text().endsWith("(67% available)"));
     bar.setMount(nullptr);
     CHECK(left->text().isEmpty());
     CHECK(right->text().isEmpty());
-    CHECK(bar.toolTip().isEmpty());
+    CHECK(bar.details().isEmpty());
 }
 
 TEST_CASE("mount capacity distinguishes ext4 reserves, Btrfs space and ZFS datasets") {
     MountSpaceBar bar;
     auto mount = local("/data");
     bar.setMount(&mount);
-    CHECK(bar.toolTip().contains("privileged"));
+    CHECK(bar.details().contains("privileged"));
 
     mount.fsType = "btrfs";
     bar.setMount(&mount);
-    CHECK_FALSE(bar.toolTip().contains("Reserved"));
-    CHECK(bar.toolTip().contains("Free"));
-    CHECK(bar.toolTip().contains("Available"));
+    CHECK_FALSE(bar.details().contains("Reserved"));
+    CHECK(bar.details().contains("Free"));
+    CHECK(bar.details().contains("Available"));
 
     mount.fsType = "zfs";
     mount.device = "tank/home";
     mount.freeBytes = mount.availBytes;
     bar.setMount(&mount);
     CHECK(label(bar, QSizePolicy::Fixed)->text() == "1.0 KB available");
-    const auto tip = bar.toolTip();
+    const auto tip = bar.details();
     CHECK(tip.contains("Dataset"));
     CHECK(tip.contains("tank/home"));
     CHECK(tip.contains("Pool"));
     CHECK(tip.contains(">tank<"));
-    CHECK(tip.contains("1.0 KB (1024 bytes)"));
+    CHECK(tip.contains("1.0 KB (" + grouped(1024) + " bytes)"));
     CHECK_FALSE(tip.contains("Device"));
     CHECK_FALSE(tip.contains("Total"));
-    CHECK_FALSE(tip.contains("4096"));
+    CHECK_FALSE(tip.contains(grouped(4096)));
+}
+
+TEST_CASE("ext4 warns only below five percent free inodes and clears the warning on refresh") {
+    MountSpaceBar bar;
+    const auto *right = label(bar, QSizePolicy::Fixed);
+    auto mount = local("/data");
+    mount.totalInodes = 10000;
+    mount.freeInodes = 499;
+    bar.setMount(&mount);
+    CHECK(bar.details().contains("Inodes"));
+    CHECK(bar.details().contains(QStringLiteral("%L1 of %L2 used (%L3 free)").arg(9501).arg(10000).arg(499)));
+    CHECK(bar.details().contains("Creating files may fail"));
+    CHECK(right->text().endsWith(" · Low inodes"));
+
+    mount.freeInodes = 500;
+    bar.setMount(&mount);
+    CHECK(bar.details().contains("Inodes"));
+    CHECK_FALSE(bar.details().contains("Creating files may fail"));
+    CHECK_FALSE(right->text().contains("Low inodes"));
+
+    mount.totalInodes = 101;
+    mount.freeInodes = 5;
+    bar.setMount(&mount);
+    CHECK(right->text().contains("Low inodes"));
+    mount.freeInodes = 0;
+    bar.setMount(&mount);
+    CHECK(right->text().contains("Low inodes"));
+    mount.freeInodes = 51;
+    bar.setMount(&mount);
+    CHECK_FALSE(right->text().contains("Low inodes"));
+}
+
+TEST_CASE("the info button opens the mount details in a popup with selectable text") {
+    MountSpaceBar bar;
+    bar.resize(1000, 40);
+    bar.show();
+    auto *button = bar.findChild<QToolButton *>();
+    REQUIRE(button);
+    CHECK_FALSE(button->isEnabled());
+    MountInfo mount;
+    bar.setMount(&mount);
+    CHECK_FALSE(button->isEnabled());
+
+    mount = local("/data");
+    bar.setMount(&mount);
+    REQUIRE(button->isEnabled());
+    button->click();
+    auto *popup = QApplication::activePopupWidget();
+    REQUIRE(popup);
+    auto *details = popup->findChild<QLabel *>();
+    REQUIRE(details);
+    CHECK(details->isVisible());
+    CHECK(details->text() == bar.details());
+    CHECK(bar.toolTip().isEmpty());
+    CHECK(details->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
+    CHECK(details->width() >= details->sizeHint().width());
+    CHECK(details->height() >= details->sizeHint().height());
+    const QPointF center = details->rect().center();
+    for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        const auto buttons = type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton;
+        QMouseEvent click(type, center, details->mapToGlobal(center), Qt::LeftButton, buttons, Qt::NoModifier);
+        QApplication::sendEvent(details, &click);
+    }
+    CHECK(popup->isVisible());
+    QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(details, &escape);
+    CHECK(QApplication::activePopupWidget() == nullptr);
+    waitUntil([&] { return bar.findChild<QMenu *>() == nullptr; });
+
+    bar.setMount(nullptr);
+    CHECK_FALSE(button->isEnabled());
+}
+
+TEST_CASE("the mount bar hides unknown, inconsistent and non-ext4 inode counts") {
+    MountSpaceBar bar;
+    const auto *right = label(bar, QSizePolicy::Fixed);
+    auto mount = local("/data");
+    const auto checkHidden = [&] {
+        bar.setMount(&mount);
+        CHECK_FALSE(bar.details().contains("Inodes"));
+        CHECK_FALSE(right->text().contains("Low inodes"));
+    };
+    checkHidden();
+    mount.totalInodes = 100;
+    mount.freeInodes = 101;
+    checkHidden();
+
+    mount.freeInodes = 0;
+    bar.setMount(&mount);
+    CHECK(right->text().contains("Low inodes"));
+    for (const auto *type : {"xfs", "btrfs", "zfs", "tmpfs"}) {
+        mount.fsType = type;
+        mount.kind = FileSystems::classifyFileSystem(type);
+        checkHidden();
+    }
 }
 
 TEST_CASE("mount labels elide long paths without shrinking capacity and restore them on resize") {
@@ -126,7 +227,7 @@ TEST_CASE("mount labels elide long paths without shrinking capacity and restore 
     const auto *right = label(bar, QSizePolicy::Fixed);
     const auto full = QString::fromStdString(mount.mountPoint) + " (ext4)";
     CHECK(left->text() != full);
-    CHECK(bar.toolTip().contains(QString::fromStdString(mount.mountPoint)));
+    CHECK(bar.details().contains(QString::fromStdString(mount.mountPoint)));
     CHECK(right->width() >= right->sizeHint().width());
     bar.resize(1600, 40);
     CHECK(left->text() == full);
@@ -151,7 +252,7 @@ TEST_CASE("network and unavailable mounts display status without capacity") {
         bar.setMount(&mount);
         const bool remote = mount.fsType == "nfs" || mount.fsType == "fuse.sshfs" || mount.fsType == "fuse.gvfsd-fuse";
         CHECK(right->text() == (remote ? "Network drive · Read-only" : "Space unavailable · Read-only"));
-        CHECK_FALSE(bar.toolTip().contains("bytes"));
+        CHECK_FALSE(bar.details().contains("bytes"));
     }
 }
 
@@ -170,7 +271,7 @@ struct MountSpaceTest {
         window.scanDirectory(dir.path());
         CHECK_FALSE(bar.isVisible());
         CHECK(records().empty());
-        CHECK(bar.toolTip().isEmpty());
+        CHECK(bar.details().isEmpty());
         waitUntil([&] { return window.scanThread_ == nullptr; });
         REQUIRE(records().size() == 1);
         REQUIRE(bar.isVisible());
@@ -246,7 +347,7 @@ TEST_CASE_FIXTURE(MountSpaceTest, "scan, graph switching, Overview and Back keep
     CHECK(records().front().second.totalBytes == expected.totalBytes);
     records().front().second = local("/cached");
     switchGraphs();
-    CHECK(bar.toolTip().contains("/cached"));
+    CHECK(bar.details().contains("/cached"));
 }
 
 TEST_CASE_FIXTURE(MountSpaceTest, "removal explains space recovery for eligible mounts only") {
@@ -291,7 +392,7 @@ TEST_CASE_FIXTURE(MountSpaceTest, "cancelled and skipped mounts inherit space, c
     continueMount(outer, true);
     REQUIRE(records().size() == 1);
     select(outer);
-    CHECK(bar.toolTip().contains("/parent"));
+    CHECK(bar.details().contains("/parent"));
 
     REQUIRE(QDir(dir.path()).mkdir("outer/inner"));
     continueMount(outer, false);
@@ -301,7 +402,7 @@ TEST_CASE_FIXTURE(MountSpaceTest, "cancelled and skipped mounts inherit space, c
     records().back().second = local("/continued");
     const auto inner = child("inner", outer);
     select(inner);
-    CHECK(bar.toolTip().contains("/continued"));
+    CHECK(bar.details().contains("/continued"));
     REQUIRE(QDir(dir.path()).mkdir("outer/inner/leaf"));
     continueMount(inner, false);
     REQUIRE(records().size() == 3);
@@ -309,7 +410,7 @@ TEST_CASE_FIXTURE(MountSpaceTest, "cancelled and skipped mounts inherit space, c
     select(child("leaf", inner));
     CHECK(label(bar, QSizePolicy::Fixed)->text() == "Space unavailable");
     select(outer);
-    CHECK(bar.toolTip().contains("/continued"));
+    CHECK(bar.details().contains("/continued"));
     scan();
 }
 
@@ -343,7 +444,7 @@ TEST_CASE_FIXTURE(MountSpaceTest, "partial removal replaces every local reading,
         CHECK_FALSE(records()[1].second.hasSpace());
         CHECK(records()[2].second.mountPoint == expected.mountPoint);
         CHECK(records()[3].second.mountPoint == "/network");
-        CHECK_FALSE(bar.toolTip().contains("/old"));
+        CHECK_FALSE(bar.details().contains("/old"));
     }
 }
 

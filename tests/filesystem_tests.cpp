@@ -129,6 +129,22 @@ TEST_CASE("capacity uses fragment size with block size fallback and preserves re
     CHECK(mount.reservedBytes() == 0);
 }
 
+TEST_CASE("inode counts are independent of byte capacity and refresh when exhausted") {
+    struct statvfs stats{};
+    stats.f_files = 1000;
+    stats.f_ffree = 42;
+    MountInfo mount;
+    mountdetail::applyCapacity(mount, stats);
+    CHECK_FALSE(mount.hasSpace());
+    CHECK(mount.totalInodes == 1000);
+    CHECK(mount.freeInodes == 42);
+
+    stats.f_ffree = 0;
+    mountdetail::applyCapacity(mount, stats);
+    CHECK(mount.totalInodes == 1000);
+    CHECK(mount.freeInodes == 0);
+}
+
 TEST_CASE("directory and symlink resolve to the same mount, non-directories fail") {
     const auto here = queryMountInfo(".");
     REQUIRE_FALSE(here.mountPoint.empty());

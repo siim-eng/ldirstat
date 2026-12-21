@@ -2,12 +2,16 @@
 
 #include "capacityformat.h"
 #include "filesystem.h"
+#include "iconutil.h"
 
 #include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
+#include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
 namespace ldirstat {
 namespace {
@@ -29,7 +33,19 @@ QString singleLine(const std::string &name) {
     return text;
 }
 
-QString mountTooltip(const MountInfo &mount, const QString &point, const QString &type) {
+enum class InodeStatus {
+    Hidden,
+    Normal,
+    Low
+};
+
+InodeStatus inodeStatus(const MountInfo &mount) {
+    if (mount.fsType != "ext4" || mount.totalInodes == 0 || mount.freeInodes > mount.totalInodes) return InodeStatus::Hidden;
+    // Strictly below 5% without rounding or overflowing freeInodes * 20.
+    return mount.freeInodes <= (mount.totalInodes - 1) / 20 ? InodeStatus::Low : InodeStatus::Normal;
+}
+
+QString mountDetails(const MountInfo &mount, const QString &point, const QString &type, InodeStatus inodes) {
     using Bar = MountSpaceBar;
     QString tip = "<table>";
     const auto row = [&tip](const QString &key, const QString &value) {
@@ -45,7 +61,7 @@ QString mountTooltip(const MountInfo &mount, const QString &point, const QString
     if (mount.isLocal() && mount.hasSpace()) {
         const auto bytes = [](uint64_t value) {
             const auto size = formatCapacity(value);
-            return value < 1024 ? size : Bar::tr("%1 (%2 bytes)").arg(size).arg(value);
+            return value < 1024 ? size : Bar::tr("%1 (%L2 bytes)").arg(size).arg(value);
         };
         if (!zfs) row(Bar::tr("Total"), bytes(mount.totalBytes));
         row(Bar::tr("Used"), bytes(mount.usedBytes()));
@@ -57,7 +73,16 @@ QString mountTooltip(const MountInfo &mount, const QString &point, const QString
             row(Bar::tr("Reserved"), reserved);
         }
     }
-    return tip + "</table>";
+    if (inodes != InodeStatus::Hidden) {
+        row(Bar::tr("Inodes"),
+            Bar::tr("%L1 of %L2 used (%L3 free)")
+                .arg(mount.totalInodes - mount.freeInodes)
+                .arg(mount.totalInodes)
+                .arg(mount.freeInodes));
+    }
+    tip += "</table>";
+    if (inodes == InodeStatus::Low) tip += Bar::tr("Creating files may fail even when disk space is available.").toHtmlEscaped();
+    return tip;
 }
 
 } // namespace
@@ -65,7 +90,8 @@ QString mountTooltip(const MountInfo &mount, const QString &point, const QString
 MountSpaceBar::MountSpaceBar(QWidget *parent)
     : QWidget(parent),
       mountLabel_(new QLabel(this)),
-      spaceLabel_(new QLabel(this)) {
+      spaceLabel_(new QLabel(this)),
+      infoButton_(new QToolButton(this)) {
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
@@ -75,7 +101,7 @@ MountSpaceBar::MountSpaceBar(QWidget *parent)
     layout->addWidget(divider);
 
     auto *labels = new QHBoxLayout;
-    labels->setContentsMargins(8, 2, 8, 3);
+    labels->setContentsMargins(8, 0, 8, 0);
     mountLabel_->setTextFormat(Qt::PlainText);
     mountLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     mountLabel_->installEventFilter(this);
@@ -83,6 +109,13 @@ MountSpaceBar::MountSpaceBar(QWidget *parent)
     spaceLabel_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     labels->addWidget(mountLabel_, 1);
     labels->addWidget(spaceLabel_);
+    infoButton_->setIcon(themedIcon(this, QStringLiteral("dialog-information-symbolic"), QStyle::SP_MessageBoxInformation));
+    infoButton_->setToolTip(tr("Mount Info"));
+    infoButton_->setAccessibleName(tr("Mount Info"));
+    infoButton_->setAutoRaise(true);
+    infoButton_->setEnabled(false);
+    connect(infoButton_, &QToolButton::clicked, this, &MountSpaceBar::showDetails);
+    labels->addWidget(infoButton_);
     layout->addLayout(labels);
 }
 
@@ -91,7 +124,8 @@ void MountSpaceBar::setMount(const MountInfo *mount) {
         mountText_.clear();
         mountLabel_->clear();
         spaceLabel_->clear();
-        setToolTip({});
+        details_.clear();
+        infoButton_->setEnabled(false);
         return;
     }
 
@@ -108,8 +142,25 @@ void MountSpaceBar::setMount(const MountInfo *mount) {
     else
         space = tr("Space unavailable");
     if (mount->readOnly) space += tr(" · Read-only");
+    const auto inodes = inodeStatus(*mount);
+    if (inodes == InodeStatus::Low) space += tr(" · Low inodes");
     spaceLabel_->setText(space);
-    setToolTip(point.isEmpty() ? QString{} : mountTooltip(*mount, point, type));
+    details_ = point.isEmpty() ? QString{} : mountDetails(*mount, point, type, inodes);
+    infoButton_->setEnabled(!point.isEmpty());
+}
+
+void MountSpaceBar::showDetails() {
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    auto *label = new QLabel(details_, menu);
+    label->setTextFormat(Qt::RichText);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setMargin(8);
+    auto *content = new QWidgetAction(menu);
+    content->setDefaultWidget(label);
+    menu->addAction(content);
+    const auto size = menu->sizeHint();
+    menu->popup(infoButton_->mapToGlobal(QPoint(infoButton_->width() - size.width(), -size.height())));
 }
 
 bool MountSpaceBar::eventFilter(QObject *watched, QEvent *event) {
