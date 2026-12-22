@@ -1055,6 +1055,9 @@ void MainWindow::showAboutDialog() {
                       "It is built for fast, low-latency analysis with low memory usage for exploring large directory trees.</p>"
                       "<p>Copyright: Siim Suisalu 2026<br>"
                       "License: MIT</p>"
+                      "<p>Uses <a href=\"https://www.qt.io\">Qt</a>, copyright The Qt Company Ltd. and contributors (LGPL v3)<br>"
+                      "Uses <a href=\"https://xxhash.com\">xxHash</a>, copyright Yann Collet (BSD 2-Clause)<br>"
+                      "Tested with <a href=\"https://github.com/doctest/doctest\">doctest</a>, copyright Viktor Kirilov (MIT)</p>"
                       "<p><a href=\"https://github.com/siim-eng/ldirstat\">Source code repository</a></p>")
                        .arg(appName, appVersion),
                    &dialog);
