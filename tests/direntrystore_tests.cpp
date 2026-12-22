@@ -364,3 +364,53 @@ TEST_CASE("removeFiles handles sparse targets and reverse-order removal across a
     CHECK(dir.allocatedSize == 1);
     CHECK(dir.apparentSize == 7);
 }
+
+TEST_CASE("updateHardLinks recalculates shares, ancestor totals and sibling order") {
+    RemovalTree tree;
+    auto &store = tree.store;
+    const auto order = [&](EntryRef dir) {
+        std::vector<EntryRef> children;
+        for (EntryRef child = store[dir].firstChild; child.valid(); child = store[child].nextSibling)
+            children.push_back(child);
+        return children;
+    };
+    // A 400-byte file with four links, one of them already detached.
+    const auto grown = tree.leaf(100, EntryType::File, 4);
+    const auto other = tree.leaf(100, EntryType::File, 4);
+    const auto gone = tree.leaf(100, EntryType::File, 4);
+    const auto big = tree.leaf(150);
+    const auto tie = tree.leaf(100);
+    const auto symlink = tree.leaf(5, EntryType::Symlink);
+    const auto a = tree.directory({big, tie, grown, symlink});
+    const auto b = tree.directory({other});
+    const auto top = tree.leaf(360);
+    const auto root = tree.directory({top, a, b});
+    const uint64_t apparent = store[grown].apparentSize;
+    const uint64_t rootApparent = store[root].apparentSize;
+
+    store.updateHardLinks({});
+    store.updateHardLinks(std::vector<DirEntryStore::HardLinks>{
+        {.ref = grown, .count = 2, .allocatedBytes = 400},
+        {.ref = other, .count = 2, .allocatedBytes = 400},
+        {.ref = gone, .count = 2, .allocatedBytes = 400},
+        {.ref = symlink, .count = 2, .allocatedBytes = 400},
+        {.ref = big, .count = 1, .allocatedBytes = 999}, // unchanged count
+    });
+    CHECK(store[grown].hardLinks == 2);
+    CHECK(store[grown].allocatedSize == 200);
+    CHECK(store[gone].hardLinks == 4);
+    CHECK(store[symlink].allocatedSize == 5);
+    CHECK(store[big].allocatedSize == 150);
+    CHECK(store[a].allocatedSize == 1 + 150 + 100 + 200 + 5);
+    CHECK(store[b].allocatedSize == 1 + 200);
+    CHECK(store[root].allocatedSize == 1 + 360 + 456 + 201);
+    CHECK(store[root].apparentSize == rootApparent + 2 * (apparent / 2 - apparent / 4));
+    CHECK(order(a) == std::vector{grown, big, tie, symlink});
+    CHECK(order(root) == std::vector{a, top, b});
+
+    // A file can also gain links.
+    store.updateHardLinks(std::vector<DirEntryStore::HardLinks>{{.ref = grown, .count = 4, .allocatedBytes = 400}});
+    CHECK(store[a].allocatedSize == 356);
+    CHECK(order(a) == std::vector{big, grown, tie, symlink});
+    CHECK(order(root) == std::vector{top, a, b});
+}

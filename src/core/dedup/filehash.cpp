@@ -15,8 +15,8 @@
 namespace ldirstat {
 namespace {
 
-int64_t nanoseconds(const struct timespec &time) {
-    return static_cast<int64_t>(time.tv_sec) * 1'000'000'000 + time.tv_nsec;
+FileTime toFileTime(const struct timespec &time) {
+    return {time.tv_sec, time.tv_nsec};
 }
 
 FileHash toFileHash(XXH128_hash_t hash) {
@@ -29,8 +29,8 @@ FileIdentity fileIdentity(const struct stat &st) {
     return {static_cast<uint64_t>(st.st_dev),
             static_cast<uint64_t>(st.st_ino),
             static_cast<uint64_t>(st.st_size),
-            nanoseconds(st.st_mtim),
-            nanoseconds(st.st_ctim)};
+            toFileTime(st.st_mtim),
+            toFileTime(st.st_ctim)};
 }
 
 namespace detail {
@@ -46,6 +46,9 @@ bool CheckedFile::open(const char *path, const FileIdentity &expected) {
     } while (fd_ < 0 && errno == EINTR);
     if (fd_ < 0) return false;
 
+    // A write through a memory mapping changes the timestamps only if its page is clean. Write back dirty
+    // pages first, so that any write after this point shows. Has no effect on tmpfs.
+    ::sync_file_range(fd_, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
     expected_ = expected;
     if (unchanged()) return true;
     ::close(fd_);

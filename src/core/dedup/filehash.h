@@ -12,14 +12,23 @@
 
 namespace ldirstat {
 
+// A full timestamp. One 64-bit nanosecond count covers only the years 1677 to 2262, and broken file
+// dates are often outside that range.
+struct FileTime {
+    int64_t seconds = 0;
+    int64_t nanoseconds = 0; // within the second
+
+    auto operator<=>(const FileTime &) const = default;
+};
+
 // Tells whether a path still leads to the same, unmodified file. Adding, renaming or removing a hard
 // link also changes ctime, so it counts as a modification.
 struct FileIdentity {
     uint64_t device = 0;
     uint64_t inode = 0;
     uint64_t size = 0;
-    int64_t mtimeNs = 0; // full nanosecond timestamps
-    int64_t ctimeNs = 0;
+    FileTime mtime;
+    FileTime ctime;
 
     bool operator==(const FileIdentity &) const = default;
 };

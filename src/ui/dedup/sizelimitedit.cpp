@@ -86,7 +86,7 @@ SizeLimitEdit::SizeLimitEdit(uint64_t bytes, QWidget *parent)
     layout->addWidget(edit_);
 
     connect(slider_, &QSlider::valueChanged, this, [this](int step) {
-        setValue(sizeAtStep(step));
+        value_ = sizeAtStep(step);
         edit_->setText(formatSizeLimit(value_));
     });
     connect(edit_, &QLineEdit::editingFinished, this, &SizeLimitEdit::commitText);
@@ -98,15 +98,9 @@ void SizeLimitEdit::commitText() {
     if (const std::optional<uint64_t> bytes = parseSizeLimit(edit_->text())) {
         const QSignalBlocker blocker(slider_);
         slider_->setValue(nearestStep(*bytes));
-        setValue(*bytes);
+        value_ = *bytes;
     }
     edit_->setText(formatSizeLimit(value_));
-}
-
-void SizeLimitEdit::setValue(uint64_t bytes) {
-    if (value_ == bytes) return;
-    value_ = bytes;
-    emit valueChanged(bytes);
 }
 
 } // namespace ldirstat

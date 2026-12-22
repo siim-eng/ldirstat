@@ -84,6 +84,7 @@ private:
     QAction *deleteAction_ = nullptr;
     QString error_;
     bool searched_ = false;
+    bool stopping_ = false; // Stop was pressed and the search has not finished yet
 };
 
 } // namespace ldirstat

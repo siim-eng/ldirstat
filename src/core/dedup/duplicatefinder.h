@@ -43,8 +43,7 @@ struct DedupProgress {
     uint64_t filesDone = 0;
     uint64_t filesTotal = 0;
     uint64_t bytesDone = 0;
-    uint64_t bytesTotal = 0;   // set for Hash, then fixed
-    uint64_t filesSkipped = 0; // whole run: unreadable or changed paths
+    uint64_t bytesTotal = 0; // set for Hash, then fixed
 };
 // Runs on a worker thread, one call at a time, and must return quickly.
 using DedupProgressFn = std::function<void(const DedupProgress &)>;
@@ -75,7 +74,7 @@ struct DedupResult {
 };
 
 // Reads the stores, which must stay unchanged during the call. Does no disk I/O.
-// `root` is the scan root or any folder below it.
+// `root` is the scan root or any folder below it. Trash folders below `root` are left out.
 DedupCandidates collectDuplicateCandidates(const DirEntryStore &entries,
                                            const NameStore &names,
                                            EntryRef root,

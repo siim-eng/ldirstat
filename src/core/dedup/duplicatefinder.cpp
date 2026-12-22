@@ -69,6 +69,21 @@ private:
     std::vector<char> prefix_;
 };
 
+// A Trash folder of the freedesktop.org specification, or `.Trash` on a drive used with macOS.
+bool isTrash(const DirEntryStore &entries, const NameStore &names, EntryRef dir) {
+    const std::string_view name = names.getUnlocked(entries[dir].name);
+    if (name == ".Trash") return true;
+    if (constexpr std::string_view prefix = ".Trash-"; name.starts_with(prefix)) {
+        const std::string_view user = name.substr(prefix.size());
+        return !user.empty() && user.find_first_not_of("0123456789") == std::string_view::npos;
+    }
+    // The home Trash has no dot and moves with XDG_DATA_HOME, so recognize it by its `files` folder.
+    if (name != "Trash") return false;
+    for (EntryRef child = entries[dir].firstChild; child.valid(); child = entries[child].nextSibling)
+        if (entries[child].isDir() && names.getUnlocked(entries[child].name) == "files") return true;
+    return false;
+}
+
 class ProgressReporter {
 public:
     ProgressReporter(const DedupProgressFn &callback, std::chrono::nanoseconds interval)
@@ -111,8 +126,7 @@ private:
                    .filesDone = filesDone_.load(std::memory_order_relaxed),
                    .filesTotal = filesTotal_,
                    .bytesDone = bytesDone_.load(std::memory_order_relaxed),
-                   .bytesTotal = bytesTotal_,
-                   .filesSkipped = filesSkipped()});
+                   .bytesTotal = bytesTotal_});
     }
 
     const DedupProgressFn &callback_;
@@ -230,7 +244,8 @@ private:
         });
     }
 
-    // Splits the usable copies by key and passes on each class of two or more.
+    // Splits the usable copies by key and passes on each class of two or more. A fully sparse file has
+    // no blocks, so a class of only such files has nothing to free.
     template<class Key, class Emit> void regroup(const CopyList &copies, const Key &key, const Emit &emit) const {
         CopyList sorted;
         std::ranges::copy_if(copies, std::back_inserter(sorted), [this](uint32_t copy) { return copies_[copy].usable; });
@@ -241,7 +256,10 @@ private:
             const auto end = std::find_if(begin, sorted.end(), [&, first = key(copies_[*begin])](uint32_t copy) {
                 return key(copies_[copy]) != first;
             });
-            if (end - begin > 1) emit(CopyList(begin, end));
+            const auto hasBlocks = [this](uint32_t copy) {
+                return infoOf(copies_[copy]).allocatedBytes > 0;
+            };
+            if (end - begin > 1 && std::any_of(begin, end, hasBlocks)) emit(CopyList(begin, end));
             begin = end;
         }
     }
@@ -275,7 +293,7 @@ private:
         info.identity = fileIdentity(st);
         info.allocatedBytes = static_cast<uint64_t>(st.st_blocks) * 512;
         info.linkCount = static_cast<uint32_t>(st.st_nlink);
-        info.usable = info.allocatedBytes > 0; // a file without blocks has nothing to free
+        info.usable = true;
     }
 
     void mergeHardLinks() {
@@ -539,10 +557,12 @@ DedupCandidates collectDuplicateCandidates(const DirEntryStore &entries,
         for (EntryRef child = entries[dir].firstChild; child.valid();) {
             if (poll.charge(1)) return {};
             const DirEntry &entry = entries[child];
-            if (entry.isDir())
-                dirs.push_back(child);
-            else if (entry.isFile() && !entry.hasDirectProblem() && entry.apparentSize >= minSize && entry.apparentSize > 0)
+            if (entry.isDir()) {
+                // A trashed copy must never be the one that is kept.
+                if (!isTrash(entries, names, child)) dirs.push_back(child);
+            } else if (entry.isFile() && !entry.hasDirectProblem() && entry.apparentSize >= minSize && entry.apparentSize > 0) {
                 result.files.push_back({.size = entry.apparentSize, .pathOffset = 0, .ref = child});
+            }
             child = entry.nextSibling;
         }
         std::reverse(dirs.begin() + static_cast<ptrdiff_t>(firstChildDir), dirs.end());

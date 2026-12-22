@@ -152,6 +152,7 @@ Choose **Move to Trash…** or **Delete Permanently…** from **Actions** or the
 - **Minimum size** skips smaller files. Move the slider, or type an exact size such as `1.5 MB`. A number without a unit means MB.
 - The search looks up files of equal size, compares samples from them, and then reads the remaining files completely. Press **Stop** to end early. Only groups that were checked completely are listed.
 - **Compare byte by byte before reporting** reads matching files again and compares every byte. This takes longer. Without it, a file that was deliberately crafted to match another could be reported as a duplicate.
+- Files in Trash folders are left out, so a trashed file never counts as the copy that stays. To search them, open **Find Duplicate Files…** on the Trash folder itself.
 - Files that are unreadable, or that change during the search, are skipped and counted below the list.
 
 Each row is a group of identical files. Expand it to see the files. Click **Name**, **Size**, **Copies** or **Frees up to** to sort the groups, and click again to reverse the order. **Name** is the name of the first file in the group.
@@ -253,6 +254,7 @@ Moving items to Trash on the same filesystem frees no space. Even after you empt
 | Left / Backspace | Move to the parent column |
 | Right / Enter | Enter the focused directory. Files stay closed |
 | Space / Shift+F10 | Open the focused item's menu in the directory list |
+| Space in Find Duplicate Files | Tick or untick the current file |
 | F5 | Rescan from the original starting directory |
 | Ctrl+O | Open the selected file or directory |
 | Ctrl+Shift+O | Show the selection in your file manager from the main window or Find Files |

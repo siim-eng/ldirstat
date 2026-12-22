@@ -1,8 +1,10 @@
 #include "direntrystore.h"
 
 #include <algorithm>
+#include <functional>
 #include <ranges>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ldirstat {
 namespace {
@@ -108,6 +110,39 @@ void DirEntryStore::removeFiles(std::span<const EntryRef> refs) {
         dir.apparentSize -= removed.apparent;
         dir.fileCount -= removed.files;
         mergeShrunk(*this, dir, shrunk);
+    }
+}
+
+void DirEntryStore::updateHardLinks(std::span<const HardLinks> files) {
+    std::unordered_set<uint32_t> dirs;
+    for (const HardLinks &file : files) {
+        DirEntry &entry = (*this)[file.ref];
+        if (!entry.parent.valid() || !entry.isFile() || file.count == 0 || file.count == entry.hardLinks) continue;
+        const uint64_t oldAllocated = entry.allocatedSize;
+        const uint64_t oldApparent = apparentContribution(entry);
+        entry.hardLinks = file.count;
+        entry.allocatedSize = file.allocatedBytes / file.count;
+        for (EntryRef dir = entry.parent; dir.valid(); dir = (*this)[dir].parent) {
+            DirEntry &ancestor = (*this)[dir];
+            ancestor.allocatedSize += entry.allocatedSize - oldAllocated; // wraps correctly for a smaller share
+            ancestor.apparentSize += apparentContribution(entry) - oldApparent;
+            dirs.insert(dir.value);
+        }
+    }
+
+    std::vector<EntryRef> children;
+    for (const uint32_t value : dirs) {
+        DirEntry &dir = (*this)[EntryRef{value}];
+        children.clear();
+        for (EntryRef child = dir.firstChild; child.valid(); child = (*this)[child].nextSibling)
+            children.push_back(child);
+        std::ranges::stable_sort(children, std::greater{}, [this](EntryRef child) { return (*this)[child].allocatedSize; });
+        EntryRef *link = &dir.firstChild;
+        for (const EntryRef child : children) {
+            *link = child;
+            link = &(*this)[child].nextSibling;
+        }
+        *link = kNoEntry;
     }
 }
 

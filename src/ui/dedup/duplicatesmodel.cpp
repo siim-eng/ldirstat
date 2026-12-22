@@ -78,7 +78,8 @@ bool DuplicatesModel::isSortable(int column) {
 }
 
 std::string_view DuplicatesModel::nameOf(const DuplicateGroup &group) const {
-    return names_.get(entries_[result_.files[group.firstFile].ref].name);
+    // Name sorting calls this for every comparison. The stores do not change while the model shows results.
+    return names_.getUnlocked(entries_[result_.files[group.firstFile].ref].name);
 }
 
 // Moves only the groups. They refer to their files by position, so files and ticks stay in place.
@@ -160,9 +161,9 @@ uint32_t DuplicatesModel::keptCopy(const DuplicateGroup &group, Keep keep) const
     const auto files = filesOf(group);
     switch (keep) {
     case Keep::Newest:
-        return std::ranges::max_element(files, {}, [](const DuplicateFile &file) { return file.identity.mtimeNs; })->copy;
+        return std::ranges::max_element(files, {}, [](const DuplicateFile &file) { return file.identity.mtime; })->copy;
     case Keep::Oldest:
-        return std::ranges::min_element(files, {}, [](const DuplicateFile &file) { return file.identity.mtimeNs; })->copy;
+        return std::ranges::min_element(files, {}, [](const DuplicateFile &file) { return file.identity.mtime; })->copy;
     case Keep::ShortestPath:
         return std::ranges::min_element(files, {}, [this](const DuplicateFile &file) {
             return pathLength(entries_, file.ref);
@@ -235,6 +236,7 @@ std::vector<DuplicateCheck> DuplicatesModel::removalChecks() const {
                               .copy = file.copy,
                               .linkCount = file.linkCount,
                               .keep = !ticked_[i],
+                              .allocatedBytes = file.allocatedBytes,
                               .identity = file.identity});
         }
     }
@@ -354,9 +356,16 @@ QVariant DuplicatesModel::fileData(const DuplicateGroup &group, uint32_t file, i
     if (role == Qt::ToolTipRole && (column == NameColumn || column == FolderColumn))
         return QStringLiteral("<p style='white-space:pre'>%1</p>").arg(entryFullPath(entries_, names_, info.ref).toHtmlEscaped());
 
-    const auto links = std::ranges::count(filesOf(group), info.copy, &DuplicateFile::copy);
-    const bool elsewhere = static_cast<int64_t>(info.linkCount) > links;
-    if (role == Qt::ToolTipRole && column == CopiesColumn) {
+    if (column == CopiesColumn && (role == Qt::DisplayRole || role == Qt::ToolTipRole)) {
+        // A group's files are sorted by copy.
+        const auto links = std::ranges::equal_range(filesOf(group), info.copy, {}, &DuplicateFile::copy).size();
+        const bool elsewhere = info.linkCount > links;
+        if (role == Qt::DisplayRole) {
+            QString text = tr("Copy %1").arg(QLocale().toString(info.copy + 1));
+            if (links > 1) text += tr(" · hard link");
+            if (elsewhere) text += tr(" · linked elsewhere");
+            return text;
+        }
         QStringList notes;
         if (links > 1)
             notes << tr("Hard links with the same number are one copy. It is freed only when all of them are removed.");
@@ -372,14 +381,8 @@ QVariant DuplicatesModel::fileData(const DuplicateGroup &group, uint32_t file, i
         return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
     }
     case FolderColumn: return relativeFolder(entry.parent);
-    case CopiesColumn: {
-        QString text = tr("Copy %1").arg(QLocale().toString(info.copy + 1));
-        if (links > 1) text += tr(" · hard link");
-        if (elsewhere) text += tr(" · linked elsewhere");
-        return text;
-    }
     case ModifiedColumn: {
-        const int64_t minutes = info.identity.mtimeNs / 60'000'000'000;
+        const int64_t minutes = info.identity.mtime.seconds / 60;
         return minutes > 0 && minutes <= UINT32_MAX ? formatModifiedMinutes(static_cast<uint32_t>(minutes)) : QString();
     }
     default: return {};
@@ -387,7 +390,7 @@ QVariant DuplicatesModel::fileData(const DuplicateGroup &group, uint32_t file, i
 }
 
 bool DuplicatesModel::setData(const QModelIndex &index, const QVariant &value, int role) {
-    if (role != Qt::CheckStateRole || index.column() != NameColumn || !fileAt(index).valid()) return false;
+    if (ticksLocked_ || role != Qt::CheckStateRole || index.column() != NameColumn || !fileAt(index).valid()) return false;
     const DuplicateGroup &group = result_.groups[index.internalId() - 1];
     const uint32_t file = group.firstFile + static_cast<uint32_t>(index.row());
     const bool tick = value.toInt() == Qt::Checked;

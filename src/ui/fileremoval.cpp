@@ -200,15 +200,14 @@ std::span<DuplicateCheck> duplicateGroup(std::vector<DuplicateCheck> &checks, si
 
 QString checkDuplicate(const RemovalBatch &batch,
                        const DuplicateCheck &target,
-                       std::span<const DuplicateCheck> group,
+                       std::span<const DuplicateCheck *const> keptFiles,
                        const QByteArray &root,
                        const Location &location) {
-    const bool kept = std::ranges::any_of(group, [&](const DuplicateCheck &check) {
-        if (!check.keep) return false;
+    const bool kept = std::ranges::any_of(keptFiles, [&](const DuplicateCheck *check) {
         Location other;
-        const QByteArray bytes = entryPathBytes(batch.entries, batch.names, check.ref);
-        return locateEntry(batch, check.ref, root, bytes, other).isEmpty() && S_ISREG(other.st.st_mode)
-               && fileIdentity(other.st) == check.identity && !sameDirectoryEntry(location, other);
+        const QByteArray bytes = entryPathBytes(batch.entries, batch.names, check->ref);
+        return locateEntry(batch, check->ref, root, bytes, other).isEmpty() && S_ISREG(other.st.st_mode)
+               && fileIdentity(other.st) == check->identity && !sameDirectoryEntry(location, other);
     });
     if (!kept) return QObject::tr("No unselected copy is still in place and unchanged");
     // Look again after the slower checks above, immediately before the removal.
@@ -219,21 +218,30 @@ QString checkDuplicate(const RemovalBatch &batch,
     return {};
 }
 
-// Removing or trashing one link changes the ctime of the others, and usually their link count.
+// Removing or trashing one link changes the ctime of the others, and usually their link count. They all
+// share one inode, so looking up one of them is enough.
 void refreshLinks(const RemovalBatch &batch,
                   const DuplicateCheck &removed,
                   std::span<DuplicateCheck> group,
                   const QByteArray &root) {
-    for (DuplicateCheck &check : group) {
-        if (check.copy != removed.copy || check.ref == removed.ref) continue;
+    const auto links = std::ranges::equal_range(group, removed.copy, {}, &DuplicateCheck::copy);
+    const FileIdentity previous = removed.identity;
+    // Targets are removed from front to back, so the last link is most likely still there.
+    for (const DuplicateCheck &check : std::views::reverse(links)) {
+        if (check.ref == removed.ref || check.identity != previous) continue;
         Location link;
         const QByteArray bytes = entryPathBytes(batch.entries, batch.names, check.ref);
         if (!locateEntry(batch, check.ref, root, bytes, link).isEmpty()) continue;
-        FileIdentity identity = fileIdentity(link.st);
-        const int64_t ctimeNs = std::exchange(identity.ctimeNs, check.identity.ctimeNs);
-        if (identity != check.identity) continue;
-        check.identity.ctimeNs = ctimeNs;
-        check.linkCount = static_cast<uint32_t>(link.st.st_nlink);
+        const FileIdentity current = fileIdentity(link.st);
+        FileIdentity expected = previous;
+        expected.ctime = current.ctime;
+        if (current != expected) continue;
+        for (DuplicateCheck &other : links) {
+            if (other.identity != previous) continue;
+            other.identity = current;
+            other.linkCount = static_cast<uint32_t>(link.st.st_nlink);
+        }
+        return;
     }
 }
 
@@ -243,7 +251,7 @@ QString removeEntry(const RemovalBatch &batch,
                     const QByteArray &bytes,
                     const RemovalBatch::Trash &trash,
                     const DuplicateCheck *duplicate,
-                    std::span<const DuplicateCheck> group) {
+                    std::span<const DuplicateCheck *const> keptFiles) {
     Location location;
     if (const QString reason = locateEntry(batch, ref, root, bytes, location); !reason.isEmpty()) return reason;
     const auto &entry = batch.entries[ref];
@@ -251,7 +259,7 @@ QString removeEntry(const RemovalBatch &batch,
     const char *leaf = location.leaf.constData();
     if (!matchesType(entry, location.st.st_mode)) return QObject::tr("File type changed since the scan");
     if (duplicate) {
-        const QString reason = checkDuplicate(batch, *duplicate, group, root, location);
+        const QString reason = checkDuplicate(batch, *duplicate, keptFiles, root, location);
         if (!reason.isEmpty()) return reason;
     }
 
@@ -427,26 +435,33 @@ void RemovalBatch::run(const std::stop_token &stop, const Trash &trash) {
     duplicateIndex.reserve(duplicates.size());
     for (size_t i = 0; i < duplicates.size(); ++i)
         duplicateIndex.emplace(duplicates[i].ref.value, i);
+    // Looked up once per group. Targets of one group are adjacent.
+    std::span<DuplicateCheck> group;
+    std::vector<const DuplicateCheck *> keptFiles;
 
     for (EntryRef ref : targets) {
         if (stop.stop_requested()) break;
         const QByteArray raw = entryPathBytes(entries, names, ref);
         // prepare() verified the encoding against these immutable stores.
         const DuplicateCheck *duplicate = nullptr;
-        std::span<DuplicateCheck> group;
         QString reason;
         if (!duplicates.empty()) {
             if (const auto found = duplicateIndex.find(ref.value); found != duplicateIndex.end()) {
                 duplicate = &duplicates[found->second];
-                group = duplicateGroup(duplicates, found->second);
+                if (group.empty() || group.front().group != duplicate->group) {
+                    group = duplicateGroup(duplicates, found->second);
+                    keptFiles.clear();
+                    for (const DuplicateCheck &check : group)
+                        if (check.keep) keptFiles.push_back(&check);
+                }
             } else {
                 reason = QObject::tr("Not part of the duplicate search");
             }
         }
-        if (reason.isEmpty()) reason = removeEntry(*this, ref, root, raw, trash, duplicate, group);
+        if (reason.isEmpty()) reason = removeEntry(*this, ref, root, raw, trash, duplicate, keptFiles);
         if (reason.isEmpty()) {
             removed.push_back(ref);
-            if (duplicate) refreshLinks(*this, *duplicate, group, root);
+            if (duplicate && duplicate->linkCount > 1) refreshLinks(*this, *duplicate, group, root);
         } else {
             ++failed;
             if (failures.size() < 8) failures.append(displayPath(QString::fromUtf8(raw)) + QStringLiteral(" — ") + reason);

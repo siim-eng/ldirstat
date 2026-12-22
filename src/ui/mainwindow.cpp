@@ -345,6 +345,11 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
     if (filesOnly) {
         fileListHub_->closeAll(removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : nullptr);
         entryStore_.removeFiles(removedRefs);
+        std::vector<DirEntryStore::HardLinks> links;
+        links.reserve(removal_->duplicates.size());
+        for (const DuplicateCheck &check : removal_->duplicates)
+            links.push_back({.ref = check.ref, .count = check.linkCount, .allocatedBytes = check.allocatedBytes});
+        entryStore_.updateHardLinks(links);
         if (auto *duplicates = qobject_cast<DuplicatesWindow *>(removalOrigin_))
             duplicates->applyRemoval(removedRefs, removal_->duplicates);
         else

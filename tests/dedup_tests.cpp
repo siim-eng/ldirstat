@@ -17,7 +17,10 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include "dedup/duplicatefinder.h"
@@ -36,8 +39,8 @@ constexpr uint64_t kLarge = 300 * KiB; // needs a full hash
 struct TempDir {
     fs::path path;
 
-    TempDir() {
-        std::string templ = (fs::temp_directory_path() / "ldirstat-dedup-XXXXXX").string();
+    explicit TempDir(const fs::path &parent = fs::temp_directory_path()) {
+        std::string templ = (parent / "ldirstat-dedup-XXXXXX").string();
         REQUIRE(::mkdtemp(templ.data()) != nullptr);
         path = templ;
     }
@@ -197,6 +200,28 @@ TEST_CASE("collect keeps repeated sizes of regular files at or above the minimum
         CHECK(cancelled.files.empty());
         CHECK_FALSE(findDuplicates(cancelled, options(false), {}).complete);
     }
+}
+
+TEST_CASE("collect leaves out Trash folders unless the search starts in one") {
+    Fixture f;
+    const std::string same = content(1000, 1);
+    for (const auto *dir : {"data/Trash/files/old", ".Trash-1000/files", ".Trash/1000/files"})
+        fs::create_directories(f / dir);
+    for (const auto *name : {"data/Trash/files/a", "data/Trash/files/old/b", ".Trash-1000/files/c", ".Trash/1000/files/d"})
+        f.write(name, same);
+    // Similar names that are ordinary folders.
+    const std::set<std::string> kept{"Trash/files", "Trash/other/e", ".Trash-old/f", ".Trash-/g", "h"};
+    for (const auto *dir : {"Trash/other", ".Trash-old", ".Trash-"})
+        fs::create_directories(f / dir);
+    for (const std::string &name : kept)
+        f.write(name, same);
+    f.scan();
+    CHECK(f.collected() == kept);
+
+    const EntryRef data = f.find("data");
+    CHECK(collectDuplicateCandidates(f.entries, f.names, data, 1).files.empty());
+    const EntryRef trash = f.entries[data].firstChild;
+    CHECK(collectDuplicateCandidates(f.entries, f.names, trash, 1).files.size() == 2);
 }
 
 TEST_CASE("equal content is grouped at every size boundary") {
@@ -362,6 +387,65 @@ TEST_CASE("special, sparse and unreadable files do not block the run") {
         CHECK(result.filesSkipped == 3);
     }
     CHECK(result.complete);
+}
+
+TEST_CASE("a sparse file without blocks matches an allocated copy") {
+    Fixture f;
+    for (const auto *name : {"sparse1", "sparse2"}) {
+        f.write(name, "");
+        REQUIRE(::truncate((f / name).c_str(), static_cast<off_t>(kLarge)) == 0);
+    }
+    REQUIRE(allocatedBytes(f / "sparse1") == 0);
+    f.write("other", content(kLarge, 1)); // only the size matches
+    SUBCASE("nothing to free") {
+        f.scan();
+        CHECK(findDuplicates(f.collect(), options(true), {}).groups.empty());
+    }
+    SUBCASE("the allocated copy can be freed") {
+        f.write("zeros", std::string(kLarge, '\0'));
+        f.scan();
+        for (const bool verify : {false, true}) {
+            const DedupResult result = findDuplicates(f.collect(), options(verify), {});
+            CHECK(f.groupsOf(result) == Groups{{"sparse1", "sparse2", "zeros"}});
+            REQUIRE(result.groups.size() == 1);
+            CHECK(result.groups[0].reclaimableBytes == allocatedBytes(f / "zeros"));
+        }
+    }
+}
+
+TEST_CASE("a write through a memory mapping after the search changes the identity") {
+    // On tmpfs, only the first write to a mapped page changes the timestamps, so use the build folder.
+    const TempDir dir(fs::current_path());
+    struct statfs info{};
+    REQUIRE(::statfs(dir.path.c_str(), &info) == 0);
+    if (info.f_type == TMPFS_MAGIC) {
+        MESSAGE("skipped on tmpfs");
+        return;
+    }
+    const fs::path path = dir.path / "a";
+    writeFile(path, content(kSmall, 1));
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    REQUIRE(fd >= 0);
+    void *mapping = ::mmap(nullptr, kSmall, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    REQUIRE(mapping != MAP_FAILED);
+    auto *bytes = static_cast<volatile char *>(mapping);
+    bytes[0] = 'x'; // the page is dirty now, so another write would not change the timestamps
+    const auto identity = [&] {
+        struct stat st{};
+        REQUIRE(::fstat(fd, &st) == 0);
+        return fileIdentity(st);
+    };
+    const FileIdentity before = identity();
+    {
+        detail::CheckedFile file;
+        REQUIRE(file.open(path.c_str(), before));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // past the timestamp granularity
+        bytes[1] = 'y';
+        CHECK_FALSE(file.unchanged());
+    }
+    CHECK(identity() != before);
+    ::munmap(mapping, kSmall);
+    ::close(fd);
 }
 
 TEST_CASE("files that change during the run are skipped") {

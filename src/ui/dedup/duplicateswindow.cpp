@@ -150,6 +150,15 @@ DuplicatesWindow::DuplicatesWindow(FileListHub &hub, EntryRef root, std::vector<
     connect(tree_, &QTreeView::doubleClicked, this, [this](const QModelIndex &index) {
         if (const EntryRef ref = model_->fileAt(index); ref.valid()) hub_.requestShowEntry(ref);
     });
+    // The view itself ticks with Space only while the current cell is the one with the check box.
+    auto *tickShortcut = new QShortcut(QKeySequence(Qt::Key_Space), tree_);
+    tickShortcut->setContext(Qt::WidgetShortcut);
+    tickShortcut->setAutoRepeat(false);
+    connect(tickShortcut, &QShortcut::activated, this, [this] {
+        const QModelIndex name = tree_->currentIndex().siblingAtColumn(DuplicatesModel::NameColumn);
+        const bool ticked = name.data(Qt::CheckStateRole).toInt() == Qt::Checked;
+        model_->setData(name, ticked ? Qt::Unchecked : Qt::Checked, Qt::CheckStateRole);
+    });
     connect(tree_, &QWidget::customContextMenuRequested, this, &DuplicatesWindow::showContextMenu);
     connect(tree_->selectionModel(), &QItemSelectionModel::currentChanged, this, &DuplicatesWindow::updateActions);
 
@@ -253,7 +262,8 @@ void DuplicatesWindow::syncSortIndicator() {
 void DuplicatesWindow::toggleSearch() {
     if (search_->running()) {
         search_->stop();
-        startButton_->setEnabled(false);
+        stopping_ = true;
+        updateActions();
         statusLabel_->setText(tr("Stopping…"));
         return;
     }
@@ -274,7 +284,7 @@ void DuplicatesWindow::toggleSearch() {
 }
 
 void DuplicatesWindow::showProgress(const DedupProgress &progress) {
-    if (!startButton_->isEnabled()) return; // keep "Stopping…"
+    if (stopping_) return; // keep "Stopping…"
     progressBar_->setRange(0, kProgressSteps);
     const QLocale locale;
     const QString files = tr("%1 of %2 files").arg(locale.toString(progress.filesDone), locale.toString(progress.filesTotal));
@@ -299,6 +309,7 @@ void DuplicatesWindow::showProgress(const DedupProgress &progress) {
 void DuplicatesWindow::showResult(const std::shared_ptr<DedupResult> &result, const QString &error) {
     error_ = error;
     searched_ = true;
+    stopping_ = false;
     progressBar_->setVisible(false);
     model_->setResult(std::move(*result));
     updateStatus();
@@ -333,7 +344,8 @@ void DuplicatesWindow::updateStatus() {
 void DuplicatesWindow::updateActions() {
     const bool running = search_->running();
     startButton_->setText(running ? tr("Stop") : tr("Start"));
-    startButton_->setEnabled(running || !hub_.removalBusy());
+    startButton_->setEnabled(running ? !stopping_ : !hub_.removalBusy());
+    model_->setTicksLocked(hub_.removalBusy());
     minimumSize_->setEnabled(!running);
     verifyCheck_->setEnabled(!running);
     selectButton_->setEnabled(!running && !hub_.removalBusy() && !model_->result().groups.empty());

@@ -16,13 +16,15 @@
 
 namespace ldirstat {
 
-// One file of a duplicate group. Files of a group are adjacent, and a group is listed completely.
+// One file of a duplicate group. Files of a group are adjacent and sorted by copy, and a group is listed
+// completely.
 struct DuplicateCheck {
     EntryRef ref;
     uint32_t group = 0;
     uint32_t copy = 0; // hard links in a group share a copy number
     uint32_t linkCount = 0;
-    bool keep = false; // not selected for removal
+    bool keep = false;           // not selected for removal
+    uint64_t allocatedBytes = 0; // whole inode, not a hard-link share
     FileIdentity identity;
 };
 

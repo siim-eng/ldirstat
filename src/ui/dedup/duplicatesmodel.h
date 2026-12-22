@@ -59,6 +59,8 @@ public:
     // Adds the files below `folder` to the ticked ones. Returns how many groups needed one of them to stay.
     size_t tickFolder(EntryRef folder);
     void clearTicks();
+    // While locked, setData() refuses changes. A running removal has already taken its files.
+    void setTicksLocked(bool locked) { ticksLocked_ = locked; }
     size_t tickedCount() const { return tickedCount_; }
     // Upper bound. A copy counts once all its links are ticked and none exists outside the results.
     uint64_t tickedBytes() const { return tickedBytes_; }
@@ -102,6 +104,7 @@ private:
     const EntryRef root_;
     DedupResult result_;
     std::vector<uint8_t> ticked_; // parallel to result_.files
+    bool ticksLocked_ = false;
     size_t tickedCount_ = 0;
     uint64_t tickedBytes_ = 0;
     uint64_t reclaimable_ = 0;

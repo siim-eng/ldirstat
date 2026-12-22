@@ -36,12 +36,7 @@ public:
     // Takes over text that is still being edited. Invalid text reverts to the last valid size.
     void commitText();
 
-signals:
-    void valueChanged(uint64_t bytes);
-
 private:
-    void setValue(uint64_t bytes);
-
     QSlider *slider_ = nullptr;
     QLineEdit *edit_ = nullptr;
     uint64_t value_ = kDefaultSizeLimit;

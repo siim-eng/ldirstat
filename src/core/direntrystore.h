@@ -146,6 +146,15 @@ public:
     // All valid refs must belong to this store.
     void removeFiles(std::span<const EntryRef> refs);
 
+    struct HardLinks {
+        EntryRef ref;
+        uint32_t count = 0;
+        uint64_t allocatedBytes = 0; // the whole file, not a share
+    };
+    // Exclusive post-scan update after other links to these files were removed. Recalculates each file's
+    // share, the ancestor totals and the sibling order. Ignores detached files and unchanged counts.
+    void updateHardLinks(std::span<const HardLinks> files);
+
     uint32_t pageCount() const {
         std::shared_lock lock(mutex_);
         return static_cast<uint32_t>(pages_.size());

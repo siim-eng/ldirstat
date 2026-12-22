@@ -92,6 +92,7 @@ struct Disk {
                 .copy = copy,
                 .linkCount = static_cast<uint32_t>(st.st_nlink),
                 .keep = keep,
+                .allocatedBytes = static_cast<uint64_t>(st.st_blocks) * 512,
                 .identity = fileIdentity(st)};
     }
     RemovalBatch batch(std::vector<EntryRef> targets, std::vector<DuplicateCheck> checks, bool permanent = true) const {
@@ -223,7 +224,7 @@ TEST_CASE("the model ticks files, keeps one per group and counts complete copies
     result.complete = true;
     const auto add = [&](size_t file, uint32_t copy, uint32_t links, int64_t minutes) {
         FileIdentity identity;
-        identity.mtimeNs = minutes * 60'000'000'000;
+        identity.mtime.seconds = minutes * 60;
         result.files.push_back(
             {.ref = files[file], .copy = copy, .linkCount = links, .allocatedBytes = 100, .identity = identity});
     };
@@ -246,6 +247,14 @@ TEST_CASE("the model ticks files, keeps one per group and counts complete copies
     CHECK(model.reclaimableBytes() == 300);
     CHECK(model.index(1, DuplicatesModel::FolderColumn, model.index(0, 0)).data() == ".");
     CHECK(model.index(0, DuplicatesModel::FolderColumn, model.index(1, 0)).data() == "deep");
+    const auto copies = [&](int group, int file) {
+        return model.index(file, DuplicatesModel::CopiesColumn, model.index(group, 0)).data().toString();
+    };
+    CHECK(copies(0, 0) == "Copy 1 · hard link");
+    CHECK(copies(0, 1) == "Copy 1 · hard link");
+    CHECK(copies(0, 2) == "Copy 2");
+    CHECK(copies(0, 3) == "Copy 3 · linked elsewhere");
+    CHECK(copies(1, 0) == "Copy 1");
     using Refs = std::vector<EntryRef>;
 
     // One of two hard links frees nothing, both free the copy.
@@ -284,18 +293,52 @@ TEST_CASE("the model ticks files, keeps one per group and counts complete copies
     // One removed link: the copy stays, now without links outside the results.
     std::vector<DuplicateCheck> refreshed = model.removalChecks();
     refreshed[1].linkCount = 1;
-    refreshed[1].identity.ctimeNs = 7;
+    refreshed[1].identity.ctime.seconds = 7;
     model.applyRemoval(Refs{files[0], files[4]}, refreshed);
     REQUIRE(model.rowCount() == 1);
     CHECK(model.result().groups[0].copyCount == 3);
     CHECK(model.result().groups[0].fileCount == 3);
     CHECK(model.result().groups[0].reclaimableBytes == 200);
-    CHECK(model.result().files[0].identity.ctimeNs == 7);
+    CHECK(model.result().files[0].identity.ctime.seconds == 7);
     CHECK(model.tickedFiles() == Refs{files[1], files[2]});
     model.applyRemoval(Refs{files[1], files[2]}, {});
     CHECK(model.rowCount() == 0);
     CHECK(model.tickedCount() == 0);
     CHECK(model.reclaimableBytes() == 0);
+}
+
+TEST_CASE("Keep Newest and Keep Oldest order dates that do not fit in 64-bit nanoseconds") {
+    test::DialogTestTree tree("/tree");
+    DedupResult result;
+    std::vector<EntryRef> files;
+    const auto add = [&](const char *name, time_t seconds, long nanoseconds) {
+        struct stat st{};
+        st.st_mtim = {.tv_sec = seconds, .tv_nsec = nanoseconds};
+        files.push_back(tree.file(tree.root, name, 10));
+        result.files.push_back({.ref = files.back(),
+                                .copy = static_cast<uint32_t>(files.size() - 1),
+                                .linkCount = 1,
+                                .allocatedBytes = 100,
+                                .identity = fileIdentity(st)});
+    };
+    using Refs = std::vector<EntryRef>;
+    const auto check = [&](const Refs &allButNewest, const Refs &allButOldest) {
+        const auto count = static_cast<uint32_t>(files.size());
+        result.groups = {{.size = 10, .reclaimableBytes = 100, .firstFile = 0, .fileCount = count, .copyCount = count}};
+        DuplicatesModel model(tree.entries, tree.names, tree.root);
+        model.setResult(result);
+        model.tickAllBut(DuplicatesModel::Keep::Newest);
+        CHECK(model.tickedFiles() == allButNewest);
+        model.tickAllBut(DuplicatesModel::Keep::Oldest);
+        CHECK(model.tickedFiles() == allButOldest);
+        CHECK(model.index(1, DuplicatesModel::ModifiedColumn, model.index(0, 0)).data().toString().startsWith("2026-"));
+    };
+    add("windows epoch", -11'644'473'600, 0); // 1601-01-01
+    add("a", 1'780'000'000, 1);
+    add("b", 1'780'000'000, 2);
+    check({files[0], files[1]}, {files[1], files[2]});
+    add("year 2300", 10'413'792'000, 0);
+    check({files[0], files[1], files[2]}, {files[1], files[2], files[3]});
 }
 
 TEST_CASE("sorting moves whole groups and keeps ticks, open groups and the current file") {
@@ -382,6 +425,22 @@ TEST_CASE("sorting moves whole groups and keeps ticks, open groups and the curre
         }
     }
 
+    // Space ticks the current file from any column, and does nothing on a group.
+    const QModelIndex current = view->currentIndex();
+    window.activateWindow();
+    REQUIRE(QTest::qWaitForWindowActive(&window));
+    view->setFocus();
+    for (const int column : {DuplicatesModel::FolderColumn, DuplicatesModel::NameColumn}) {
+        view->setCurrentIndex(current.siblingAtColumn(column));
+        QTest::keyClick(view, Qt::Key_Space);
+        CHECK(model->tickedFiles() == std::vector<EntryRef>{files[7]});
+        QTest::keyClick(view, Qt::Key_Space);
+        CHECK(model->tickedFiles() == std::vector<EntryRef>{files[6], files[7]});
+    }
+    view->setCurrentIndex(current.parent());
+    QTest::keyClick(view, Qt::Key_Space);
+    CHECK(model->tickedCount() == 2);
+
     // Checks stay grouped by file, whatever the order.
     const auto checks = model->removalChecks();
     REQUIRE(checks.size() == 6);
@@ -430,6 +489,34 @@ TEST_CASE("removal deletes both hard links of a copy and refreshes the links it 
         CHECK(batch.duplicates[2].linkCount == (permanent ? 1 : 3)); // files in Trash are still links
         CHECK(QFile::exists(disk.path("d")));
     }
+}
+
+TEST_CASE("removal refreshes hard links when the last one is out of reach") {
+    Disk disk;
+    REQUIRE(QDir(disk.dir.path()).mkdir("sub"));
+    const EntryRef sub = disk.tree.dir(disk.tree.root, "sub");
+    const EntryRef a = disk.file(disk.tree.root, "a");
+    const EntryRef b = disk.link(disk.tree.root, "a", "b");
+    const EntryRef c = disk.link(disk.tree.root, "a", "c");
+    const EntryRef hidden = disk.link(sub, "a", "sub/hidden");
+    const EntryRef d = disk.file(disk.tree.root, "d");
+    RemovalBatch batch = disk.batch({a, b, hidden},
+                                    {disk.check(a, "a", 0, false),
+                                     disk.check(b, "b", 0, false),
+                                     disk.check(c, "c", 0, true),
+                                     disk.check(hidden, "sub/hidden", 0, false),
+                                     disk.check(d, "d", 1, true)});
+    // Renaming the folder hides the path without changing the file's ctime. A new file takes its place.
+    REQUIRE(QDir(disk.dir.path()).rename("sub", "moved"));
+    REQUIRE(QDir(disk.dir.path()).mkdir("sub"));
+    writeFile(disk.path("sub/hidden"), "same");
+    batch.prepare({});
+    batch.run({}, {});
+    CHECK(batch.removed == std::vector{a, b});
+    CHECK(batch.failed == 1);
+    CHECK(QFile::exists(disk.path("sub/hidden")));
+    CHECK(batch.duplicates[2].identity == fileIdentity(statOf(disk.path("c"))));
+    CHECK(batch.duplicates[2].linkCount == 2);
 }
 
 TEST_CASE("removal refuses a changed file, and every file of a group without an unchanged kept file") {
@@ -489,6 +576,28 @@ TEST_CASE("removal refuses a changed file, and every file of a group without an 
         CHECK(batch.removed.empty());
         CHECK(QFile::exists(disk.path("stranger")));
     }
+}
+
+TEST_CASE("removal checks each target against the kept files of its own group") {
+    Disk disk;
+    const EntryRef a = disk.file(disk.tree.root, "a");
+    const EntryRef a2 = disk.file(disk.tree.root, "a2");
+    const EntryRef keptA = disk.file(disk.tree.root, "keptA");
+    const EntryRef b = disk.file(disk.tree.root, "b");
+    const EntryRef keptB = disk.file(disk.tree.root, "keptB");
+    // Also when the targets of the groups are mixed.
+    RemovalBatch batch = disk.batch({a, b, a2},
+                                    {disk.check(a, "a", 0, false, 0),
+                                     disk.check(a2, "a2", 1, false, 0),
+                                     disk.check(keptA, "keptA", 2, true, 0),
+                                     disk.check(b, "b", 0, false, 1),
+                                     disk.check(keptB, "keptB", 1, true, 1)});
+    writeFile(disk.path("keptB"), "edit");
+    batch.prepare({});
+    batch.run({}, {});
+    CHECK(batch.removed == std::vector{a, a2});
+    CHECK(batch.failed == 1);
+    CHECK(QFile::exists(disk.path("b")));
 }
 
 TEST_CASE("removal refuses the last directory entry when the kept path is the same entry") {
@@ -620,6 +729,12 @@ TEST_CASE("the window finds duplicates, removes ticked files and stays open with
     CHECK(tree->isExpanded(model->index(0, 0)));
     CHECK(model->result().groups[0].copyCount == 2);
     CHECK(model->tickedCount() == 0);
+    // The surviving link now carries the whole file in the main window's tree.
+    for (const DuplicateFile &file : model->result().files) {
+        const DirEntry &entry = hub->entries()[file.ref];
+        CHECK(entry.hardLinks == 1);
+        CHECK(entry.allocatedSize == file.allocatedBytes);
+    }
 
     // The refreshed link is accepted without a new search.
     window->tickFolder(dir.filePath("keep"));
@@ -639,6 +754,94 @@ TEST_CASE("the window finds duplicates, removes ticked files and stays open with
     main.scanDirectory(dir.path());
     CHECK((!window || !window->isVisible()));
     waitUntil([&] { return main.findChild<DirListView *>()->isEnabled(); });
+}
+
+TEST_CASE("ticks cannot change while a removal is busy") {
+    test::DialogTestTree tree("/tree");
+    DedupResult result;
+    for (const auto *name : {"a", "b", "c"}) {
+        const auto copy = static_cast<uint32_t>(result.files.size());
+        result.files.push_back(
+            {.ref = tree.file(tree.root, name, 10), .copy = copy, .linkCount = 1, .allocatedBytes = 10, .identity = {}});
+    }
+    result.groups = {{.size = 10, .reclaimableBytes = 20, .firstFile = 0, .fileCount = 3, .copyCount = 3}};
+    FileListHub hub(tree.entries, tree.names, nullptr);
+    DuplicatesWindow window(hub, tree.root, {});
+    auto *model = window.findChild<DuplicatesModel *>();
+    model->setResult(result);
+    REQUIRE(setTicked(*model, 0, 0, true));
+
+    hub.setRemovalBusy(true);
+    CHECK_FALSE(setTicked(*model, 0, 0, false));
+    CHECK_FALSE(setTicked(*model, 0, 1, true));
+    CHECK(model->tickedFiles() == std::vector{result.files[0].ref});
+    window.applyRemoval(std::vector{result.files[0].ref}, {});
+    CHECK(model->rowCount(model->index(0, 0)) == 2);
+    CHECK(model->tickedCount() == 0);
+    hub.setRemovalBusy(false);
+    CHECK(setTicked(*model, 0, 1, true));
+}
+
+TEST_CASE("Stop keeps finished groups, and a failed search shows its error") {
+    Disk disk;
+    for (const auto *name : {"small1", "small2"})
+        disk.file(disk.tree.root, name, QByteArray(9'000, 's'));
+    // Far too large to read completely, but almost without blocks.
+    for (const auto *name : {"huge1", "huge2"}) {
+        writeFile(disk.path(name), "x");
+        REQUIRE(::truncate(QFile::encodeName(disk.path(name)).constData(), off_t{1} << 40) == 0);
+        disk.entry(disk.tree.root, name);
+    }
+    AppSettings settings;
+    settings.setValue(settingskeys::kDuplicatesMinimumSize, qulonglong{4096});
+    settings.setValue(settingskeys::kDuplicatesVerifyBytes, false);
+    settings.sync();
+
+    FileListHub hub(disk.tree.entries, disk.tree.names, nullptr);
+    DuplicatesWindow window(hub, disk.tree.root, {});
+    auto *search = window.findChild<DuplicateSearch *>();
+    const auto *model = window.findChild<DuplicatesModel *>();
+    const auto status = [&](const QString &text) {
+        return std::ranges::any_of(window.findChildren<QLabel *>(),
+                                   [&](const QLabel *label) { return label->text().contains(text); });
+    };
+    auto *button = control<QPushButton>(&window, "Start");
+    button->click();
+    CHECK(button->text() == "Stop");
+    waitUntil([&] { return status("Step 3 of 3"); });
+
+    button->click();
+    const auto stopping = [&] {
+        return search->running() && !button->isEnabled() && status("Stopping…");
+    };
+    CHECK(stopping());
+    // A removal that starts and ends in another window, and progress that was already on its way.
+    for (const bool busy : {true, false}) {
+        hub.setRemovalBusy(busy);
+        emit search->progress({.stage = DedupStage::Hash});
+        CHECK(stopping());
+    }
+    waitUntil([&] { return !search->running(); });
+    CHECK(status("stopped early"));
+    CHECK(status("1 group ·"));
+    CHECK_FALSE(model->result().complete);
+    REQUIRE(model->rowCount() == 1);
+    CHECK(model->result().groups[0].size == 9'000);
+    CHECK(button->text() == "Start");
+    CHECK(button->isEnabled());
+
+    // The next search can be stopped again.
+    button->click();
+    CHECK(button->text() == "Stop");
+    CHECK(button->isEnabled());
+    button->click();
+    CHECK(stopping());
+    waitUntil([&] { return !search->running(); });
+
+    emit search->finished(std::make_shared<DedupResult>(), "out of memory");
+    CHECK(status("The search failed: out of memory"));
+    CHECK(model->rowCount() == 0);
+    CHECK(button->isEnabled());
 }
 
 TEST_CASE("ticking a folder rejects paths outside the search") {
