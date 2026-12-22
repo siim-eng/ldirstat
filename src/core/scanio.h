@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 namespace ldirstat::scanio {
@@ -29,6 +30,7 @@ struct EntryStat {
 
 // Each call performs one Linux operation. Retry, fallback and error policy live in Scanner.
 int openDirectory(const char *path);
+int statDirectory(int fd, struct stat &out);
 long readDirectory(int fd, char *buffer, size_t size);
 int statEntry(int dirFd, const char *name, EntryStat &out, bool fallback);
 

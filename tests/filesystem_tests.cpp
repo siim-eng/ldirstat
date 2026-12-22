@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <sys/statvfs.h>
+#include <vector>
 
 using namespace ldirstat;
 
@@ -180,6 +181,43 @@ TEST_CASE("welcome screen limits space queries to real mounts") {
             CHECK(mount.freeBytes == 0);
             CHECK(mount.availBytes == 0);
         }
+    }
+}
+
+TEST_CASE("mounted ZFS datasets become volumes without their automounted snapshots") {
+    std::vector<MountInfo> mounts;
+    for (const auto *record : {"42 1 8:1 / / rw - ext4 /dev/sda1 rw",
+                               "42 1 0:47 / /tank rw - zfs tank rw",
+                               "42 1 0:48 / /tank/data rw - zfs tank/data rw",
+                               "42 1 0:48 /sub /srv rw - zfs tank/data rw",
+                               "42 1 0:50 / /tank/data/.zfs/snapshot/daily rw - zfs tank/data@daily ro",
+                               "42 1 0:51 / /restore rw - zfs tank/data@weekly ro",
+                               "42 1 0:5 / /proc rw - proc proc rw"})
+        mounts.push_back(lookup(record));
+    mounts[1].totalBytes = 1000;
+    mounts[1].availBytes = 900;
+
+    std::vector<VolumeInfo> volumes;
+    const auto paths = [&] {
+        std::vector<std::string> result;
+        for (const auto &volume : volumes) {
+            CHECK(volume.mounted);
+            result.push_back(volume.mountPoint);
+        }
+        return result;
+    };
+    SUBCASE("next to lsblk volumes") {
+        mountdetail::appendMountedVolumes(mounts, volumes, true);
+        CHECK(paths() == std::vector<std::string>{"/tank", "/srv", "/restore"});
+        CHECK(volumes[0].devicePath == "tank");
+        CHECK(volumes[0].fsType == "zfs");
+        CHECK(volumes[0].kind == FileSystemType::Real);
+        CHECK(volumes[0].totalBytes == 1000);
+        CHECK(volumes[0].availBytes == 900);
+    }
+    SUBCASE("without lsblk volumes") {
+        mountdetail::appendMountedVolumes(mounts, volumes, false);
+        CHECK(paths() == std::vector<std::string>{"/", "/tank", "/srv", "/restore"});
     }
 }
 

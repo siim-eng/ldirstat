@@ -57,12 +57,18 @@ int lookupChild(int fd, const char *name, EntryStat &st) {
 }
 
 int checkRoot(const char *path, struct stat &st) {
-    if (retryInterrupted([&] { return stat(path, &st); }) < 0) return errno;
-    if (!S_ISDIR(st.st_mode)) return ENOTDIR;
     const int fd = retryInterrupted([&] { return scanio::openDirectory(path); });
     if (fd < 0) return errno;
+    // Opening can trigger an automount, so take the device from the open directory.
+    const int error = retryInterrupted([&] { return scanio::statDirectory(fd, st); }) < 0 ? errno : 0;
     close(fd);
-    return 0;
+    return error;
+}
+
+void markMountPoint(DirEntry &entry) {
+    entry.type = EntryType::MountPoint;
+    entry.allocatedSize = 0;
+    entry.apparentSize = 0;
 }
 
 // Own attributes of a scan root (the scan root or a continued mount point).
@@ -483,6 +489,20 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
         return;
     }
 
+    // Opening can automount another filesystem, such as a ZFS snapshot, after lookupChild() saw the parent's device.
+    if (dirRef != scanRoot_) {
+        struct stat opened{};
+        const int error = retryInterrupted([&] { return scanio::statDirectory(fd, opened); }) < 0 ? errno : 0;
+        if (error != 0 || opened.st_dev != rootDev_) {
+            if (error != 0)
+                ctx.problems.direct.record(dir, dirRef, ScanProblem::OpenFailed, error);
+            else
+                markMountPoint(dir);
+            close(fd);
+            return;
+        }
+    }
+
     EntryRef *next = &dir.firstChild;
     for (;;) {
         const long nread =
@@ -522,9 +542,7 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
                 if (st.dev == rootDev_) {
                     ctx.subdirBatch.push_back(ref);
                 } else {
-                    entry.type = EntryType::MountPoint;
-                    entry.allocatedSize = 0;
-                    entry.apparentSize = 0;
+                    markMountPoint(entry);
                 }
             }
 

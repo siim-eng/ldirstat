@@ -36,6 +36,8 @@ struct Fixture {
     std::function<int(std::string_view)> open;
     std::function<int(std::string_view, bool)> lookup;
     std::function<long(char *)> read;
+    std::function<int(struct stat &)> statOpened;
+    dev_t childDevice = 0;
 
     Fixture();
     ~Fixture();
@@ -54,6 +56,7 @@ struct Fixture {
 Fixture *fixture;
 Fixture::Fixture() {
     REQUIRE(::stat("/tmp", &rootStat) == 0);
+    childDevice = rootStat.st_dev;
     fixture = this;
 }
 Fixture::~Fixture() {
@@ -80,6 +83,11 @@ int openDirectory(const char *path) {
     return ::open("/tmp", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 }
 
+int statDirectory(int fd, struct stat &out) {
+    if (::fstat(fd, &out) < 0) return -1;
+    return fixture->statOpened ? fixture->statOpened(out) : 0;
+}
+
 long readDirectory(int, char *buffer, size_t) {
     ++batch;
     return fixture->read ? fixture->read(buffer) : 0;
@@ -87,7 +95,7 @@ long readDirectory(int, char *buffer, size_t) {
 
 int statEntry(int, const char *name, EntryStat &out, bool fallback) {
     if (fixture->lookup && fixture->lookup(name, fallback) < 0) return -1;
-    out.dev = fixture->rootStat.st_dev;
+    out.dev = fixture->childDevice;
     out.blocks = 1;
     out.size = 9;
     return 0;
@@ -198,6 +206,63 @@ TEST_CASE("vanished children leave no holes in the sibling chain or totals") {
     CHECK_FALSE(f.entries[kept.nextSibling].nextSibling.valid());
     CHECK_FALSE(dir.hasIncompleteTotal());
     CHECK(f.scanner.problems().refs.empty());
+}
+
+TEST_CASE("a directory that automounts when opened becomes a mount point") {
+    Fixture f;
+    const dev_t mountedDevice = f.rootStat.st_dev + 1;
+    f.statOpened = [&](struct stat &st) {
+        if (directory.starts_with("/tmp/snap")) st.st_dev = mountedDevice;
+        return 0;
+    };
+    f.read = [](char *b) -> long {
+        if (batch > 1) return 0;
+        if (directory == "/tmp") return item(b, "snap", DT_DIR);
+        if (directory == "/tmp/snap") {
+            const auto n = item(b, "nested", DT_DIR);
+            return n + item(b + n, "top");
+        }
+        return item(b, "deep");
+    };
+    const auto root = f.run();
+    const auto snap = f.entries[root].firstChild;
+    REQUIRE(snap.valid());
+    CHECK(f.entries[snap].isMountPoint());
+    CHECK(f.entries[snap].allocatedSize == 0);
+    CHECK(f.entries[snap].apparentSize == 0);
+    CHECK_FALSE(f.entries[snap].firstChild.valid());
+    CHECK(f.entries[root].fileCount == 0);
+    CHECK(f.entries[root].dirCount == 1);
+    CHECK(f.entries[root].allocatedSize == f.rootStat.st_blocks * 512);
+    CHECK(f.scanner.problems().refs.empty());
+
+    // Continuing uses the device behind the opened mount, so its own directories are scanned.
+    f.childDevice = mountedDevice;
+    REQUIRE(f.scanner.continueScan(snap, 1));
+    f.scanner.commitContinueScan(snap);
+    CHECK(f.entries[snap].fileCount == 2);
+    CHECK(f.entries[snap].dirCount == 1);
+    CHECK(f.entries[root].fileCount == 2);
+    CHECK(f.entries[root].dirCount == 2);
+}
+
+TEST_CASE("an opened directory without a verified device is not read") {
+    Fixture f;
+    f.statOpened = [](struct stat &) {
+        return directory == "/tmp" ? 0 : fail(EIO);
+    };
+    f.read = [](char *b) -> long {
+        if (batch > 1) return 0;
+        return directory == "/tmp" ? item(b, "nested", DT_DIR) : item(b, "file");
+    };
+    const auto root = f.run();
+    const auto nested = f.entries[root].firstChild;
+    REQUIRE(nested.valid());
+    CHECK(f.entries[nested].scanProblem() == ScanProblem::OpenFailed);
+    CHECK(f.entries[nested].scanErrno == EIO);
+    CHECK_FALSE(f.entries[nested].firstChild.valid());
+    CHECK(f.entries[root].fileCount == 0);
+    CHECK(f.entries[root].hasIncompleteTotal());
 }
 
 TEST_CASE("interrupted calls are bounded and share a budget across stat fallback") {

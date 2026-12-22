@@ -260,31 +260,6 @@ VolumeInfo volumeFromMount(const MountInfo &mount) {
     return volume;
 }
 
-void appendMountedLocalFallbackVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes) {
-    std::unordered_map<std::string, size_t> byDevice;
-
-    for (const auto &mount : mounts) {
-        if (mount.kind != FileSystemType::Real) continue;
-
-        auto it = byDevice.find(mount.device);
-        if (it == byDevice.end()) {
-            const size_t index = volumes.size();
-            byDevice.emplace(mount.device, index);
-            volumes.push_back(volumeFromMount(mount));
-            continue;
-        }
-
-        VolumeInfo &volume = volumes[it->second];
-        if (betterMountPoint(mount.mountPoint, volume.mountPoint)) {
-            volume.mountPoint = mount.mountPoint;
-            volume.totalBytes = mount.totalBytes;
-            volume.availBytes = mount.availBytes;
-        }
-
-        volume.sizeBytes = std::max(volume.sizeBytes, mount.totalBytes);
-    }
-}
-
 void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
     if (!src.mountPoint.empty() && betterMountPoint(src.mountPoint, dst.mountPoint)) dst.mountPoint = src.mountPoint;
 
@@ -400,6 +375,34 @@ MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
     return {};
 }
 
+void mountdetail::appendMountedVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes, bool zfsOnly) {
+    std::unordered_map<std::string, size_t> byDevice;
+
+    for (const auto &mount : mounts) {
+        if (mount.kind != FileSystemType::Real) continue;
+        const bool zfs = mount.fsType == "zfs";
+        if (zfsOnly && !zfs) continue;
+        if (zfs && mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
+
+        auto it = byDevice.find(mount.device);
+        if (it == byDevice.end()) {
+            const size_t index = volumes.size();
+            byDevice.emplace(mount.device, index);
+            volumes.push_back(volumeFromMount(mount));
+            continue;
+        }
+
+        VolumeInfo &volume = volumes[it->second];
+        if (betterMountPoint(mount.mountPoint, volume.mountPoint)) {
+            volume.mountPoint = mount.mountPoint;
+            volume.totalBytes = mount.totalBytes;
+            volume.availBytes = mount.availBytes;
+        }
+
+        volume.sizeBytes = std::max(volume.sizeBytes, mount.totalBytes);
+    }
+}
+
 void mountdetail::applyCapacity(MountInfo &info, const struct statvfs &stats) {
     info.readOnly = info.readOnly || (stats.f_flag & ST_RDONLY) != 0;
     info.totalInodes = stats.f_files;
@@ -480,13 +483,12 @@ void FileSystems::refresh() {
 
     const size_t localVolumeStart = volumes_.size();
     const bool lsblkOk = appendLsblkVolumes(mounts_, volumes_);
-    const bool hasMountedLocal =
-        std::any_of(mounts_.begin(), mounts_.end(), [](const MountInfo &mount) { return mount.kind == FileSystemType::Real; });
 
     if (!lsblkOk) volumes_.resize(localVolumeStart);
 
-    if (!lsblkOk || (volumes_.size() == localVolumeStart && hasMountedLocal))
-        appendMountedLocalFallbackVolumes(mounts_, volumes_);
+    // lsblk lists ZFS pool members without their mounted datasets, so add those from the mount table.
+    const bool haveLsblkVolumes = volumes_.size() > localVolumeStart;
+    mountdetail::appendMountedVolumes(mounts_, volumes_, haveLsblkVolumes);
 }
 
 void FileSystems::readMounts() {

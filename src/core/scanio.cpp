@@ -13,6 +13,10 @@ int openDirectory(const char *path) {
     return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
+int statDirectory(int fd, struct stat &out) {
+    return fstat(fd, &out);
+}
+
 long readDirectory(int fd, char *buffer, size_t size) {
     return syscall(SYS_getdents64, fd, buffer, size);
 }
