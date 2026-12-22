@@ -5,10 +5,6 @@
 
 namespace ldirstat {
 
-bool ParsedQuery::ok() const {
-    return std::ranges::find(diagnostics, QueryDiagnostic::Severity::Error, &QueryDiagnostic::severity) == diagnostics.end();
-}
-
 namespace {
 
 constexpr bool isSpace(char c) {
@@ -37,20 +33,12 @@ ParsedQuery parseFileQuery(std::string_view input) {
         for (char c : token)
             word.push_back(foldAscii(c));
 
-        // Only retained terms count as duplicates. Repeating a dropped word extends the error span.
-        if (std::ranges::find(terms, word, &QueryTerm::text) != terms.end()) continue;
-        const auto begin = static_cast<uint32_t>(start);
-        const auto end = static_cast<uint32_t>(pos);
-        if (terms.size() < kMaxTextTerms) {
-            terms.push_back({QueryTerm::Kind::Text, std::move(word), begin, end});
-        } else if (parsed.diagnostics.empty()) {
-            parsed.diagnostics.push_back({QueryDiagnostic::Severity::Error,
-                                          begin,
-                                          end,
-                                          "At most " + std::to_string(kMaxTextTerms) + " search words are supported."});
-        } else {
-            parsed.diagnostics.front().end = end;
+        if (std::ranges::find(terms, word) != terms.end()) continue;
+        if (terms.size() == kMaxTextTerms) {
+            parsed.error = "At most " + std::to_string(kMaxTextTerms) + " search words are supported.";
+            break;
         }
+        terms.push_back(std::move(word));
     }
     return parsed;
 }

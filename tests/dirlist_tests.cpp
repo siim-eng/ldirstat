@@ -640,6 +640,15 @@ TEST_CASE("Find Files keeps the Best matches strip in sync through ranges, drag,
     hub.closeAll();
 }
 
+TEST_CASE("Find Files reports a worker job that throws instead of ending the app") {
+    test::DialogTestTree tree("/tree");
+    FileListHub hub(tree.entries, tree.names, nullptr);
+    bool finished = false;
+    hub.runJob(&hub, [] { throw std::bad_alloc(); }, [&] { finished = true; });
+    waitUntil([&] { return finished; });
+    CHECK(finished);
+}
+
 TEST_CASE("Find Files inverts a selection that a sort split into separate blocks") {
     test::DialogTestTree tree("/tree");
     const std::vector<int> sizes{5, 12, 1, 9, 3, 11, 7, 2, 10, 4, 8, 6};
@@ -1111,6 +1120,17 @@ TEST_CASE("Find Files removal guards pending actions, cancellation, competing sc
     CHECK_FALSE(trash->isEnabled());
     press(*search, Qt::Key_Return);
     REQUIRE(trash->isEnabled());
+    // Past eight words the ninth is dropped, so the list can hold files the user meant to exclude.
+    const QString eight = QStringLiteral("< b > t e s te es");
+    for (const auto &[text, removable] : {std::pair(eight, true), std::pair(eight + " st", false), std::pair(eight, true)}) {
+        search->setText(text);
+        press(*search, Qt::Key_Return);
+        waitUntil([&] { return qobject_cast<FileListModel *>(table->model())->snapshot()->query->terms.size() == 8; });
+        REQUIRE(table->model()->rowCount() == 1);
+        table->selectAll();
+        CHECK(trash->isEnabled() == removable);
+        CHECK(permanent->isEnabled() == removable);
+    }
     emit table->horizontalHeader()->sectionClicked(FileListModel::SizeColumn);
     CHECK_FALSE(permanent->isEnabled());
     waitUntil([&] { return permanent->isEnabled(); });

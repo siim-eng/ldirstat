@@ -39,6 +39,12 @@ inline constexpr QLatin1String kMainWindowNormalGeometry("MainWindow/normalGeome
 // QString: selected graph type ("flameGraph", "headerTreeMap", or "packedTreeMap").
 inline constexpr QLatin1String kGraphType("MainWindow/graphType");
 
+// 64-bit bytes: smallest file that the duplicate search considers. Clamped when loaded.
+inline constexpr QLatin1String kDuplicatesMinimumSize("Duplicates/minimumSize");
+
+// bool: compare files byte by byte before reporting them as duplicates.
+inline constexpr QLatin1String kDuplicatesVerifyBytes("Duplicates/verifyBytes");
+
 } // namespace settingskeys
 
 } // namespace ldirstat

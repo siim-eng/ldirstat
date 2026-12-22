@@ -6,6 +6,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 namespace ldirstat {
@@ -86,11 +87,10 @@ void FileListHub::ensureIndex() {
 
     indexBuilding_ = true;
     const uint64_t ticket = indexCancel_.load();
-    const uint64_t generation = generation_;
     const EntryRef scanRoot = scanRoot_;
     auto built = std::make_shared<std::unique_ptr<FileIndex>>();
-    runJob(this, [this, built, scanRoot, generation, ticket]() {
-        *built = FileIndex::build(entries_, names_, scanRoot, generation, CancelTicket{&indexCancel_, ticket});
+    runJob(this, [this, built, scanRoot, ticket]() {
+        *built = FileIndex::build(entries_, names_, scanRoot, CancelTicket{&indexCancel_, ticket});
     }, [this, built, ticket]() {
         indexBuilding_ = false;
         if (indexCancel_.load() != ticket) return;
@@ -112,7 +112,12 @@ void FileListHub::reattach(FileListWindow *window, EntryRef scanRoot) {
     window->attachToHub(this);
 }
 
-void FileListHub::closeAll(const FileListWindow *keep) {
+bool FileListHub::holdsWindow(const QWidget *window) const {
+    return std::ranges::any_of(windows_, [window](const OpenWindow &entry) { return entry.window == window; })
+           || std::ranges::find(auxWindows_, window, &QPointer<QWidget>::data) != auxWindows_.end();
+}
+
+void FileListHub::closeAll(const QWidget *keep) {
     // Cancel first so every job stops at its next check, then join them all.
     ++indexCancel_;
     for (const OpenWindow &entry : windows_)
@@ -130,14 +135,17 @@ void FileListHub::closeAll(const FileListWindow *keep) {
 
     const std::vector<QPointer<QWidget>> auxWindows = std::exchange(auxWindows_, {});
     for (const QPointer<QWidget> &window : auxWindows) {
-        if (window) window->close();
+        if (!window) continue;
+        if (window == keep)
+            auxWindows_.push_back(window);
+        else
+            window->close();
     }
 
     index_.reset();
     indexBuilding_ = false;
     indexFailed_ = false;
     scanRoot_ = kNoEntry;
-    ++generation_;
 }
 
 void FileListHub::runJob(const QObject *owner, std::function<void()> work, std::function<void()> done) {
@@ -147,7 +155,12 @@ void FileListHub::runJob(const QObject *owner, std::function<void()> work, std::
     job.owner = owner;
     // The completion is posted to the GUI thread; finishJob() drops it when the job was joined before.
     job.thread = std::thread([this, id, work = std::move(work), done = std::move(done)]() {
-        work();
+        try {
+            work();
+        } catch (const std::exception &e) {
+            // Out of memory or threads. The job published nothing, which `done` reports as a failure.
+            qWarning("File list job failed: %s", e.what());
+        }
         QMetaObject::invokeMethod(this, [this, id, done]() { finishJob(id, done); }, Qt::QueuedConnection);
     });
     jobs_.push_back(std::move(job));

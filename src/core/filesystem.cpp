@@ -13,7 +13,9 @@
 #include <unordered_map>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 namespace ldirstat {
@@ -407,6 +409,22 @@ void mountdetail::applyCapacity(MountInfo &info, const struct statvfs &stats) {
     info.totalBytes = static_cast<uint64_t>(stats.f_blocks) * unit;
     info.freeBytes = static_cast<uint64_t>(stats.f_bfree) * unit;
     info.availBytes = static_cast<uint64_t>(stats.f_bavail) * unit;
+}
+
+std::optional<bool> mountdetail::readRotational(const std::string &sysDevice) {
+    for (const char *queue : {"/queue/rotational", "/../queue/rotational"}) {
+        std::ifstream file(sysDevice + queue);
+        int value = 0;
+        if (file >> value) return value != 0;
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> isRotationalDevice(const std::string &devicePath) {
+    struct stat st{};
+    if (!devicePath.starts_with("/dev/") || stat(devicePath.c_str(), &st) != 0 || !S_ISBLK(st.st_mode)) return std::nullopt;
+    return mountdetail::readRotational("/sys/dev/block/" + std::to_string(major(st.st_rdev)) + ':'
+                                       + std::to_string(minor(st.st_rdev)));
 }
 
 MountInfo queryMountInfo(const std::string &path) {

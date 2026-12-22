@@ -27,7 +27,7 @@ MatchTier classifyFileRow(const FileQuery &query, std::string_view relFolder, st
     uint32_t inName = 0;
     uint32_t exact = 0;
     for (size_t i = 0; i < count; ++i) {
-        const NameTerm term(query.terms[i].text);
+        const NameTerm term(query.terms[i]);
         TermHit &hit = hits[i];
         hit = nameHit(term, path, nameStart);
         if (hit.inName()) inName |= 1u << i;

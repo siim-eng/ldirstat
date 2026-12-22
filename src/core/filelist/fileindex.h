@@ -14,11 +14,6 @@
 
 namespace ldirstat {
 
-enum class ListMode : uint8_t {
-    Files,
-    Directories,
-};
-
 // One immutable preorder for a finished scan. All windows use the same global file rows.
 // Stores must not mutate while a job runs; any later store mutation makes the index stale.
 class FileIndex {
@@ -47,12 +42,10 @@ public:
     static std::unique_ptr<FileIndex> build(const DirEntryStore &entries,
                                             const NameStore &names,
                                             EntryRef scanRoot,
-                                            uint64_t generation,
                                             CancelTicket cancel = {});
     FileIndex(const FileIndex &) = delete;
     FileIndex &operator=(const FileIndex &) = delete;
 
-    uint64_t generation() const { return generation_; }
     uint32_t fileCount() const { return static_cast<uint32_t>(files_.size()); }
     uint32_t dirCount() const { return static_cast<uint32_t>(dirs_.size()); }
     size_t memoryBytes() const;
@@ -66,22 +59,17 @@ public:
     uint32_t fileBeginOf(uint32_t d) const { return d == dirCount() ? fileCount() : dirs_[d].fileBegin; }
     uint32_t dirRank(uint32_t d) const { return ranks_[d]; }
     uint32_t dirOfFile(uint32_t row) const;
-    std::optional<uint32_t> dirIndexOf(EntryRef ref) const;
-    RowRange rowsUnder(uint32_t d, ListMode mode) const;
+    std::optional<uint32_t> dirIndexOf(EntryRef ref) const; // Scans every directory. Not for per-row use.
+    RowRange rowsUnder(uint32_t d) const;
 
 private:
-    explicit FileIndex(uint64_t generation)
-        : generation_(generation) {}
+    FileIndex() = default;
 
-    template<bool kEnabled> bool collectRows(const DirEntryStore &entries, EntryRef scanRoot, CancelPoll<kEnabled> &poll);
-    template<bool kEnabled> bool buildLookup(CancelTicket cancel, CancelPoll<kEnabled> &poll);
-    template<bool kEnabled>
-    bool buildRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel, CancelPoll<kEnabled> &poll);
+    bool collectRows(const DirEntryStore &entries, EntryRef scanRoot, CancelPoll &poll);
+    bool buildRanks(const DirEntryStore &entries, const NameStore &names, CancelTicket cancel, CancelPoll &poll);
 
-    uint64_t generation_;
     std::vector<EntryRef> files_;
     std::vector<DirRow> dirs_;
-    std::vector<uint64_t> lookup_; // High half is the entry ref, low half is the directory index.
     std::vector<uint32_t> ranks_;
 };
 

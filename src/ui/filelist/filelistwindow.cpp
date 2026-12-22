@@ -68,10 +68,7 @@ bool sameSort(SortSpec a, SortSpec b) {
 
 bool sameQuery(const FileQuery &a, const FileQuery &b) {
     if (a.typeFilter != b.typeFilter || a.modifiedTime != b.modifiedTime) return false;
-    if (!a.terms.empty() && a.scope != b.scope) return false;
-    return std::equal(a.terms.begin(), a.terms.end(), b.terms.begin(), b.terms.end(), [](const QueryTerm &x, const QueryTerm &y) {
-        return x.kind == y.kind && x.text == y.text;
-    });
+    return a.terms == b.terms && (a.terms.empty() || a.scope == b.scope);
 }
 
 // Total allocated size of rows, for the counts line. Returns false when the request was cancelled.
@@ -282,7 +279,7 @@ FileListWindow::FileListWindow(FileListHub *hub,
     });
     connect(table_, &QWidget::customContextMenuRequested, this, &FileListWindow::showContextMenu);
     connect(rankCheck_, &QCheckBox::toggled, this, [this]() {
-        if (queryApplied_ && query_.needsNames()) startFilter();
+        if (queryApplied_ && query_.hasText()) startFilter();
     });
     syncSortIndicator();
 
@@ -424,6 +421,12 @@ void FileListWindow::buildActions(QToolButton *button) {
     updateActions();
 }
 
+bool FileListWindow::canRemove() const {
+    // After a query error the list can contain files that the dropped words would exclude.
+    return hub_ && published_ && !debounceTimer_->isActive() && diagnosticLabel_->text().isEmpty() && !hub_->removalBusy()
+           && selection_->count() > 0;
+}
+
 void FileListWindow::updateActions() {
     // Both entry points share this popup. Never leave it open against a different selection or snapshot.
     if (actionsMenu_->isVisible()) actionsMenu_->close();
@@ -433,16 +436,15 @@ void FileListWindow::updateActions() {
     showAction_->setEnabled(count && fileAt(selection_->currentIndex().row()).valid());
     for (QAction *action : {clearAction_, showInFileManagerAction_, copyAction_, copyPathAction_})
         action->setEnabled(count > 0);
-    const bool removable = count && hub_ && published_ && !debounceTimer_->isActive() && !hub_->removalBusy();
-    trashAction_->setEnabled(removable);
-    deleteAction_->setEnabled(removable);
+    trashAction_->setEnabled(canRemove());
+    deleteAction_->setEnabled(canRemove());
     copyPathAction_->setText(count > 1 ? tr("Copy Paths") : tr("Copy Path"));
     selectionLabel_->setText(count ? tr("%1 selected · %2").arg(QLocale().toString(count), formatListSize(selection_->size()))
                                    : QString());
 }
 
 void FileListWindow::requestRemoval(bool permanent) {
-    if (!hub_ || !published_ || debounceTimer_->isActive() || hub_->removalBusy() || !selection_->count()) return;
+    if (!canRemove()) return;
     std::vector<EntryRef> refs;
     refs.reserve(selection_->count());
     for (const auto &range : selection_->mainSelection())
@@ -540,7 +542,7 @@ void FileListWindow::onIndexReady() {
     }
 
     rootDir_ = *rootDir;
-    totalFiles_ = index_->rowsUnder(rootDir_, ListMode::Files).size();
+    totalFiles_ = index_->rowsUnder(rootDir_).size();
     model_->setSource(index_, rootDir_);
     ready_ = true;
     applyQuery(true);
@@ -570,7 +572,6 @@ QueryRequest FileListWindow::makeRequest(uint64_t ticket) const {
     request.entries = &hub_->entries();
     request.names = &hub_->names();
     request.rootDir = rootDir_;
-    request.mode = ListMode::Files;
     request.sort = sort_;
     request.threadCount = hub_->threadCount();
     request.cancel = CancelTicket{&cancel_, ticket};
@@ -579,13 +580,8 @@ QueryRequest FileListWindow::makeRequest(uint64_t ticket) const {
 
 void FileListWindow::applyQuery(bool force) {
     ParsedQuery parsed = parseFileQuery(searchEdit_->text().toStdString());
-    if (parsed.diagnostics.empty()) {
-        diagnosticLabel_->clear();
-        diagnosticLabel_->setVisible(false);
-    } else {
-        diagnosticLabel_->setText(QString::fromStdString(parsed.diagnostics.front().message));
-        diagnosticLabel_->setVisible(true);
-    }
+    diagnosticLabel_->setText(QString::fromStdString(parsed.error));
+    diagnosticLabel_->setVisible(!parsed.ok());
 
     parsed.query.typeFilter = typeFilter_;
     parsed.query.modifiedTime = modifiedTime_;
@@ -770,19 +766,14 @@ void FileListWindow::startFilter() {
     updateActions();
     startBusy(tr("Searching…"));
 
-    struct State {
-        bool invalid = false;
-        std::shared_ptr<const FileListSnapshot> snapshot; // null when cancelled or invalid
-    };
-    auto state = std::make_shared<State>();
+    auto found = std::make_shared<std::shared_ptr<const FileListSnapshot>>(); // stays null when cancelled or failed
     auto query = std::make_shared<const FileQuery>(query_);
     QueryRequest request = makeRequest(ticket);
     request.query = query.get();
     request.rankMatches = rankCheck_->isChecked();
 
-    hub_->runJob(this, [state, request, query]() {
+    hub_->runJob(this, [found, request, query]() {
         QueryResult result = runFileQuery(request);
-        state->invalid = result.invalid;
         if (result.cancelled || result.invalid) return;
         auto snapshot = std::make_shared<FileListSnapshot>();
         if (!sumBytes(result.rows, request, snapshot->size)) return;
@@ -791,23 +782,23 @@ void FileListWindow::startFilter() {
         snapshot->query = query;
         snapshot->sort = request.sort;
         snapshot->pickStrip(request);
-        state->snapshot = std::move(snapshot);
-    }, [this, state, ticket]() {
+        *found = std::move(snapshot);
+    }, [this, found, ticket]() {
         if (cancel_.load() != ticket) return; // a newer job owns the busy state
-        if (!state->snapshot) {
+        if (!*found) {
             filterRunning_ = false;
             stopBusy();
             setEnabled(true);
             queryApplied_ = false;
-            if (state->invalid) showStatus(tr("The search could not be run."));
+            showStatus(tr("The search could not be run."));
             return;
         }
-        if (sameSort(state->snapshot->sort, sort_)) {
-            publish(state->snapshot);
+        if (sameSort((*found)->sort, sort_)) {
+            publish(*found);
             return;
         }
         // A header was clicked while the filter ran: keep its result and apply the latest sort to it.
-        pendingSnapshot_ = state->snapshot;
+        pendingSnapshot_ = *found;
         startSort();
     });
 }
@@ -830,7 +821,7 @@ void FileListWindow::startSort() {
 
     hub_->runJob(this, [sorted, source, request]() {
         std::vector<uint32_t> rows(*source->rows);
-        if (sortFileRows(rows, request).cancelled) return;
+        if (!sortFileRows(rows, request)) return;
         auto snapshot = std::make_shared<FileListSnapshot>(*source);
         snapshot->rows = std::make_shared<const std::vector<uint32_t>>(std::move(rows));
         snapshot->sort = request.sort;
@@ -844,6 +835,7 @@ void FileListWindow::startSort() {
             queryApplied_ = false;
             setEnabled(true);
             stopBusy();
+            showStatus(tr("The results could not be sorted."));
             return;
         }
         publish(*sorted);
@@ -858,7 +850,7 @@ void FileListWindow::publish(std::shared_ptr<const FileListSnapshot> snapshot) {
     published_ = true;
     const bool preserve = !refreshAnchor_ && sameQuery(*model_->snapshot()->query, *snapshot->query);
     FileListViewState state;
-    if (preserve) state = selection_->save(index_->rowsUnder(rootDir_, ListMode::Files));
+    if (preserve) state = selection_->save(index_->rowsUnder(rootDir_));
     model_->setSnapshot(std::move(snapshot));
     updateSectionSpans();
     syncSortIndicator();

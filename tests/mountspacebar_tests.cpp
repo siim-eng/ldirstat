@@ -318,7 +318,7 @@ struct MountSpaceTest {
     }
 
     QDialog *previewRemoval(std::vector<EntryRef> targets, bool permanent) {
-        window.beginRemoval(nullptr, std::move(targets), permanent, false);
+        window.beginRemoval(nullptr, kNoEntry, std::move(targets), permanent, false);
         waitUntil([] { return QApplication::activeModalWidget() != nullptr; });
         auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         REQUIRE(dialog);

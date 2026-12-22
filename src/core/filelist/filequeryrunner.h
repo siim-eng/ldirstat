@@ -37,7 +37,6 @@ struct QueryRequest {
     const DirEntryStore *entries = nullptr;
     const NameStore *names = nullptr;
     uint32_t rootDir = 0;
-    ListMode mode = ListMode::Files;
     const FileQuery *query = nullptr;
     SortSpec sort;
     int threadCount = 1;
@@ -57,19 +56,14 @@ struct MatchRanking {
 struct QueryResult {
     std::vector<uint32_t> rows{};
     MatchRanking ranking{};
-    uint64_t generation = 0;
     bool cancelled = false;
     bool invalid = false;
 };
 
-struct SortResult {
-    bool cancelled = false;
-};
-
-// Invalid and cancelled jobs retain the index generation and publish no rows or ranking.
+// Invalid and cancelled jobs publish no rows or ranking.
 QueryResult runFileQuery(const QueryRequest &request);
 
-// Reorder an existing subset. None restores preorder. Cancellation leaves rows unchanged.
-SortResult sortFileRows(std::vector<uint32_t> &rows, const QueryRequest &request);
+// Reorder an existing subset. None restores preorder. Returns false when cancelled, leaving rows unchanged.
+bool sortFileRows(std::vector<uint32_t> &rows, const QueryRequest &request);
 
 } // namespace ldirstat

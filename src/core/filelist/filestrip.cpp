@@ -70,7 +70,7 @@ uint64_t readKey([[maybe_unused]] const FileIndex &index,
     }
 }
 
-template<bool kEnabled, SortKey column, bool descending>
+template<SortKey column, bool descending>
 Winners scanColumn(const MatchRanking &ranking, const StripOrder &order, uint32_t begin, uint32_t end) {
     Winners best;
     // The first worker's list also holds the final result after the join.
@@ -83,7 +83,7 @@ Winners scanColumn(const MatchRanking &ranking, const StripOrder &order, uint32_
     const uint32_t *rows = ranking.nameHits.data();
     const size_t k = order.k;
 
-    CancelPoll<kEnabled> poll(order.request.cancel);
+    CancelPoll poll(order.request.cancel);
     const bool complete = detail::forEachPolledSlice(begin, end, poll, [&](uint32_t first, uint32_t last) {
         for (uint32_t i = first; i < last; ++i) {
             const uint8_t tier = tiers[i];
@@ -100,22 +100,21 @@ Winners scanColumn(const MatchRanking &ranking, const StripOrder &order, uint32_
     return best;
 }
 
-template<bool kEnabled, bool descending>
-Winners scanHits(const MatchRanking &ranking, const StripOrder &order, uint32_t begin, uint32_t end) {
+template<bool descending> Winners scanHits(const MatchRanking &ranking, const StripOrder &order, uint32_t begin, uint32_t end) {
     switch (order.request.sort.key) {
-    case SortKey::Name: return scanColumn<kEnabled, SortKey::Name, descending>(ranking, order, begin, end);
-    case SortKey::Size: return scanColumn<kEnabled, SortKey::Size, descending>(ranking, order, begin, end);
-    case SortKey::Modified: return scanColumn<kEnabled, SortKey::Modified, descending>(ranking, order, begin, end);
-    case SortKey::Links: return scanColumn<kEnabled, SortKey::Links, descending>(ranking, order, begin, end);
-    case SortKey::Owner: return scanColumn<kEnabled, SortKey::Owner, descending>(ranking, order, begin, end);
-    case SortKey::Group: return scanColumn<kEnabled, SortKey::Group, descending>(ranking, order, begin, end);
-    case SortKey::Permissions: return scanColumn<kEnabled, SortKey::Permissions, descending>(ranking, order, begin, end);
-    case SortKey::Folder: return scanColumn<kEnabled, SortKey::Folder, descending>(ranking, order, begin, end);
-    default: return scanColumn<kEnabled, SortKey::None, false>(ranking, order, begin, end);
+    case SortKey::Name: return scanColumn<SortKey::Name, descending>(ranking, order, begin, end);
+    case SortKey::Size: return scanColumn<SortKey::Size, descending>(ranking, order, begin, end);
+    case SortKey::Modified: return scanColumn<SortKey::Modified, descending>(ranking, order, begin, end);
+    case SortKey::Links: return scanColumn<SortKey::Links, descending>(ranking, order, begin, end);
+    case SortKey::Owner: return scanColumn<SortKey::Owner, descending>(ranking, order, begin, end);
+    case SortKey::Group: return scanColumn<SortKey::Group, descending>(ranking, order, begin, end);
+    case SortKey::Permissions: return scanColumn<SortKey::Permissions, descending>(ranking, order, begin, end);
+    case SortKey::Folder: return scanColumn<SortKey::Folder, descending>(ranking, order, begin, end);
+    default: return scanColumn<SortKey::None, false>(ranking, order, begin, end);
     }
 }
 
-template<bool kEnabled> std::vector<uint32_t> select(const MatchRanking &ranking, const StripOrder &order) {
+std::vector<uint32_t> select(const MatchRanking &ranking, const StripOrder &order) {
     const uint64_t count = ranking.nameHits.size();
     const auto groups = static_cast<uint32_t>(count / detail::kMinWorkPerThread);
     const auto limit = static_cast<uint32_t>(std::max(1, order.request.threadCount));
@@ -125,14 +124,13 @@ template<bool kEnabled> std::vector<uint32_t> select(const MatchRanking &ranking
     detail::runWorkers(workers, [&](uint32_t worker) {
         const auto begin = static_cast<uint32_t>(count * worker / workers);
         const auto end = static_cast<uint32_t>(count * (worker + 1) / workers);
-        local[worker] = descending ? scanHits<kEnabled, true>(ranking, order, begin, end)
-                                   : scanHits<kEnabled, false>(ranking, order, begin, end);
+        local[worker] = descending ? scanHits<true>(ranking, order, begin, end) : scanHits<false>(ranking, order, begin, end);
     });
 
     // Every partition has hits and k is positive, so an empty result means cancellation.
     // A hit outside its local top k already has k better hits in that partition alone.
     if (std::ranges::any_of(local, [](const Winners &hits) { return hits.empty(); })) return {};
-    CancelPoll<kEnabled> poll(order.request.cancel);
+    CancelPoll poll(order.request.cancel);
     auto &best = local.front();
     for (uint32_t worker = 1; worker < workers; ++worker) {
         for (const auto &hit : local[worker]) {
@@ -155,7 +153,7 @@ template<bool kEnabled> std::vector<uint32_t> select(const MatchRanking &ranking
 std::vector<uint32_t> selectStrip(const MatchRanking &ranking, const QueryRequest &request, size_t k) {
     if (!request.index || !request.entries || !request.names || !k || ranking.empty()) return {};
     const StripOrder order{request, request.index->fileRefs(), std::min(k, ranking.nameHits.size())};
-    return request.cancel.enabled() ? select<true>(ranking, order) : select<false>(ranking, order);
+    return select(ranking, order);
 }
 
 bool stripVisible(const MatchRanking &ranking, std::span<const uint32_t> mainRows, std::span<const uint32_t> strip) {

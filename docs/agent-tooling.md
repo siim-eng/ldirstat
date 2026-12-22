@@ -157,11 +157,11 @@ Column definitions:
 | `HeaderTreeMap` (`headertreemap.*`) | `bench/abcompare.sh -n 10 "$base/graphbench" build/graphbench --only header` | 33 s | 0.5 % | 0.3 % | +4.3 … +4.7 %, 3/3 flagged |
 | `FlameGraph` (`flamegraph.*`) | `bench/abcompare.sh -n 20 "$base/graphbench" build/graphbench --only flame` | 28 s | 1.4 % | 2.7 % | +4.7 … +7.4 %, 3/3 flagged |
 | `treemapcommon.h` (both treemaps) | Both the packed and header commands | 116 s | as above | | |
-| File index (`fileindex.*`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --only index --checks on` | 44 s | 0.2 % | 0.1 % | +5.6 %, flagged |
-| Filter and match (`filequery.*`, `filematch.*`, `filefilter.cpp`) | `bench/abcompare.sh -n 5 -c 0-7 "$base/filelistbench" build/filelistbench --only filter --checks on --reps 3` | 59 s | 1.2 % | 0.9 % | +4.4 … +6.2 %, 10/10 flagged |
-| Sort (`filesort.cpp`, `sortFileRows`, `filesortkeys.h`) | `bench/abcompare.sh -n 3 -c 0-7 "$base/filelistbench" build/filelistbench --only sort --checks on --no-std-sort --reps 3` | ~85 s | 0.7 % | 1.3 % | +4.0 … +6.4 %, 18/18 flagged |
-| Ranking and strip (`filestrip.*`, ranking in `filematch.*` / `filefilter.cpp`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --rank --only filter --checks on --reps 3 --query a --query .iso --query qx` | 94 s | threads=1: 0.5 %. threads=8 and strip: 2.8 %. | 2.8 % | +3.3 … +5.6 %, 7/8 flagged (`selectStrip 'a' size` +5.4 % with z = 1.8 missed) |
-| Cancel checks (`cancelticket.h`, check sites) | The command for the changed code, using `--checks both` for `filelistbench`. Also run `timeout 60 build/filelistbench --only latency` once (13 s). | | | | Reports latency in ms for visual comparison, not as a 5 % metric |
+| File index (`fileindex.*`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --only index` | 44 s | 0.2 % | 0.1 % | +5.6 %, flagged |
+| Filter and match (`filequery.*`, `filematch.*`, `filefilter.cpp`) | `bench/abcompare.sh -n 5 -c 0-7 "$base/filelistbench" build/filelistbench --only filter --reps 3` | 59 s | 1.2 % | 0.9 % | +4.4 … +6.2 %, 10/10 flagged |
+| Sort (`filesort.cpp`, `sortFileRows`, `filesortkeys.h`) | `bench/abcompare.sh -n 3 -c 0-7 "$base/filelistbench" build/filelistbench --only sort --no-std-sort --reps 3` | ~85 s | 0.7 % | 1.3 % | +4.0 … +6.4 %, 18/18 flagged |
+| Ranking and strip (`filestrip.*`, ranking in `filematch.*` / `filefilter.cpp`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --rank --only filter --reps 3 --query a --query .iso --query qx` | 94 s | threads=1: 0.5 %. threads=8 and strip: 2.8 %. | 2.8 % | +3.3 … +5.6 %, 7/8 flagged (`selectStrip 'a' size` +5.4 % with z = 1.8 missed) |
+| Cancel checks (`cancelticket.h`, check sites) | The command for the changed code. Also run `timeout 60 build/filelistbench --only latency` once (13 s). | | | | Reports latency in ms for visual comparison, not as a 5 % metric |
 | UI (`src/ui/`) | none | | | | No UI benchmark exists. If a UI change affects graph construction, run that graph's command. |
 
 The sort measurement used 4 launches per side (113 s). Analyzing only the first 3 launches gave the same result. Those 3 launches produced 0 false verdicts in 54 A/A and layout rows, and flagged 18/18 injected rows. Therefore, the table recommends 3 launches.
@@ -195,7 +195,6 @@ All defaults stay the same, so `bench/bench.result.txt` stays comparable. The de
 
 - `filelistbench`:
   - `--only` accepts a comma-separated list and checks each section name. The new `strip` section times only `selectStrip`. It requires `--rank` and computes the ranking in one untimed filter. `--only filter --rank` still includes the strip timings, as before.
-  - `--checks on|off|both` times only the run with cancel checks on, off, or both. Using `on` or `off` halves the time when you are not testing cancel checks.
   - `--sort-keys size,mtime,links,name` limits the sort section to the listed keys.
   - `--no-std-sort` skips the serial `std::sort` reference. That reference measures no project code and takes about 9 s of the ~50 s default sort section.
 - `graphbench`:

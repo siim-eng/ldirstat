@@ -3,6 +3,7 @@
 #include "mainwindowbuilder.h"
 
 #include "clipboardutil.h"
+#include "dedup/duplicateswindow.h"
 #include "dirlistview.h"
 #include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
@@ -73,7 +74,12 @@ MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
 
     connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
-    connect(fileListHub_, &FileListHub::removalRequested, this, &MainWindow::beginRemoval);
+    connect(fileListHub_,
+            &FileListHub::removalRequested,
+            this,
+            [this](FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all) {
+        beginRemoval(origin, origin->root(), std::move(refs), permanent, all);
+    });
 
     if (loadWelcome) refreshWelcomeScreen();
     updateBreadcrumbPath();
@@ -339,7 +345,10 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
     if (filesOnly) {
         fileListHub_->closeAll(removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : nullptr);
         entryStore_.removeFiles(removedRefs);
-        fileListHub_->reattach(removalOrigin_, currentRoot_);
+        if (auto *duplicates = qobject_cast<DuplicatesWindow *>(removalOrigin_))
+            duplicates->applyRemoval(removedRefs, removal_->duplicates);
+        else
+            fileListHub_->reattach(qobject_cast<FileListWindow *>(removalOrigin_), currentRoot_);
     } else {
         fileListHub_->closeAll();
         for (EntryRef ref : removedRefs) {
@@ -403,6 +412,7 @@ void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
 
     menu->addSeparator();
     menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
+    menu->addAction(tr("Find Duplicate Files…"), this, [this, ref]() { openDuplicates(ref); });
     menu->addAction(tr("File Category Statistics…"), this, [this, ref]() { openCategoryStats(ref); });
     menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() { openModifiedTimeHistogram(ref); });
 }
@@ -474,6 +484,23 @@ void MainWindow::openModifiedTimeHistogram(EntryRef ref) {
         openFileList(ref, TypeFilter::none(), range, dialog);
     });
     dialog->show();
+}
+
+void MainWindow::openDuplicates(EntryRef ref) {
+    if (!canListFiles(ref)) return;
+    std::vector<std::string> devices;
+    devices.reserve(mountInfos_.size());
+    for (const auto &[root, info] : mountInfos_)
+        devices.push_back(info.device);
+    auto *window = new DuplicatesWindow(*fileListHub_, ref, std::move(devices));
+    fileListHub_->trackWindow(window);
+    connect(window,
+            &DuplicatesWindow::removalRequested,
+            this,
+            [this, window](std::vector<EntryRef> refs, std::vector<DuplicateCheck> checks, bool permanent) {
+        beginRemoval(window, window->root(), std::move(refs), permanent, false, std::move(checks));
+    });
+    window->show();
 }
 
 void MainWindow::findFiles() {
@@ -1045,24 +1072,30 @@ void MainWindow::showAboutDialog() {
 }
 
 void MainWindow::trashCurrentEntry() {
-    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, actionTargets(), false, false);
+    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), false, false);
 }
 
 void MainWindow::deleteCurrentEntryPermanently() {
-    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, actionTargets(), true, false);
+    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), true, false);
 }
 
-void MainWindow::beginRemoval(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all) {
+void MainWindow::beginRemoval(QWidget *origin,
+                              EntryRef fileRoot,
+                              std::vector<EntryRef> refs,
+                              bool permanent,
+                              bool all,
+                              std::vector<DuplicateCheck> duplicates) {
     if (removal_ || scanThread_ || mountProcess_ || !currentRoot_.valid() || refs.empty()) return;
-    if (origin && (!origin->attachedTo(fileListHub_) || !origin->isVisible())) return;
+    if (origin && (!fileListHub_->holdsWindow(origin) || !origin->isVisible())) return;
     removalOrigin_ = origin;
     removal_ = std::make_unique<RemovalBatch>(entryStore_,
                                               nameStore_,
                                               currentRoot_,
-                                              origin ? origin->root() : kNoEntry,
+                                              fileRoot,
                                               permanent,
                                               all,
-                                              std::move(refs));
+                                              std::move(refs),
+                                              std::move(duplicates));
     fileListHub_->setRemovalBusy(true);
     updateEntryActions();
     runRemovalJob(true);
@@ -1109,7 +1142,7 @@ private:
 } // namespace
 
 QWidget *MainWindow::removalParent() {
-    return removalOrigin_ && removalOrigin_->isVisible() ? static_cast<QWidget *>(removalOrigin_) : this;
+    return removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : this;
 }
 
 void MainWindow::runRemovalJob(bool preparing) {
@@ -1172,7 +1205,7 @@ void MainWindow::runRemovalJob(bool preparing) {
 
 bool MainWindow::removalOriginReady() const {
     return !removal_->fileRoot.valid()
-           || (removalOrigin_ && removalOrigin_->isVisible() && removalOrigin_->attachedTo(fileListHub_));
+           || (removalOrigin_ && removalOrigin_->isVisible() && fileListHub_->holdsWindow(removalOrigin_));
 }
 
 void MainWindow::confirmRemoval() {
@@ -1205,7 +1238,8 @@ void MainWindow::confirmRemoval() {
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    if (removalOrigin_) connect(removalOrigin_, &FileListWindow::detached, dialog, &QDialog::reject);
+    if (const auto *files = qobject_cast<FileListWindow *>(removalOrigin_))
+        connect(files, &FileListWindow::detached, dialog, &QDialog::reject);
     // Deleting the parent can destroy a dialog without emitting finished().
     const auto destroyed = connect(dialog, &QObject::destroyed, this, [this] {
         if (removal_) finishRemoval({});

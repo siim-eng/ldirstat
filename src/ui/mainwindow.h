@@ -11,6 +11,7 @@
 
 #include "direntrystore.h"
 #include "filelist/filequery.h"
+#include "fileremoval.h"
 #include "filesystem.h"
 #include "namestore.h"
 #include "scanner.h"
@@ -33,7 +34,6 @@ namespace ldirstat {
 class DirListView;
 class FileListHub;
 class FileListWindow;
-struct RemovalBatch;
 class FlameGraphWidget;
 class GraphWidget;
 class HeaderTreeMapWidget;
@@ -122,7 +122,14 @@ private:
     std::vector<EntryRef> actionTargets() const;
     std::vector<EntryRef> selectedEntriesOr(EntryRef fallback) const;
     std::vector<EntryRef> collapseNestedTargets(const std::vector<EntryRef> &refs) const;
-    void beginRemoval(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all);
+    // `fileRoot` limits a removal from an analysis window to files below its directory. It is invalid for
+    // main-window selections. `duplicates` adds the identity checks of a duplicate search.
+    void beginRemoval(QWidget *origin,
+                      EntryRef fileRoot,
+                      std::vector<EntryRef> refs,
+                      bool permanent,
+                      bool all,
+                      std::vector<DuplicateCheck> duplicates = {});
     void runRemovalJob(bool preparing);
     bool removalOriginReady() const;
     QWidget *removalParent();
@@ -142,6 +149,7 @@ private:
                       QWidget *returnTo = nullptr);
     void openCategoryStats(EntryRef ref);
     void openModifiedTimeHistogram(EntryRef ref);
+    void openDuplicates(EntryRef ref);
     QString pathForEntry(EntryRef ref) const;
     QStringList pathsForEntries(const std::vector<EntryRef> &refs) const;
 
@@ -166,7 +174,7 @@ private:
     FileListHub *fileListHub_ = nullptr; // child QObject; closeAll() before every store mutation
 
     std::unique_ptr<RemovalBatch> removal_;
-    QPointer<FileListWindow> removalOrigin_;
+    QPointer<QWidget> removalOrigin_;
     std::jthread removalWorker_;
 
     // UI widgets (created by builder, parented to this).

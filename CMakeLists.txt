@@ -43,6 +43,8 @@ add_library(ldirstat_core STATIC
     src/core/packedtreemap.cpp
     src/core/headertreemap.cpp
     src/core/filesystem.cpp
+    src/core/dedup/duplicatefinder.cpp
+    src/core/dedup/filehash.cpp
     src/core/filelist/fileindex.cpp
     src/core/filelist/filefilter.cpp
     src/core/filelist/filematch.cpp
@@ -52,6 +54,7 @@ add_library(ldirstat_core STATIC
     src/core/filelist/filestrip.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
+target_include_directories(ldirstat_core SYSTEM PRIVATE third_party)
 target_link_libraries(ldirstat_core PRIVATE pthread)
 
 # UI library (Qt).
@@ -60,6 +63,10 @@ add_library(ldirstat_ui STATIC
     src/ui/fileremoval.cpp
     src/ui/mainwindowbuilder.cpp
     src/ui/mountspacebar.cpp
+    src/ui/dedup/duplicatesearch.cpp
+    src/ui/dedup/duplicatesmodel.cpp
+    src/ui/dedup/duplicateswindow.cpp
+    src/ui/dedup/sizelimitedit.cpp
     src/ui/dirlistview.cpp
     src/ui/dirlistcolumn.cpp
     src/ui/filecategorystatsdialog.cpp
@@ -116,6 +123,11 @@ install(FILES packaging/linux/ldirstat.png
 
 install(FILES LICENSE
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/ldirstat
+        COMPONENT ${LDIRSTAT_INSTALL_COMPONENT})
+
+install(FILES third_party/xxhash/LICENSE
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/ldirstat
+        RENAME LICENSE.xxhash
         COMPONENT ${LDIRSTAT_INSTALL_COMPONENT})
 
 install(FILES README.md
@@ -229,6 +241,12 @@ if(BUILD_TESTING)
     target_link_libraries(filelist_tests PRIVATE ldirstat_core)
     add_test(NAME filelist_tests COMMAND filelist_tests)
 
+    add_executable(dedup_tests tests/dedup_tests.cpp)
+    target_include_directories(dedup_tests PRIVATE third_party)
+    target_link_libraries(dedup_tests PRIVATE ldirstat_core)
+    add_test(NAME dedup_tests COMMAND dedup_tests)
+    set_tests_properties(dedup_tests PROPERTIES TIMEOUT 60)
+
     add_executable(mountspacebar_tests tests/mountspacebar_tests.cpp)
     target_include_directories(mountspacebar_tests PRIVATE third_party)
     target_link_libraries(mountspacebar_tests PRIVATE ldirstat_ui)
@@ -261,6 +279,12 @@ if(BUILD_TESTING)
              COMMAND dbus-run-session "--config-file=${CMAKE_CURRENT_SOURCE_DIR}/tests/dbus-no-services.conf"
                      -- $<TARGET_FILE:dirlist_tests> "-tc=Show in File Manager*")
     set_tests_properties(filemanager_dbus_fallback PROPERTIES ENVIRONMENT LDIRSTAT_TEST_REAL_BUS=1 TIMEOUT 30)
+
+    add_executable(duplicatesui_tests tests/duplicatesui_tests.cpp)
+    target_include_directories(duplicatesui_tests PRIVATE third_party)
+    target_link_libraries(duplicatesui_tests PRIVATE ldirstat_ui Qt6::Test)
+    add_test(NAME duplicatesui_tests COMMAND duplicatesui_tests)
+    set_tests_properties(duplicatesui_tests PROPERTIES TIMEOUT 60)
 
     add_executable(scanerrorui_tests tests/scanerrorui_tests.cpp)
     target_include_directories(scanerrorui_tests PRIVATE third_party)

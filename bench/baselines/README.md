@@ -19,19 +19,19 @@ The quick commands reduce repetitions while keeping input sizes and CPU affinity
 | Packed treemap | packed | `taskset -c 6 build/graphbench --only packed --reps 3` |
 | Header treemap | header | `taskset -c 6 build/graphbench --only header --reps 3` |
 | Flame graph | flame | `taskset -c 6 build/graphbench --only flame --reps 3` |
-| File index | index | `taskset -c 0-7 build/filelistbench --only index --checks on --reps 3` |
-| Path filtering and matching | filter | `taskset -c 0-7 build/filelistbench --only filter --checks on --reps 1` |
-| Category, type and modified date filters | meta | `taskset -c 0-7 build/filelistbench --only meta --checks on --reps 1` |
-| Ranking and best matches | rank | `taskset -c 0-7 build/filelistbench --rank --only filter --checks on --reps 1 --query a --query .iso --query qx` |
-| Size, modified time, links, name | sort | `taskset -c 0-7 build/filelistbench --only sort --checks on --no-std-sort --reps 1` |
-| Folder sorting | folder | `taskset -c 0-7 build/filelistbench --only sort --checks on --no-std-sort --reps 1 --sort-keys folder` |
-| Owner, group, permissions | attrs | `taskset -c 0-7 build/filelistbench --only sort --checks on --no-std-sort --reps 1 --sort-keys owner,group,perms` |
+| File index | index | `taskset -c 0-7 build/filelistbench --only index --reps 3` |
+| Path filtering and matching | filter | `taskset -c 0-7 build/filelistbench --only filter --reps 1` |
+| Category, type and modified date filters | meta | `taskset -c 0-7 build/filelistbench --only meta --reps 1` |
+| Ranking and best matches | rank | `taskset -c 0-7 build/filelistbench --rank --only filter --reps 1 --query a --query .iso --query qx` |
+| Size, modified time, links, name | sort | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1` |
+| Folder sorting | folder | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1 --sort-keys folder` |
+| Owner, group, permissions | attrs | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1 --sort-keys owner,group,perms` |
 
 - Shared treemap changes use both treemap rows. For store layout changes, include consumers that read the changed fields.
 - For a single sort key, narrow the relevant row with `--sort-keys`. Shared sorting changes use all three sort rows.
 - For changes to cancellation polling, also run `timeout 60 build/filelistbench --only latency` once.
   Compare medians, maxima and cancellation counts with [latency.txt](latency.txt) by eye. This separate
-  check took 18.1 seconds. Reserve `--checks both` for full comparisons.
+  check took 18.1 seconds.
 - The filter command measures path matching. Parsing, filename-only mode, histogram construction and
   UI rendering lack dedicated timings. Report coverage gaps when relevant.
 
@@ -43,7 +43,7 @@ The quick commands reduce repetitions while keeping input sizes and CPU affinity
    differences before interpreting speed. A changed `/usr` tree can invalidate the scan comparison.
    A dash means the metric has no separate check. Sorting correctness still depends on tests.
 3. Calculate slowdown as `100 × (current / reference − 1)`. Use the scan phase in
-   [scandirs.tsv](scandirs.tsv) and the checks-on medians in [filelistbench.tsv](filelistbench.tsv)
+   [scandirs.tsv](scandirs.tsv) and the medians in [filelistbench.tsv](filelistbench.tsv)
    in milliseconds. [graphbench.tsv](graphbench.tsv) uses microseconds. Only compare propagation
    in its dedicated run. Ignore timing verdicts below 5 ms for file-list metrics and 1 µs for graphs.
 4. Accept improvements and slowdowns below 10%. At 10–20%, repeat the affected quick check once.

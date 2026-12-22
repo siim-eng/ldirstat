@@ -44,37 +44,13 @@ struct ModifiedTimeRange {
     bool operator==(const ModifiedTimeRange &) const = default;
 };
 
-// Term and diagnostic offsets are half-open byte ranges in the original input.
-struct QueryTerm {
-    enum class Kind : uint8_t {
-        Text,
-    };
-
-    Kind kind = Kind::Text;
-    std::string text;
-    uint32_t begin = 0;
-    uint32_t end = 0;
-};
-
-struct QueryDiagnostic {
-    enum class Severity : uint8_t {
-        Error,
-        Warning,
-    };
-
-    Severity severity = Severity::Error;
-    uint32_t begin = 0;
-    uint32_t end = 0;
-    std::string message;
-};
-
 enum class TextScope : uint8_t {
     RelativePath,
     FileName,
 };
 
 struct FileQuery {
-    std::vector<QueryTerm> terms;
+    std::vector<std::string> terms; // folded, unique and never empty
     TypeFilter typeFilter;
     std::optional<ModifiedTimeRange> modifiedTime;
     TextScope scope = TextScope::RelativePath;
@@ -82,14 +58,13 @@ struct FileQuery {
     bool hasText() const { return !terms.empty(); }
     bool hasEntryFilter() const { return typeFilter.active() || modifiedTime.has_value(); }
     bool empty() const { return !hasText() && !hasEntryFilter(); }
-    bool needsNames() const { return hasText(); }
 };
 
 struct ParsedQuery {
     FileQuery query;
-    std::vector<QueryDiagnostic> diagnostics;
+    std::string error; // Not empty when words were dropped, so the query matches too much.
 
-    bool ok() const;
+    bool ok() const { return error.empty(); }
 };
 
 ParsedQuery parseFileQuery(std::string_view input);

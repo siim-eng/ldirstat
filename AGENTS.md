@@ -16,8 +16,10 @@ Short repository notes for coding agents. Prefer code over prose when they disag
 
 - `scripts/`: helper scripts (`build.sh`, `format.sh`, `tidy.sh`, `cppcheck.sh`)
 - `src/core/`: core logic without Qt (scanner, filesystem info, flamegraph and treemap layout, arena stores)
+- `src/core/dedup/`: duplicate file finder (candidate collection, staged hashing, optional byte comparison). Only `filehash.cpp` includes the vendored xxHash.
 - `src/core/filelist/`: File List search (file index, query parsing, filter and sort runner, match classes, best-match strip)
 - `src/ui/`: UI components (`MainWindow`, builder, directory column browser, graph widgets, scan progress, welcome screen)
+- `src/ui/dedup/`: duplicate files UI (window, tree model, detachable search thread, size field)
 - `src/ui/filelist/`: File List UI (window, hub, table model, row map, snapshot, highlight delegate)
 - `src/app/`: application entry point
 - `bench/`: small benchmark tools
@@ -53,7 +55,7 @@ Run the applicable sanitizer checks in separate build directories.
 ```sh
 set -e
 cmake -B build-tsan -G Ninja -DBUILD_TESTING=ON -DLDIRSTAT_SANITIZE=thread && cmake --build build-tsan
-ctest --test-dir build-tsan --output-on-failure --no-tests=error -R '^(scanner_tests|dirworkqueue_tests)$'
+ctest --test-dir build-tsan --output-on-failure --no-tests=error -R '^(scanner_tests|dirworkqueue_tests|dedup_tests)$'
 ./build-tsan/filelist_tests -tc='cancellation*'
 ```
 

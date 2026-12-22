@@ -29,7 +29,6 @@ Use the [setup and commands by code area](agent-tooling.md#recommended-commands-
 | Folder sort, including size-ordered input and sparse hits | Add `--sort-keys folder` to sort | 3 | 70.5 s |
 | Owner, group, and permissions sorts | Add `--sort-keys owner,group,perms` to sort | 3 | 49.4 s |
 
-- All file-list comparisons above use `--checks on`.
 - All file-list comparisons except index also use `--reps 3`.
 - All sort comparisons also use `--no-std-sort`.
 - The shorter packed treemap run keeps five launches per side and reduces repetitions per launch from seven to three. No run tested its sensitivity to a 5% change.
@@ -43,16 +42,7 @@ Use the [setup and commands by code area](agent-tooling.md#recommended-commands-
 
 ## Cancellation checks
 
-For changes to cancellation polling, use `--checks both` on the affected file-list benchmark. The estimates below use one timed launch per command and exclude the separate latency check.
-
-| Benchmark with checks both on and off | Estimated comparison |
-|---|---:|
-| Index | 103 s |
-| Path filtering | 116 s |
-| Ranking and best matches | 180 s |
-| Default sort keys | 196 s |
-
-If the estimate exceeds 120 seconds, run `--checks on` and `--checks off` as separate comparisons. If a comparison still exceeds 120 seconds, split it by sort key or query. Also run `timeout 60 build/filelistbench --only latency` once on the changed build. That latency run took **18.1 s**.
+For changes to cancellation polling, compare the affected file-list benchmark as usual. Also run `timeout 60 build/filelistbench --only latency` once on the changed build. That latency run took **18.1 s**.
 
 ## Measurement notes
 

@@ -4,6 +4,9 @@
 #include "filesystem.h"
 #include "mountinfo_p.h"
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <sys/statvfs.h>
@@ -178,4 +181,31 @@ TEST_CASE("welcome screen limits space queries to real mounts") {
             CHECK(mount.availBytes == 0);
         }
     }
+}
+
+TEST_CASE("rotational lookup uses the disk's queue for partitions and reports unknown devices") {
+    namespace fs = std::filesystem;
+    std::string templ = (fs::temp_directory_path() / "ldirstat-sysfs-XXXXXX").string();
+    REQUIRE(::mkdtemp(templ.data()) != nullptr);
+    const fs::path root = templ;
+    const auto disk = [&](const char *name, const char *value) {
+        fs::create_directories(root / name / "queue");
+        fs::create_directories(root / name / "part1");
+        std::ofstream(root / name / "queue/rotational") << value;
+    };
+    disk("hdd", "1\n");
+    disk("ssd", "0\n");
+    // The kernel resolves the symlink before "..", as below /sys/dev/block.
+    fs::create_directory(root / "block");
+    fs::create_directory_symlink(root / "hdd/part1", root / "block/8:1");
+    CHECK(mountdetail::readRotational((root / "hdd").string()) == true);
+    CHECK(mountdetail::readRotational((root / "ssd").string()) == false);
+    CHECK(mountdetail::readRotational((root / "ssd/part1").string()) == false);
+    CHECK(mountdetail::readRotational((root / "block/8:1").string()) == true);
+    CHECK_FALSE(mountdetail::readRotational((root / "missing").string()).has_value());
+    fs::remove_all(root);
+
+    for (const auto *device :
+         {"", "tank/data", "server:/export", "//server/share", "tmpfs", "/dev/null", "/dev/ldirstat-missing"})
+        CHECK_FALSE(isRotationalDevice(device).has_value());
 }

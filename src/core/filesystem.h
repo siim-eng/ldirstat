@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,10 @@ struct MountInfo {
 
 // Path resolution can block. Query only on a worker.
 MountInfo queryMountInfo(const std::string &path);
+
+// Whether the kernel reports a mount's block device as rotational. Empty when unknown, for example for
+// network, ZFS and in-memory filesystems. Btrfs on several disks reports only the listed one.
+std::optional<bool> isRotationalDevice(const std::string &devicePath);
 
 struct VolumeInfo {
     std::string devicePath;

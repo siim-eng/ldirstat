@@ -119,13 +119,14 @@ Choose **Details…** to see each affected path, the operation and the reason. C
 
 ## Directory Analysis
 
-Open **Directory Actions** next to a column's filter to analyze that column's directory. You can also right-click a directory in the list or graph to analyze it directly. All three tools include subdirectories, even when a column filter hides some entries.
+Open **Directory Actions** next to a column's filter to analyze that column's directory. You can also right-click a directory in the list or graph to analyze it directly. All four tools include subdirectories, even when a column filter hides some entries.
 
 ### Find Files
 
 **Find Files…** lists the files under the chosen directory. The window title shows the full directory path.
 
-- Type in the search field to match paths, or select **Filename only** to search just file names
+- Type in the search field to match paths, or select **Filename only** to search just file names. Upper and lower case are treated the same only for the letters A–Z, so `äpfel` does not find `Äpfel`.
+- A search uses at most 8 words. With more, a message appears and you cannot remove files until you shorten the search.
 - Use **Type** and **Modified** to narrow the results
 - Ctrl+click to toggle a file, or Shift+click or Shift+arrow to extend the selection. **Actions** lets you select all matches, invert the selection, or clear it.
 - The footer shows the selected count and size on disk. A **≥** means some sizes are unknown. Selecting a file in **Best matches** also selects its copy in the full list. It counts once.
@@ -143,6 +144,26 @@ Choose **Move to Trash…** or **Delete Permanently…** from **Actions** or the
 - **Move to Trash** defaults to **Cancel**. If Trash is unavailable, the file stays in place. Permanent deletion requires typing `yes` and cannot be undone.
 - For longer operations, **Stop** finishes the current item and leaves the rest untouched. The dialog shows **Stopping…** until that item finishes. The result shows any failures, skipped items and unprocessed items.
 - After any success, the same search refreshes with an empty selection. Other scan-related windows close. If no files were removed, the selection stays in place.
+
+### Find Duplicate Files
+
+**Find Duplicate Files…** looks for files with the same content under the chosen directory, whatever their names are. Nothing is read until you press **Start**.
+
+- **Minimum size** skips smaller files. Move the slider, or type an exact size such as `1.5 MB`. A number without a unit means MB.
+- The search looks up files of equal size, compares samples from them, and then reads the remaining files completely. Press **Stop** to end early. Only groups that were checked completely are listed.
+- **Compare byte by byte before reporting** reads matching files again and compares every byte. This takes longer. Without it, a file that was deliberately crafted to match another could be reported as a duplicate.
+- Files that are unreadable, or that change during the search, are skipped and counted below the list.
+
+Each row is a group of identical files. Expand it to see the files. Click **Name**, **Size**, **Copies** or **Frees up to** to sort the groups, and click again to reverse the order. **Name** is the name of the first file in the group.
+
+- Files with the same copy number and the label **hard link** are names for one copy. Its space is freed only when all of them are removed.
+- **linked elsewhere** means the copy has another hard link outside the results. Removing it here frees no space, so it is not counted.
+- **Frees up to** is an upper limit. On Btrfs and XFS, copies can already share blocks.
+- Double-click a file to show it in the main window. Right-click it to show it in the file manager or copy its path.
+
+Tick the files to remove. **Select** can tick everything except the newest file, the oldest file or the shortest path in each group, or tick all files in one folder. At least one file in each group always stays unticked.
+
+**Move to Trash…** and **Delete Permanently…** act on the ticked files and ask for confirmation. Just before removing a file, LDirStat checks that it has not changed since the search and that an unticked file in its group is still in place and unchanged. Otherwise the file stays. The window stays open with the remaining groups. Other scan-related windows close.
 
 ### File Category Statistics
 
@@ -196,7 +217,7 @@ Common actions include:
 - **Move to Trash**
 - **Delete Permanently**
 
-For scanned directories, the menu also includes **Find Files…**, **File Category Statistics…**, and **Modified Time Histogram…**. For skipped mount points, choose **Continue Scanning at Mount Point**.
+For scanned directories, the menu also includes **Find Files…**, **Find Duplicate Files…**, **File Category Statistics…**, and **Modified Time Histogram…**. For skipped mount points, choose **Continue Scanning at Mount Point**.
 
 **Move to Trash** and **Delete Permanently** skip mount points and folders containing them, even after you continue a scan. To remove files on a mounted drive, select the files inside it. Permanent folder deletion stops if it encounters a new mount point. Files already removed before that error cannot be recovered by LDirStat.
 
@@ -238,14 +259,14 @@ Moving items to Trash on the same filesystem frees no space. Even after you empt
 | Ctrl+T | Open a terminal at the selected location |
 | Ctrl+C | Copy the selected item(s) in the main window or Find Files |
 | Ctrl+Alt+C | Copy the selected item path(s) in the main window or Find Files |
-| Delete | Move selected items to Trash in the main window or Find Files results |
-| Ctrl+Delete | Permanently delete selected items in the main window or Find Files results |
+| Delete | Move selected items to Trash in the main window or Find Files results, or the ticked files in Find Duplicate Files |
+| Ctrl+Delete | Permanently delete selected items in the main window or Find Files results, or the ticked files in Find Duplicate Files |
 | Ctrl+F | Search the whole scan from the main window, or focus the search field in Find Files |
 | Ctrl+A in Find Files results | Select all filtered matches, including files off screen |
 | Enter / double-click in Find Files | Show the file in the main window and keep Find Files open |
 | Delete on the Type or Modified button in Find Files | Clear that filter |
 | Escape or Ctrl+Q in the main window | Quit without confirmation and stop any scan in progress |
-| Escape in Find Files or a dialog | Close only that window |
+| Escape in Find Files, Find Duplicate Files or a dialog | Close only that window |
 
 ## Tips
 

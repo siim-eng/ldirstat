@@ -57,8 +57,11 @@ public:
     void setRemovalBusy(bool busy);
 
     // Cancel and join all jobs before mutation. Only a file-only removal can keep its
-    // initiating window, detached until the store update is complete.
-    void closeAll(const FileListWindow *keep = nullptr);
+    // initiating window. A File List window is detached until the store update is complete. A tracked
+    // window must be idle and updated before it is painted again.
+    void closeAll(const QWidget *keep = nullptr);
+    // Whether closeAll() would still close this window.
+    bool holdsWindow(const QWidget *window) const;
     void reattach(FileListWindow *window, EntryRef scanRoot);
 
     // Null until built (or when the build failed). Starts the build on a worker if needed.
@@ -70,9 +73,9 @@ public:
     const NameStore &names() const { return names_; }
     int threadCount() const { return threadCount_; }
 
-    // Runs `work` on a new worker thread, then `done` on the GUI thread. `done` is skipped when the job
-    // was joined by joinJobs(owner) or closeAll() first. The owner must keep anything `work` references
-    // alive until its jobs are joined.
+    // Runs `work` on a new worker thread, then `done` on the GUI thread, also when `work` throws, so
+    // `work` must publish its result last. `done` is skipped when the job was joined by joinJobs(owner) or
+    // closeAll() first. The owner must keep anything `work` references alive until its jobs are joined.
     void runJob(const QObject *owner, std::function<void()> work, std::function<void()> done);
 
     // Joins the owner's jobs. The owner must have cancelled them first.
@@ -122,7 +125,6 @@ private:
     bool removalBusy_ = false;
     bool indexBuilding_ = false;
     bool indexFailed_ = false;
-    uint64_t generation_ = 1;
     std::atomic<uint64_t> indexCancel_{0};
 };
 

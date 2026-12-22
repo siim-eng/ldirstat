@@ -7,8 +7,8 @@
 // from 4 ids and one of 4 modes (1 % unknown). Children of a directory are appended together in BFS
 // order, like one scan worker per directory.
 //
-// Each measurement runs the code path with the cancel checks compiled out (null ticket, "off") and with a
-// ticket that never fires ("on"), interleaved, and prints median / min / max in milliseconds.
+// Each measurement runs with a cancel ticket that never fires, as the app does, and prints
+// median / min / max in milliseconds.
 //
 // --rank sets QueryRequest::rankMatches on every query (the "Best name matches" path), prints the name hit
 // count and times selectStrip on the result.
@@ -18,7 +18,6 @@
 //   --only LIST       comma-separated sections: index, filter, meta, strip, sort, latency. "strip" times only
 //                     selectStrip (needs --rank); "filter" with --rank also times selectStrip, as before.
 //                     "meta" (opt-in) times category, file-type, modified-time and combined filters.
-//   --checks MODE     on, off or both (default): time only the run with or without cancel checks.
 //   --sort-keys LIST  comma-separated subset of size, mtime, links, name, owner, group, perms, folder
 //                     (default: size, mtime, links, name). "folder" also times the Folder sort after a
 //                     Size sort and on the matches of each sparse query (--query; default 'adq',
@@ -26,7 +25,7 @@
 //   --no-std-sort     skip the serial std::sort reference timings in the sort section.
 //
 // Usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only LIST] [--rank] [--query TEXT]...
-//                      [--checks on|off|both] [--sort-keys LIST] [--no-std-sort]
+//                      [--sort-keys LIST] [--no-std-sort]
 
 #include <algorithm>
 #include <array>
@@ -70,8 +69,6 @@ struct Options {
     std::vector<std::string> only;    // empty: every section
     std::vector<std::string> queries; // empty: the default query set
     bool rank = false;                // QueryRequest::rankMatches
-    bool checksOff = true;            // time the run without cancel checks (null ticket)
-    bool checksOn = true;             // time the run with a ticket that never fires
     std::vector<SortKey> sortKeys{SortKey::Size, SortKey::Modified, SortKey::Links, SortKey::Name};
     bool stdSort = true; // the serial std::sort reference in the sort section
 
@@ -333,25 +330,18 @@ void generateShape(Synthetic &tree, uint32_t levels, uint32_t flatFiles, uint32_
     if (wideDirs > 0) tree.entries[tree.root].dirCount = wideDirs;
 }
 
-// Runs fn(cancel) reps times with checks off and on, interleaved (or only one of them, see --checks).
-template<typename Fn> void measureOffOn(const char *title, const Options &options, Fn &&fn) {
-    std::atomic<uint64_t> never{0};
-    std::vector<double> off;
-    std::vector<double> on;
+// Runs fn(cancel) reps times. The "on" label keeps results comparable with bench/abcompare.sh baselines
+// from before cancel checks were always on.
+template<typename Fn> void measure(const char *title, const Options &options, Fn &&fn) {
+    const std::atomic<uint64_t> never{0};
+    std::vector<double> samples;
     for (int rep = 0; rep < options.reps; ++rep) {
-        for (const bool enabled : {false, true}) {
-            if (!(enabled ? options.checksOn : options.checksOff)) continue;
-            const CancelTicket ticket = enabled ? CancelTicket{&never, 0} : CancelTicket{};
-            const auto start = Clock::now();
-            fn(ticket);
-            (enabled ? on : off).push_back(msSince(start));
-        }
+        const auto start = Clock::now();
+        fn(CancelTicket{&never, 0});
+        samples.push_back(msSince(start));
     }
     std::printf("%s\n", title);
-    if (!off.empty()) printStats("off", statsOf(off));
-    if (!on.empty()) printStats("on", statsOf(on));
-    if (!off.empty() && !on.empty())
-        std::printf("  on/off median %+.1f %%\n", (statsOf(on).median / statsOf(off).median - 1.0) * 100.0);
+    if (!samples.empty()) printStats("on", statsOf(samples));
 }
 
 // Starts fn(ticket) on a thread, bumps the ticket after `delay`, and returns the ms from bump to return.
@@ -505,15 +495,7 @@ int main(int argc, char **argv) {
             options.queries.emplace_back(argv[++i]);
         else if (arg == "--rank")
             options.rank = true;
-        else if (arg == "--checks" && i + 1 < argc) {
-            const std::string_view mode = argv[++i];
-            if (mode != "on" && mode != "off" && mode != "both") {
-                std::fprintf(stderr, "--checks must be on, off or both\n");
-                return 2;
-            }
-            options.checksOn = mode != "off";
-            options.checksOff = mode != "on";
-        } else if (arg == "--sort-keys" && i + 1 < argc) {
+        else if (arg == "--sort-keys" && i + 1 < argc) {
             options.sortKeys.clear();
             for (const std::string &name : splitList(argv[++i])) {
                 if (name == "size")
@@ -542,7 +524,7 @@ int main(int argc, char **argv) {
         else {
             std::fprintf(stderr,
                          "usage: filelistbench [--files N] [--dirs N] [--threads N] [--reps N] [--seed N] [--only "
-                         "index,filter,meta,strip,sort,latency] [--rank] [--query TEXT]... [--checks on|off|both] "
+                         "index,filter,meta,strip,sort,latency] [--rank] [--query TEXT]... "
                          "[--sort-keys size,mtime,links,name,owner,group,perms,folder] [--no-std-sort]\n");
             return 2;
         }
@@ -570,11 +552,11 @@ int main(int argc, char **argv) {
                 options.rank ? 1 : 0);
 
     if (options.runs("index"))
-        measureOffOn("FileIndex::build", options, [&](CancelTicket cancel) {
-            auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, cancel);
+        measure("FileIndex::build", options, [&](CancelTicket cancel) {
+            auto index = FileIndex::build(tree.entries, tree.names, tree.root, cancel);
             if (!index) std::abort();
         });
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     std::printf("index: %u dirs, %u files, memoryBytes %.1f MB (%.2f B per entry)\n\n",
                 index->dirCount(),
                 index->fileCount(),
@@ -609,7 +591,7 @@ int main(int argc, char **argv) {
             size_t rows = 0;
             char title[128];
             std::snprintf(title, sizeof(title), "filter '%s' threads=%d", text.c_str(), threads);
-            measureOffOn(title, options, [&](CancelTicket cancel) {
+            measure(title, options, [&](CancelTicket cancel) {
                 QueryResult result = runFileQuery(request(&parsed.query, threads, {SortKey::None, false}, cancel));
                 rows = result.rows.size();
                 ranking = std::move(result.ranking);
@@ -627,7 +609,7 @@ int main(int argc, char **argv) {
                               text.c_str(),
                               keyName(sort.key),
                               options.threads);
-                measureOffOn(title, options, [&](CancelTicket cancel) {
+                measure(title, options, [&](CancelTicket cancel) {
                     if (selectStrip(ranking, request(&parsed.query, options.threads, sort, cancel)).empty()) std::abort();
                 });
             }
@@ -662,7 +644,7 @@ int main(int argc, char **argv) {
                 MatchRanking ranking;
                 char title[128];
                 std::snprintf(title, sizeof(title), "meta '%s' threads=%d", mc.label, threads);
-                measureOffOn(title, options, [&](CancelTicket cancel) {
+                measure(title, options, [&](CancelTicket cancel) {
                     QueryResult result = runFileQuery(request(&mc.query, threads, {SortKey::None, false}, cancel));
                     rows = result.rows.size();
                     ranking = std::move(result.ranking);
@@ -692,10 +674,9 @@ int main(int argc, char **argv) {
                               threads,
                               all.size());
                 std::vector<uint32_t> rows;
-                measureOffOn(title, options, [&](CancelTicket cancel) {
+                measure(title, options, [&](CancelTicket cancel) {
                     rows = all;
-                    const SortResult result = sortFileRows(rows, request(nullptr, threads, {key, descending}, cancel));
-                    if (result.cancelled) std::abort();
+                    if (!sortFileRows(rows, request(nullptr, threads, {key, descending}, cancel))) std::abort();
                 });
             }
             if (!options.stdSort) continue;
@@ -708,12 +689,12 @@ int main(int argc, char **argv) {
     if (options.runs("sort")) {
         std::vector<uint32_t> rows;
         if (options.sorts(SortKey::Size))
-            measureOffOn("sortFileRows size desc threads=1 (shuffled input)", options, [&](CancelTicket cancel) {
+            measure("sortFileRows size desc threads=1 (shuffled input)", options, [&](CancelTicket cancel) {
                 rows = shuffled;
                 sortFileRows(rows, request(nullptr, 1, {SortKey::Size, true}, cancel));
             });
         if (options.sorts(SortKey::Name))
-            measureOffOn("sortFileRows name asc threads=N (shuffled input)", options, [&](CancelTicket cancel) {
+            measure("sortFileRows name asc threads=N (shuffled input)", options, [&](CancelTicket cancel) {
                 rows = shuffled;
                 sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, cancel));
             });
@@ -726,9 +707,9 @@ int main(int argc, char **argv) {
             char title[128];
             std::snprintf(title, sizeof(title), "sortFileRows folder asc threads=%d (size-sorted input)", threads);
             std::vector<uint32_t> rows;
-            measureOffOn(title, options, [&](CancelTicket cancel) {
+            measure(title, options, [&](CancelTicket cancel) {
                 rows = bySize;
-                if (sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel)).cancelled) std::abort();
+                if (!sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel))) std::abort();
             });
         }
         // Filter matches arrive in preorder with gaps of many directories.
@@ -750,9 +731,9 @@ int main(int argc, char **argv) {
                               100.0 * double(matches.size()) / double(std::max<size_t>(all.size(), 1)),
                               folders);
                 std::vector<uint32_t> rows;
-                measureOffOn(title, options, [&](CancelTicket cancel) {
+                measure(title, options, [&](CancelTicket cancel) {
                     rows = matches;
-                    if (sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel)).cancelled) std::abort();
+                    if (!sortFileRows(rows, request(nullptr, threads, {SortKey::Folder, false}, cancel))) std::abort();
                 });
             }
         }
@@ -780,7 +761,7 @@ int main(int argc, char **argv) {
         for (const Job &job : jobs) {
             std::vector<uint32_t> rows;
             auto run = [&](CancelTicket cancel) {
-                if (job.sortOnly) return sortFileRows(rows, request(nullptr, job.threads, job.sort, cancel)).cancelled;
+                if (job.sortOnly) return !sortFileRows(rows, request(nullptr, job.threads, job.sort, cancel));
                 return runFileQuery(request(job.query, job.threads, job.sort, cancel)).cancelled;
             };
             rows = all;
@@ -829,12 +810,12 @@ int main(int argc, char **argv) {
             const Stats s = statsOf(samples);
             std::printf("stale start %s: median %.4f  max %.4f ms\n", label, s.median, s.max);
         };
-        staleMs("FileIndex::build", [&] { return FileIndex::build(tree.entries, tree.names, tree.root, 1, stale) == nullptr; });
+        staleMs("FileIndex::build", [&] { return FileIndex::build(tree.entries, tree.names, tree.root, stale) == nullptr; });
         staleMs("query '' + sort name threads=N",
                 [&] { return runFileQuery(request(nullptr, options.threads, {SortKey::Name, false}, stale)).cancelled; });
         std::vector<uint32_t> rows = all;
         staleMs("sortFileRows name threads=N",
-                [&] { return sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, stale)).cancelled; });
+                [&] { return !sortFileRows(rows, request(nullptr, options.threads, {SortKey::Name, false}, stale)); });
 
         // Edge shapes, timed as above with the ticket bumped at 10 % .. 90 % of a full run.
         auto latencyOf = [](const char *label, auto &&run) {
@@ -863,14 +844,13 @@ int main(int argc, char **argv) {
                         latencies.size(),
                         samples);
         };
-        latencyOf("FileIndex::build (main tree)", [&](CancelTicket cancel) {
-            return FileIndex::build(tree.entries, tree.names, tree.root, 1, cancel) == nullptr;
-        });
+        latencyOf("FileIndex::build (main tree)",
+                  [&](CancelTicket cancel) { return FileIndex::build(tree.entries, tree.names, tree.root, cancel) == nullptr; });
         {
             auto chain = std::make_unique<Synthetic>();
             generateShape(*chain, 1'000'000, 0);
             latencyOf("FileIndex::build (chain of 1 M directories)", [&](CancelTicket cancel) {
-                return FileIndex::build(chain->entries, chain->names, chain->root, 1, cancel) == nullptr;
+                return FileIndex::build(chain->entries, chain->names, chain->root, cancel) == nullptr;
             });
         }
         {
@@ -878,13 +858,13 @@ int main(int argc, char **argv) {
             auto wide = std::make_unique<Synthetic>();
             generateShape(*wide, 0, 0, 1'000'000);
             latencyOf("FileIndex::build (one directory with 1 M subdirectories)", [&](CancelTicket cancel) {
-                return FileIndex::build(wide->entries, wide->names, wide->root, 1, cancel) == nullptr;
+                return FileIndex::build(wide->entries, wide->names, wide->root, cancel) == nullptr;
             });
         }
         {
             auto flat = std::make_unique<Synthetic>();
             generateShape(*flat, 0, 5'000'000);
-            const auto flatIndex = FileIndex::build(flat->entries, flat->names, flat->root, 1);
+            const auto flatIndex = FileIndex::build(flat->entries, flat->names, flat->root);
             const ParsedQuery dat = parseFileQuery(".dat"); // matches every file
             for (const int threads : {1, options.threads}) {
                 char label[96];

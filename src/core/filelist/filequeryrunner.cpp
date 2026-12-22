@@ -1,5 +1,8 @@
 #include "filequeryrunner.h"
 
+#include <algorithm>
+#include <string>
+
 #include "filecategorizer.h"
 #include "filefilter.h"
 #include "filesort.h"
@@ -9,14 +12,12 @@ namespace {
 
 bool validRequest(const QueryRequest &request) {
     if (!request.index || !request.entries || !request.names) return false;
-    if (request.rootDir >= request.index->dirCount() || request.mode != ListMode::Files) return false;
+    if (request.rootDir >= request.index->dirCount()) return false;
     if (!request.query) return true;
 
     const FileQuery &query = *request.query;
     if (query.terms.size() > kMaxTextTerms) return false;
-    for (const QueryTerm &term : query.terms) {
-        if (term.kind != QueryTerm::Kind::Text || term.text.empty()) return false;
-    }
+    if (std::ranges::any_of(query.terms, &std::string::empty)) return false;
 
     if (query.scope != TextScope::RelativePath && query.scope != TextScope::FileName) return false;
     if (query.modifiedTime && query.modifiedTime->minMinutes > query.modifiedTime->maxMinutes) return false;
@@ -32,33 +33,32 @@ bool validRequest(const QueryRequest &request) {
 } // namespace
 
 QueryResult runFileQuery(const QueryRequest &request) {
-    const uint64_t generation = request.index ? request.index->generation() : 0;
-    if (!validRequest(request)) return {.generation = generation, .invalid = true};
-    if (request.cancel.cancelled()) return {.generation = generation, .cancelled = true};
+    if (!validRequest(request)) return {.invalid = true};
+    if (request.cancel.cancelled()) return {.cancelled = true};
 
-    QueryResult result{.generation = generation};
+    QueryResult result;
     const bool rank = request.rankMatches && request.query && request.query->hasText();
-    if (!detail::filterRows(request, rank, result.rows, result.ranking)) return {.generation = generation, .cancelled = true};
+    if (!detail::filterRows(request, rank, result.rows, result.ranking)) return {.cancelled = true};
 
     // Filtering already produces preorder, so only an explicit sort can change it.
     if (result.rows.size() > 1 && request.sort.key != SortKey::None) {
         std::vector<uint32_t> sorted;
-        if (!detail::sortRows(request, result.rows, sorted)) return {.generation = generation, .cancelled = true};
+        if (!detail::sortRows(request, result.rows, sorted)) return {.cancelled = true};
         result.rows.swap(sorted);
     }
 
-    if (request.cancel.cancelled()) return {.generation = generation, .cancelled = true};
+    if (request.cancel.cancelled()) return {.cancelled = true};
     return result;
 }
 
-SortResult sortFileRows(std::vector<uint32_t> &rows, const QueryRequest &request) {
-    if (request.cancel.cancelled()) return {.cancelled = true};
-    if (rows.size() < 2 || !request.index || !request.entries || !request.names) return {};
+bool sortFileRows(std::vector<uint32_t> &rows, const QueryRequest &request) {
+    if (request.cancel.cancelled()) return false;
+    if (rows.size() < 2 || !request.index || !request.entries || !request.names) return true;
 
     std::vector<uint32_t> sorted;
-    if (!detail::sortRows(request, rows, sorted) || request.cancel.cancelled()) return {.cancelled = true};
+    if (!detail::sortRows(request, rows, sorted) || request.cancel.cancelled()) return false;
     rows.swap(sorted);
-    return {};
+    return true;
 }
 
 } // namespace ldirstat

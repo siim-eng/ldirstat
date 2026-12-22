@@ -83,7 +83,7 @@ template<class Out, class Item> Out project(Item value, uint32_t rowMask) {
 }
 
 // Run widths are multiples of kTaskSize. Each task therefore deals with at most one pair.
-template<bool kEnabled, class Item, class Out, class Less>
+template<class Item, class Out, class Less>
 bool mergeTask(std::span<const Item> left,
                std::span<const Item> right,
                size_t offset,
@@ -99,8 +99,8 @@ bool mergeTask(std::span<const Item> left,
     const Item *bEnd = right.data() + (offset + out.size() - end);
 
     constexpr uint32_t slice = std::is_same_v<Item, uint64_t> ? kRowSlice : kCancelCheckInterval;
-    CancelPoll<kEnabled> poll(cancel);
-    return forEachPolledSlice<kEnabled, slice>(0, static_cast<uint32_t>(out.size()), poll, [&](uint32_t i, uint32_t stop) {
+    CancelPoll poll(cancel);
+    return forEachPolledSlice<slice>(0, static_cast<uint32_t>(out.size()), poll, [&](uint32_t i, uint32_t stop) {
         while (i < stop && a != aEnd && b != bEnd) {
             const bool takeLeft = less(*a, *b);
             out[i++] = project<Out>(takeLeft ? *a : *b, rowMask);
@@ -124,15 +124,14 @@ struct Packing {
 };
 
 // Reuse one block of scratch per worker across all stable byte passes and tasks.
-template<bool kEnabled>
 bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing, uint64_t *scratch, CancelTicket cancel) {
-    CancelPoll<kEnabled> poll(cancel);
+    CancelPoll poll(cancel);
     const auto count = static_cast<uint32_t>(rows.size());
     const uint64_t first = packing.pack(keys[0], rows[0]);
     uint64_t varying = 0;
     uint32_t previousRow = rows[0];
     bool ascendingRows = true;
-    if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+    if (!forEachPolledSlice<kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
         for (uint32_t i = begin; i < end; ++i) {
             const uint32_t row = rows[i];
             ascendingRows &= row >= previousRow;
@@ -155,7 +154,7 @@ bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing,
 
     // Count all varying bytes in one pass over the block so later passes only scatter.
     std::array<std::array<uint32_t, 256>, 8> histograms{};
-    if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+    if (!forEachPolledSlice<kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
         for (uint32_t i = begin; i < end; ++i) {
             const uint64_t value = keys[i];
             for (size_t p = 0; p < passes; ++p)
@@ -175,7 +174,7 @@ bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing,
             next += length;
         }
         const unsigned shift = shifts[p];
-        if (!forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+        if (!forEachPolledSlice<kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
             for (uint32_t i = begin; i < end; ++i) {
                 const uint64_t value = source[i];
                 target[offsets[static_cast<uint8_t>(value >> shift)]++] = value;
@@ -185,12 +184,12 @@ bool radixBlock(uint64_t *keys, std::span<const uint32_t> rows, Packing packing,
         std::swap(source, target);
     }
     if (source == keys) return true;
-    return forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+    return forEachPolledSlice<kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
         std::copy(source + begin, source + end, keys + begin);
     });
 }
 
-template<bool kEnabled> class BlockOrder {
+class BlockOrder {
 public:
     BlockOrder(size_t count, uint32_t threads, CancelTicket cancel, Rows &sorted)
         : count_(count),
@@ -207,7 +206,7 @@ public:
         if (count_ <= kTaskSize) {
             if (cancel_.cancelled()) return false;
             sortBlock(0, 0);
-        } else if (!runTasks<kEnabled>(threads_, blocks(count_, kTaskSize), cancel_, sortBlock)) {
+        } else if (!runTasks(threads_, blocks(count_, kTaskSize), cancel_, sortBlock)) {
             return false;
         }
         return merge(std::move(items), kTaskSize, less, 0);
@@ -220,15 +219,11 @@ public:
         auto sortBlock = [&](size_t task, const auto &scratch) {
             const size_t begin = task * kRadixBlock;
             const size_t size = std::min(kRadixBlock, count_ - begin);
-            return radixBlock<kEnabled>(keys.get() + begin,
-                                        std::span(rows).subspan(begin, size),
-                                        packing,
-                                        scratch.get(),
-                                        cancel_);
+            return radixBlock(keys.get() + begin, std::span(rows).subspan(begin, size), packing, scratch.get(), cancel_);
         };
         if (count_ <= kRadixBlock) {
             if (cancel_.cancelled() || !sortBlock(0, makeScratch(0))) return false;
-        } else if (!runTasks<kEnabled>(threads_, blocks(count_, kRadixBlock), cancel_, makeScratch, sortBlock)) {
+        } else if (!runTasks(threads_, blocks(count_, kRadixBlock), cancel_, makeScratch, sortBlock)) {
             return false;
         }
         const auto rowMask = static_cast<uint32_t>((uint64_t{1} << packing.rowBits) - 1);
@@ -238,7 +233,7 @@ public:
 private:
     template<class Item, class Less> bool merge(std::unique_ptr<Item[]> items, size_t width, Less less, uint32_t rowMask) const {
         auto pass = [&](auto *out) {
-            return runTasks<kEnabled>(threads_, blocks(count_, kTaskSize), cancel_, [&](size_t task, uint32_t) {
+            return runTasks(threads_, blocks(count_, kTaskSize), cancel_, [&](size_t task, uint32_t) {
                 const size_t start = task * kTaskSize;
                 const size_t offset = start % (2 * width);
                 const size_t pair = start - offset;
@@ -246,13 +241,13 @@ private:
                 const size_t end = std::min(pair + 2 * width, count_);
                 const std::span<const Item> left(items.get() + pair, mid - pair);
                 const std::span<const Item> right(items.get() + mid, end - mid);
-                return mergeTask<kEnabled>(left,
-                                           right,
-                                           offset,
-                                           std::span(out + start, std::min(kTaskSize, count_ - start)),
-                                           less,
-                                           rowMask,
-                                           cancel_);
+                return mergeTask(left,
+                                 right,
+                                 offset,
+                                 std::span(out + start, std::min(kTaskSize, count_ - start)),
+                                 less,
+                                 rowMask,
+                                 cancel_);
             });
         };
 
@@ -266,11 +261,11 @@ private:
                 width *= 2;
             } while (count_ > 2 * width);
         }
-        if (!allocateRows<kEnabled>(sorted_, count_, cancel_)) return false;
+        if (!allocateRows(sorted_, count_, cancel_)) return false;
         if (count_ > width) return pass(sorted_.data());
 
-        CancelPoll<kEnabled> poll(cancel_);
-        return forEachPolledSlice<kEnabled, kRowSlice>(0, static_cast<uint32_t>(count_), poll, [&](uint32_t begin, uint32_t end) {
+        CancelPoll poll(cancel_);
+        return forEachPolledSlice<kRowSlice>(0, static_cast<uint32_t>(count_), poll, [&](uint32_t begin, uint32_t end) {
             for (uint32_t i = begin; i < end; ++i)
                 sorted_[i] = project<uint32_t>(items[i], rowMask);
         });
@@ -326,7 +321,7 @@ private:
     uint32_t rank_ = 0;
 };
 
-template<bool kEnabled> class RowSorter {
+class RowSorter {
 public:
     RowSorter(const QueryRequest &request, const Rows &rows, Rows &sorted)
         : request_(request),
@@ -336,8 +331,8 @@ public:
 
     bool run() const {
         switch (request_.sort.key) {
-        case SortKey::Name: return byName<SortKey::Name>();
-        case SortKey::Folder: return byName<SortKey::Folder>();
+        case SortKey::Name: return byName<false>();
+        case SortKey::Folder: return byName<true>();
         default: return byNumber();
         }
     }
@@ -346,14 +341,13 @@ private:
     template<class Body> bool gather(size_t task, const Body &body) const {
         const auto begin = static_cast<uint32_t>(task * kTaskSize);
         const auto end = static_cast<uint32_t>(std::min(begin + kTaskSize, rows_.size()));
-        CancelPoll<kEnabled> poll(request_.cancel);
+        CancelPoll poll(request_.cancel);
         return forEachPolledSlice(begin, end, poll, body);
     }
 
     // run() instantiates both name columns explicitly.
     // cppcheck-suppress unusedPrivateFunction
-    template<SortKey column> bool byName() const {
-        constexpr bool folder = column == SortKey::Folder;
+    template<bool folder> bool byName() const {
         const auto &index = *request_.index;
         const auto &entries = *request_.entries;
         const auto &names = *request_.names;
@@ -378,7 +372,7 @@ private:
                 }
             });
         };
-        if (!runTasks<kEnabled>(threads_, blocks(rows_.size(), kTaskSize), request_.cancel, prepare)) return false;
+        if (!runTasks(threads_, blocks(rows_.size(), kTaskSize), request_.cancel, prepare)) return false;
         return order_.records(std::move(items), {&entries, &names, folder ? kFolderTailFrom : kNameTailFrom, descending});
     }
 
@@ -404,8 +398,8 @@ private:
             differences[task] = bits;
             return complete;
         };
-        if (!runTasks<kEnabled>(threads_, tasks, request_.cancel, prepare)) return false;
-        CancelPoll<kEnabled> poll(request_.cancel);
+        if (!runTasks(threads_, tasks, request_.cancel, prepare)) return false;
+        CancelPoll poll(request_.cancel);
         for (size_t i = 0; i < tasks; ++i) {
             if (poll.charge(1)) return false;
             varying |= differences[i];
@@ -446,7 +440,7 @@ private:
                     items[i] = {keys[i], rows_[i], 0};
             });
         };
-        if (!runTasks<kEnabled>(threads_, blocks(rows_.size(), kTaskSize), request_.cancel, expand)) return false;
+        if (!runTasks(threads_, blocks(rows_.size(), kTaskSize), request_.cancel, expand)) return false;
         keys.reset();
         return order_.records(std::move(items), {});
     }
@@ -454,7 +448,7 @@ private:
     const QueryRequest &request_;
     const Rows &rows_;
     uint32_t threads_;
-    BlockOrder<kEnabled> order_;
+    BlockOrder order_;
 };
 
 } // namespace
@@ -462,8 +456,7 @@ private:
 bool sortRows(const QueryRequest &request, const Rows &rows, Rows &sorted) {
     if (request.cancel.cancelled()) return false;
     if (rows.empty()) return true;
-    return request.cancel.enabled() ? RowSorter<true>(request, rows, sorted).run()
-                                    : RowSorter<false>(request, rows, sorted).run();
+    return RowSorter(request, rows, sorted).run();
 }
 
 bool sortDirsByName(const DirEntryStore &entries,
@@ -475,17 +468,15 @@ bool sortDirsByName(const DirEntryStore &entries,
     if (dirs.size() <= 1) return true;
     const size_t count = dirs.size() - 1;
     auto items = std::make_unique_for_overwrite<Record[]>(count);
-    auto order = [&]<bool kEnabled>(CancelPoll<kEnabled> poll) {
-        if (!forEachPolledSlice(1, static_cast<uint32_t>(dirs.size()), poll, [&](uint32_t begin, uint32_t end) {
-            for (uint32_t d = begin; d < end; ++d) {
-                const EntryRef ref = dirs[d].ref;
-                items[d - 1] = {foldedPrefixKey(names.getUnlocked(entries[ref].name)), d, ref.value};
-            }
-        }))
-            return false;
-        return BlockOrder<kEnabled>(count, 1, cancel, sorted).records(std::move(items), {&entries, &names, kNameTailFrom});
-    };
-    return cancel.enabled() ? order(CancelPoll<true>(cancel)) : order(CancelPoll<false>(cancel));
+    CancelPoll poll(cancel);
+    if (!forEachPolledSlice(1, static_cast<uint32_t>(dirs.size()), poll, [&](uint32_t begin, uint32_t end) {
+        for (uint32_t d = begin; d < end; ++d) {
+            const EntryRef ref = dirs[d].ref;
+            items[d - 1] = {foldedPrefixKey(names.getUnlocked(entries[ref].name)), d, ref.value};
+        }
+    }))
+        return false;
+    return BlockOrder(count, 1, cancel, sorted).records(std::move(items), {&entries, &names, kNameTailFrom});
 }
 
 } // namespace ldirstat::detail

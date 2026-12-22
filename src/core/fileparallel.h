@@ -47,10 +47,8 @@ template<class Work> void runWorkers(uint32_t threads, const Work &work) {
     if (failure) std::rethrow_exception(failure);
 }
 
-template<bool kEnabled, class Factory, class Task>
+template<class Factory, class Task>
 bool runTasks(uint32_t threads, size_t count, CancelTicket cancel, const Factory &makeState, const Task &task) {
-    const CancelPoll<kEnabled> poll(cancel);
-
     // Claims need only be unique. Joining the workers publishes their results.
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
@@ -61,7 +59,7 @@ bool runTasks(uint32_t threads, size_t count, CancelTicket cancel, const Factory
         while (!failed.load(std::memory_order_relaxed)) {
             const size_t index = next.fetch_add(1, std::memory_order_relaxed);
             if (index >= count) return;
-            if (poll.cancelled() || !task(index, state)) {
+            if (cancel.cancelled() || !task(index, state)) {
                 failed.store(true, std::memory_order_relaxed);
                 return;
             }
@@ -70,15 +68,15 @@ bool runTasks(uint32_t threads, size_t count, CancelTicket cancel, const Factory
     return !failed.load(std::memory_order_relaxed);
 }
 
-template<bool kEnabled, class Task> bool runTasks(uint32_t threads, size_t count, CancelTicket cancel, const Task &task) {
-    return runTasks<kEnabled>(threads, count, cancel, [](uint32_t worker) { return worker; }, task);
+template<class Task> bool runTasks(uint32_t threads, size_t count, CancelTicket cancel, const Task &task) {
+    return runTasks(threads, count, cancel, [](uint32_t worker) { return worker; }, task);
 }
 
-template<bool kEnabled, uint32_t slice = kCancelCheckInterval, class Body>
-bool forEachPolledSlice(uint32_t begin, uint32_t end, CancelPoll<kEnabled> &poll, const Body &body) {
+template<uint32_t slice = kCancelCheckInterval, class Body>
+bool forEachPolledSlice(uint32_t begin, uint32_t end, CancelPoll &poll, const Body &body) {
     static_assert(slice > 0);
     while (begin < end) {
-        const uint32_t count = kEnabled ? std::min(slice, end - begin) : end - begin;
+        const uint32_t count = std::min(slice, end - begin);
         if (poll.charge(count)) return false;
         body(begin, begin + count);
         begin += count;
@@ -90,29 +88,24 @@ bool forEachPolledSlice(uint32_t begin, uint32_t end, CancelPoll<kEnabled> &poll
 inline constexpr uint32_t kRowSlice = 1024;
 
 // The caller reserves the combined size before concatenating worker outputs.
-template<bool kEnabled, class T> bool appendRows(std::vector<T> &out, const std::vector<T> &source, CancelPoll<kEnabled> &poll) {
+template<class T> bool appendRows(std::vector<T> &out, const std::vector<T> &source, CancelPoll &poll) {
     const auto count = static_cast<uint32_t>(source.size());
-    return forEachPolledSlice<kEnabled, kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
+    return forEachPolledSlice<kRowSlice>(0, count, poll, [&](uint32_t begin, uint32_t end) {
         out.insert(out.end(), source.data() + begin, source.data() + end);
     });
 }
 
-template<bool kEnabled>
-bool appendRowRange(std::vector<uint32_t> &out, uint32_t begin, uint32_t end, CancelPoll<kEnabled> &poll) {
+inline bool appendRowRange(std::vector<uint32_t> &out, uint32_t begin, uint32_t end, CancelPoll &poll) {
     if (begin >= end) return true;
     out.reserve(out.size() + (end - begin));
-    return forEachPolledSlice<kEnabled, kRowSlice>(begin, end, poll, [&](uint32_t first, uint32_t last) {
+    return forEachPolledSlice<kRowSlice>(begin, end, poll, [&](uint32_t first, uint32_t last) {
         const size_t offset = out.size();
         out.resize(offset + (last - first));
         std::iota(out.begin() + offset, out.end(), first);
     });
 }
 
-template<bool kEnabled> bool allocateRows(std::vector<uint32_t> &out, size_t count, CancelTicket cancel) {
-    if constexpr (!kEnabled) {
-        out.resize(count);
-        return true;
-    }
+inline bool allocateRows(std::vector<uint32_t> &out, size_t count, CancelTicket cancel) {
     constexpr size_t block = 262144;
     out.reserve(count);
     while (out.size() < count) {

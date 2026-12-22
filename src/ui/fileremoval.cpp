@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QObject>
 
+#include <algorithm>
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
@@ -14,6 +15,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 
 namespace ldirstat {
 namespace {
@@ -138,14 +141,22 @@ bool matchesType(const DirEntry &entry, mode_t mode) {
     return false;
 }
 
-QString removeEntry(const RemovalBatch &batch,
+struct Location {
+    Directory parent{-1};
+    QByteArray leaf;
+    struct stat st{};
+};
+
+// Returns the reason when an entry cannot be reached through its verified parent folders.
+QString locateEntry(const RemovalBatch &batch,
                     EntryRef ref,
                     const QByteArray &root,
                     const QByteArray &bytes,
-                    const RemovalBatch::Trash &trash) {
+                    Location &location) {
     // The scan root itself can be a symlink. Below it only explicitly
     // continued mount points may lead to another filesystem.
-    Directory parent{::open(root.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
+    Directory &parent = location.parent;
+    parent.fd = ::open(root.constData(), O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (parent.fd < 0) return errnoMessage(errno);
     const auto &entry = batch.entries[ref];
     std::vector<EntryRef> ancestors;
@@ -162,10 +173,87 @@ QString removeEntry(const RemovalBatch &batch,
         start += dir.name.length + 1;
     }
 
-    const char *leaf = bytes.constData() + start;
+    location.leaf = bytes.mid(start);
+    if (::fstatat(parent.fd, location.leaf.constData(), &location.st, AT_SYMLINK_NOFOLLOW) != 0) return errnoMessage(errno);
+    return {};
+}
+
+// Through a bind mount, two scanned paths can be the same directory entry. Removing one removes both.
+bool sameDirectoryEntry(const Location &a, const Location &b) {
+    if (a.leaf != b.leaf) return false;
+    struct stat first{};
+    struct stat second{};
+    // Without proof that the folders differ, treat the entries as the same.
+    if (::fstat(a.parent.fd, &first) != 0 || ::fstat(b.parent.fd, &second) != 0) return true;
+    return first.st_dev == second.st_dev && first.st_ino == second.st_ino;
+}
+
+std::span<DuplicateCheck> duplicateGroup(std::vector<DuplicateCheck> &checks, size_t index) {
+    size_t begin = index;
+    size_t end = index + 1;
+    while (begin > 0 && checks[begin - 1].group == checks[index].group)
+        --begin;
+    while (end < checks.size() && checks[end].group == checks[index].group)
+        ++end;
+    return std::span(checks).subspan(begin, end - begin);
+}
+
+QString checkDuplicate(const RemovalBatch &batch,
+                       const DuplicateCheck &target,
+                       std::span<const DuplicateCheck> group,
+                       const QByteArray &root,
+                       const Location &location) {
+    const bool kept = std::ranges::any_of(group, [&](const DuplicateCheck &check) {
+        if (!check.keep) return false;
+        Location other;
+        const QByteArray bytes = entryPathBytes(batch.entries, batch.names, check.ref);
+        return locateEntry(batch, check.ref, root, bytes, other).isEmpty() && S_ISREG(other.st.st_mode)
+               && fileIdentity(other.st) == check.identity && !sameDirectoryEntry(location, other);
+    });
+    if (!kept) return QObject::tr("No unselected copy is still in place and unchanged");
+    // Look again after the slower checks above, immediately before the removal.
     struct stat st{};
-    if (::fstatat(parent.fd, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) return errnoMessage(errno);
-    if (!matchesType(entry, st.st_mode)) return QObject::tr("File type changed since the scan");
+    if (::fstatat(location.parent.fd, location.leaf.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) return errnoMessage(errno);
+    if (!S_ISREG(st.st_mode) || fileIdentity(st) != target.identity)
+        return QObject::tr("File changed since the duplicate search");
+    return {};
+}
+
+// Removing or trashing one link changes the ctime of the others, and usually their link count.
+void refreshLinks(const RemovalBatch &batch,
+                  const DuplicateCheck &removed,
+                  std::span<DuplicateCheck> group,
+                  const QByteArray &root) {
+    for (DuplicateCheck &check : group) {
+        if (check.copy != removed.copy || check.ref == removed.ref) continue;
+        Location link;
+        const QByteArray bytes = entryPathBytes(batch.entries, batch.names, check.ref);
+        if (!locateEntry(batch, check.ref, root, bytes, link).isEmpty()) continue;
+        FileIdentity identity = fileIdentity(link.st);
+        const int64_t ctimeNs = std::exchange(identity.ctimeNs, check.identity.ctimeNs);
+        if (identity != check.identity) continue;
+        check.identity.ctimeNs = ctimeNs;
+        check.linkCount = static_cast<uint32_t>(link.st.st_nlink);
+    }
+}
+
+QString removeEntry(const RemovalBatch &batch,
+                    EntryRef ref,
+                    const QByteArray &root,
+                    const QByteArray &bytes,
+                    const RemovalBatch::Trash &trash,
+                    const DuplicateCheck *duplicate,
+                    std::span<const DuplicateCheck> group) {
+    Location location;
+    if (const QString reason = locateEntry(batch, ref, root, bytes, location); !reason.isEmpty()) return reason;
+    const auto &entry = batch.entries[ref];
+    const Directory &parent = location.parent;
+    const char *leaf = location.leaf.constData();
+    if (!matchesType(entry, location.st.st_mode)) return QObject::tr("File type changed since the scan");
+    if (duplicate) {
+        const QString reason = checkDuplicate(batch, *duplicate, group, root, location);
+        if (!reason.isEmpty()) return reason;
+    }
 
     // Qt Trash is path-based. Never retry a failed Trash as a permanent deletion.
     if (entry.isDir()) {
@@ -335,13 +423,30 @@ void RemovalBatch::prepare(const std::stop_token &stop, std::span<const std::pai
 void RemovalBatch::run(const std::stop_token &stop, const Trash &trash) {
     removed.reserve(targets.size());
     const QByteArray root = entryPathBytes(entries, names, scanRoot);
+    std::unordered_map<uint32_t, size_t> duplicateIndex;
+    duplicateIndex.reserve(duplicates.size());
+    for (size_t i = 0; i < duplicates.size(); ++i)
+        duplicateIndex.emplace(duplicates[i].ref.value, i);
+
     for (EntryRef ref : targets) {
         if (stop.stop_requested()) break;
         const QByteArray raw = entryPathBytes(entries, names, ref);
         // prepare() verified the encoding against these immutable stores.
-        const QString reason = removeEntry(*this, ref, root, raw, trash);
+        const DuplicateCheck *duplicate = nullptr;
+        std::span<DuplicateCheck> group;
+        QString reason;
+        if (!duplicates.empty()) {
+            if (const auto found = duplicateIndex.find(ref.value); found != duplicateIndex.end()) {
+                duplicate = &duplicates[found->second];
+                group = duplicateGroup(duplicates, found->second);
+            } else {
+                reason = QObject::tr("Not part of the duplicate search");
+            }
+        }
+        if (reason.isEmpty()) reason = removeEntry(*this, ref, root, raw, trash, duplicate, group);
         if (reason.isEmpty()) {
             removed.push_back(ref);
+            if (duplicate) refreshLinks(*this, *duplicate, group, root);
         } else {
             ++failed;
             if (failures.size() < 8) failures.append(displayPath(QString::fromUtf8(raw)) + QStringLiteral(" — ") + reason);

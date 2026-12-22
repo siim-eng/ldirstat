@@ -53,7 +53,6 @@ public:
     void cancelJobs();
     void detachFromHub(bool refreshing = false);
     void attachToHub(FileListHub *hub);
-    bool attachedTo(const FileListHub *hub) const { return hub_ == hub; }
 
 signals:
     void detached();
@@ -71,6 +70,7 @@ private:
     void showInMainWindow(EntryRef ref);
     void buildActions(QToolButton *button);
     void updateActions();
+    bool canRemove() const;
     void requestRemoval(bool permanent);
     QStringList selectedPaths();
     void showContextMenu(QPoint pos);

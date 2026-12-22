@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dedup/filehash.h"
 #include "direntrystore.h"
 #include "filesystem.h"
 #include "namestore.h"
@@ -15,6 +16,16 @@
 
 namespace ldirstat {
 
+// One file of a duplicate group. Files of a group are adjacent, and a group is listed completely.
+struct DuplicateCheck {
+    EntryRef ref;
+    uint32_t group = 0;
+    uint32_t copy = 0; // hard links in a group share a copy number
+    uint32_t linkCount = 0;
+    bool keep = false; // not selected for removal
+    FileIdentity identity;
+};
+
 // Frozen, distinct targets in display order. Only refs are retained for the whole
 // batch. The stores are read-only from preparation through the worker join.
 struct RemovalBatch {
@@ -25,6 +36,9 @@ struct RemovalBatch {
     bool permanent = false;
     bool all = false;
     std::vector<EntryRef> targets;
+    // When set, every target must be listed here. It is removed only while it is unchanged and a kept
+    // file of its group is too. run() updates the identity and link count of links it leaves behind.
+    std::vector<DuplicateCheck> duplicates{};
 
     size_t skipped = 0;
     QString prompt;

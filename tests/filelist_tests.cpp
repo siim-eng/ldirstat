@@ -27,10 +27,10 @@
 #include "filecategorizer.h"
 #include "filelist/fileindex.h"
 #include "filelist/filematch.h"
-#include "filelist/fileparallel.h"
 #include "filelist/filequery.h"
 #include "filelist/filequeryrunner.h"
 #include "filelist/filestrip.h"
+#include "fileparallel.h"
 #include "modifiedtimehistogram.h"
 #include "namestore.h"
 
@@ -163,14 +163,14 @@ bool referenceMatchesEntry(const DirEntry &entry, const FileQuery &query) {
 // Brute force: every file under rootDir matching the entry filter and containing every text token in its folded relative path.
 std::vector<uint32_t> referenceFilter(const Tree &tree, const FileIndex &index, uint32_t rootDir, const FileQuery &query) {
     std::vector<uint32_t> rows;
-    const FileIndex::RowRange range = index.rowsUnder(rootDir, ListMode::Files);
+    const FileIndex::RowRange range = index.rowsUnder(rootDir);
     for (uint32_t row = range.begin; row < range.end; ++row) {
         const EntryRef ref = index.fileRef(row);
         if (!referenceMatchesEntry(tree.entries[ref], query)) continue;
         if (!query.terms.empty()) {
             const std::string path = folded(tree.relativePath(ref, index.dirRef(rootDir)));
-            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const QueryTerm &term) {
-                return path.find(term.text) != std::string::npos;
+            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const std::string &term) {
+                return path.find(term) != std::string::npos;
             });
             if (!all) continue;
         }
@@ -194,10 +194,8 @@ std::vector<uint32_t> referenceDirRanks(const Tree &tree, const FileIndex &index
     std::vector<uint32_t> parent(count, FileIndex::kNoDir);
     std::vector<std::string> name(count);
     for (uint32_t d = 1; d < count; ++d) {
-        const std::optional<uint32_t> p = index.dirIndexOf(tree.entries[index.dirRef(d)].parent);
-        REQUIRE(p.has_value());
-        parent[d] = *p;
-        depth[d] = depth[*p] + 1; // a parent precedes its children in preorder
+        parent[d] = index.dir(d).parentDir;
+        depth[d] = depth[parent[d]] + 1; // a parent precedes its children in preorder
         name[d] = folded(tree.nameOf(index.dirRef(d)));
     }
     auto comparePaths = [&](uint32_t a, uint32_t b) {
@@ -229,7 +227,7 @@ std::vector<uint32_t> referenceDirRanks(const Tree &tree, const FileIndex &index
 std::vector<uint32_t> referenceSort(const Tree &tree, const FileIndex &index, std::vector<uint32_t> rows, SortSpec spec) {
     const std::vector<uint32_t> dirRanks = spec.key == SortKey::Folder ? referenceDirRanks(tree, index) : std::vector<uint32_t>{};
     auto folderRankOf = [&](uint32_t row) {
-        return dirRanks[*index.dirIndexOf(tree.entries[index.fileRef(row)].parent)];
+        return dirRanks[index.dirOfFile(row)];
     };
     auto keyLess = [&](uint32_t ra, uint32_t rb) -> int {
         const DirEntry &a = tree.entries[index.fileRef(ra)];
@@ -439,7 +437,7 @@ int processThreadCount() {
 
 TEST_CASE("NameStore::getUnlocked returns the same bytes as get") {
     RandomTree tree(200, 5000, 7);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     auto check = [&](EntryRef ref) {
         const NameRef name = tree.entries[ref].name;
@@ -456,9 +454,8 @@ TEST_CASE("NameStore::getUnlocked returns the same bytes as get") {
 
 TEST_CASE("index: subtree ranges, dirEnd, parents and dirIndexOf on a small tree") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 42);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
-    CHECK(index->generation() == 42);
     CHECK(index->dirCount() == 6); // root, docs, research, src, core, mnt
     CHECK(index->fileCount() == 11);
     checkIndexAgainstTree(tree, *index);
@@ -471,20 +468,18 @@ TEST_CASE("index: subtree ranges, dirEnd, parents and dirIndexOf on a small tree
     CHECK(index->dir(0).dirEnd == 6);
 
     const uint32_t docs = *index->dirIndexOf(tree.docs);
-    const FileIndex::RowRange files = index->rowsUnder(docs, ListMode::Files);
+    const FileIndex::RowRange files = index->rowsUnder(docs);
     CHECK(files.size() == 4);
-    const FileIndex::RowRange dirs = index->rowsUnder(docs, ListMode::Directories);
-    CHECK(dirs.begin == docs + 1);
-    CHECK(dirs.end == *index->dirIndexOf(tree.research) + 1);
+    CHECK(index->dir(docs).dirEnd == *index->dirIndexOf(tree.research) + 1);
 
     const uint32_t mnt = *index->dirIndexOf(tree.mnt);
-    CHECK(index->rowsUnder(mnt, ListMode::Files).empty());
+    CHECK(index->rowsUnder(mnt).empty());
     CHECK_FALSE(index->dirIndexOf(index->fileRef(0)).has_value());
-    CHECK(index->rowsUnder(999, ListMode::Files).empty());
+    CHECK(index->rowsUnder(999).empty());
     CHECK(index->memoryBytes() > 0);
 
-    CHECK(FileIndex::build(tree.entries, tree.names, index->fileRef(0), 1) == nullptr);
-    CHECK(FileIndex::build(tree.entries, tree.names, kNoEntry, 1) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, index->fileRef(0)) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, kNoEntry) == nullptr);
 }
 
 TEST_CASE("index: mounted subtree with interleaved files, low counts and trailing empty directories") {
@@ -507,7 +502,7 @@ TEST_CASE("index: mounted subtree with interleaved files, low counts and trailin
     tree.entries[tree.root].dirCount = 1;
     tree.entries[tree.root].fileCount = 1;
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const std::array files{first, link, fifo, last, leaf};
     const std::array<uint32_t, 5> parents{0, 0, 1, 1, 2};
@@ -535,17 +530,15 @@ TEST_CASE("index: mounted subtree with interleaved files, low counts and trailin
         CHECK(index->dir(d).parentDir == expected.parentDir);
         CHECK(index->dir(d).directFileEnd == expected.directFileEnd);
         CHECK(index->fileBeginOf(d) == expected.fileBegin);
-        const auto subtree = index->rowsUnder(d, ListMode::Files);
+        const auto subtree = index->rowsUnder(d);
         CHECK(subtree.begin == expected.fileBegin);
         CHECK(subtree.end == expected.fileEnd);
-        const auto descendants = index->rowsUnder(d, ListMode::Directories);
-        CHECK(descendants.begin == d + 1);
-        CHECK(descendants.end == expected.dirEnd);
+        CHECK(index->dir(d).dirEnd == expected.dirEnd);
     }
     CHECK(index->fileBeginOf(index->dirCount()) == files.size());
-    CHECK(index->rowsUnder(index->dirCount(), ListMode::Directories).empty());
+    CHECK(index->rowsUnder(index->dirCount()).empty());
 
-    const auto sub = FileIndex::build(tree.entries, tree.names, mount, 2);
+    const auto sub = FileIndex::build(tree.entries, tree.names, mount);
     REQUIRE(sub);
     REQUIRE(sub->dirCount() == 2);
     REQUIRE(sub->fileCount() == 3);
@@ -558,7 +551,7 @@ TEST_CASE("index: mounted subtree with interleaved files, low counts and trailin
 
 TEST_CASE("index: ranges on a random deep tree, including a nested root") {
     RandomTree tree(3000, 40000, 11);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     CHECK(index->dirCount() == 3000);
     CHECK(index->fileCount() == 40000);
@@ -566,7 +559,7 @@ TEST_CASE("index: ranges on a random deep tree, including a nested root") {
 
     // An index built from a nested directory covers exactly that subtree.
     const EntryRef nested = index->dirRef(index->dirCount() / 3);
-    const auto sub = FileIndex::build(tree.entries, tree.names, nested, 2);
+    const auto sub = FileIndex::build(tree.entries, tree.names, nested);
     REQUIRE(sub);
     const FileIndex::DirRow &row = index->dir(index->dirCount() / 3);
     CHECK(sub->dirCount() == row.dirEnd - index->dirCount() / 3);
@@ -576,7 +569,7 @@ TEST_CASE("index: ranges on a random deep tree, including a nested root") {
 
 TEST_CASE("index: folder ranks and dirOfFile on a small tree") {
     FolderTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     REQUIRE(index->dirCount() == 6);
     checkIndexAgainstTree(tree, *index);
@@ -590,7 +583,7 @@ TEST_CASE("index: folder ranks and dirOfFile on a small tree") {
         CHECK(index->dirOfFile(row) == *index->dirIndexOf(tree.entries[index->fileRef(row)].parent));
 
     // An index built from a nested directory ranks its own subtree from 0.
-    const auto sub = FileIndex::build(tree.entries, tree.names, tree.aDir, 2);
+    const auto sub = FileIndex::build(tree.entries, tree.names, tree.aDir);
     REQUIRE(sub);
     CHECK(sub->dirRank(0) == 0);
     CHECK(sub->dirRank(1) == 1);
@@ -609,7 +602,7 @@ TEST_CASE("index: folder ranks compare names past 8 bytes and skip empty directo
     tree.file(tree.root, "top");
     tree.dir(tree.root, "zz-empty");
     tree.dir(tree.root, "zz-empty-too"); // the last directories in preorder are empty
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     checkIndexAgainstTree(tree, *index);
     const std::vector<uint32_t> expected = referenceDirRanks(tree, *index);
@@ -625,10 +618,10 @@ TEST_CASE("index: folder ranks compare names past 8 bytes and skip empty directo
 
 TEST_CASE("index: folder ranks and dirOfFile on a random deep tree, including a nested root") {
     RandomTree tree(3000, 40000, 11);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const EntryRef nested = index->dirRef(index->dirCount() / 3);
-    const auto sub = FileIndex::build(tree.entries, tree.names, nested, 2);
+    const auto sub = FileIndex::build(tree.entries, tree.names, nested);
     REQUIRE(sub);
     for (const FileIndex *idx : {index.get(), sub.get()}) {
         const std::vector<uint32_t> expected = referenceDirRanks(tree, *idx);
@@ -647,11 +640,11 @@ TEST_CASE("index: trim spare file rows only above the retention limit after grow
     std::atomic<uint64_t> current{1};
     auto checkCapacity = [&](size_t expected) {
         for (const auto ticket : {CancelTicket{}, CancelTicket{&current, 1}}) {
-            const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, ticket);
+            const auto index = FileIndex::build(tree.entries, tree.names, tree.root, ticket);
             REQUIRE(index);
             REQUIRE(index->fileCount() == tree.entries[tree.root].childCount);
             CHECK(index->fileRef(index->fileCount() - 1) == tree.lastChild.at(tree.root.value));
-            constexpr size_t fixed = sizeof(FileIndex) + sizeof(FileIndex::DirRow) + sizeof(uint64_t) + sizeof(uint32_t);
+            constexpr size_t fixed = sizeof(FileIndex) + sizeof(FileIndex::DirRow) + sizeof(uint32_t);
             CHECK(index->memoryBytes() == fixed + expected * sizeof(EntryRef));
         }
     };
@@ -661,69 +654,50 @@ TEST_CASE("index: trim spare file rows only above the retention limit after grow
 }
 
 TEST_CASE("index: memoryBytes counts the folder ranks") {
-    // With the directory count propagated, the directory rows and the lookup are reserved exactly; the
+    // With the directory count propagated, the directory rows are reserved exactly; the
     // file rows keep at most 1024 spare rows (4 KiB), less than the 4 B of rank per directory here.
     constexpr uint32_t kDirs = 5000;
     Tree tree("/r");
     for (uint32_t i = 1; i < kDirs; ++i)
         tree.dir(tree.root, "d" + std::to_string(i));
     tree.entries[tree.root].dirCount = kDirs - 1;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     REQUIRE(index->dirCount() == kDirs);
-    CHECK(index->memoryBytes() >= sizeof(FileIndex) + size_t(kDirs) * (sizeof(FileIndex::DirRow) + 8 + sizeof(uint32_t)));
+    CHECK(index->memoryBytes() >= sizeof(FileIndex) + size_t(kDirs) * (sizeof(FileIndex::DirRow) + sizeof(uint32_t)));
 }
 
 TEST_CASE("query parser: tokens, folding, duplicates and the term cap") {
     const ParsedQuery parsed = parseFileQuery("  list\tOPUS  docs list size:>1G -x ");
     REQUIRE(parsed.ok());
     REQUIRE(parsed.query.terms.size() == 5);
-    CHECK(parsed.query.terms[0].text == "list");
-    CHECK(parsed.query.terms[1].text == "opus");
-    CHECK(parsed.query.terms[1].begin == 7);
-    CHECK(parsed.query.terms[1].end == 11);
-    CHECK(parsed.query.terms[3].text == "size:>1g");
-    CHECK(parsed.query.terms[4].text == "-x");
-    CHECK(parsed.query.needsNames());
+    CHECK(parsed.query.terms[0] == "list");
+    CHECK(parsed.query.terms[1] == "opus");
+    CHECK(parsed.query.terms[3] == "size:>1g");
+    CHECK(parsed.query.terms[4] == "-x");
 
     CHECK(parseFileQuery("").query.empty());
     CHECK(parseFileQuery(" \t\n").query.empty());
-    CHECK_FALSE(parseFileQuery("").query.needsNames());
 
     const ParsedQuery many = parseFileQuery("a b c d e f g h i j");
     CHECK_FALSE(many.ok());
     CHECK(many.query.terms.size() == kMaxTextTerms);
-    REQUIRE(many.diagnostics.size() == 1);
-    CHECK(many.diagnostics[0].begin == 16);
-    CHECK(many.diagnostics[0].end == 19);
+    CHECK(many.error == "At most 8 search words are supported.");
 }
 
-TEST_CASE("query parser: only dropped words extend the term limit error") {
-    const ParsedQuery parsed = parseFileQuery("a b c d e f g h i A i B");
-    REQUIRE(parsed.query.terms.size() == 8);
-    const std::string_view retained = "abcdefgh";
-    for (size_t i = 0; i < retained.size(); ++i) {
-        const QueryTerm &term = parsed.query.terms[i];
-        CHECK(term.text == retained.substr(i, 1));
-        CHECK(term.begin == 2 * i);
-        CHECK(term.end == 2 * i + 1);
-    }
-    REQUIRE(parsed.diagnostics.size() == 1);
-    const QueryDiagnostic &error = parsed.diagnostics.front();
+TEST_CASE("query parser: the limit keeps the first words and ignores repeats of them") {
+    CHECK(parseFileQuery("a b c d e f g h A b").ok());
+    const ParsedQuery parsed = parseFileQuery("a b c d e f g h i A j");
     CHECK_FALSE(parsed.ok());
-    CHECK(error.severity == QueryDiagnostic::Severity::Error);
-    CHECK(error.message == "At most 8 search words are supported.");
-    CHECK(error.begin == 16);
-    CHECK(error.end == 21);
+    CHECK(parsed.query.terms == std::vector<std::string>{"a", "b", "c", "d", "e", "f", "g", "h"});
 }
 
-TEST_CASE("query parser: quotes are literal and only errors invalidate a query") {
-    ParsedQuery parsed = parseFileQuery("\"One\vTwo\"\fTHREE\r");
+TEST_CASE("query parser: quotes are literal") {
+    const ParsedQuery parsed = parseFileQuery("\"One\vTwo\"\fTHREE\r");
     REQUIRE(parsed.query.terms.size() == 3);
-    CHECK(parsed.query.terms[0].text == "\"one");
-    CHECK(parsed.query.terms[1].text == "two\"");
-    CHECK(parsed.query.terms[2].text == "three");
-    parsed.diagnostics.push_back({QueryDiagnostic::Severity::Warning, 0, 4, "warning"});
+    CHECK(parsed.query.terms[0] == "\"one");
+    CHECK(parsed.query.terms[1] == "two\"");
+    CHECK(parsed.query.terms[2] == "three");
     CHECK(parsed.ok());
 }
 
@@ -731,15 +705,13 @@ TEST_CASE("filter: text folds ASCII within UTF-8 words and preserves byte offset
     Tree tree("root");
     tree.file(tree.root, "Äpfel");
     tree.file(tree.root, "äpfel");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     CHECK(matchPaths(tree, *index, 0, "ÄPFEL") == std::set<std::string>{"Äpfel"});
 
     const ParsedQuery parsed = parseFileQuery("ÄPFEL");
     REQUIRE(parsed.query.terms.size() == 1);
-    CHECK(parsed.query.terms[0].text == "Äpfel");
-    CHECK(parsed.query.terms[0].begin == 0);
-    CHECK(parsed.query.terms[0].end == 6);
+    CHECK(parsed.query.terms[0] == "Äpfel");
     std::array<TermHit, 1> hits{};
     CHECK(classifyFileRow(parsed.query, "", "Äpfel", hits) == MatchTier::NameIs);
     CHECK(hits[0].name.begin == 0);
@@ -751,7 +723,7 @@ TEST_CASE("filter: text folds ASCII within UTF-8 words and preserves byte offset
 
 TEST_CASE("filter: text term semantics relative to the root") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const uint32_t root = 0;
 
@@ -799,7 +771,6 @@ TEST_CASE("filter: text term semantics relative to the root") {
     std::vector<uint32_t> expectAll(index->fileCount());
     std::iota(expectAll.begin(), expectAll.end(), 0u);
     CHECK(all.rows == expectAll);
-    CHECK(all.generation == 1);
     const FileQuery empty;
     const QueryResult underDocs = runFileQuery(makeRequest(tree, *index, *index->dirIndexOf(tree.docs), &empty, 1));
     CHECK(underDocs.rows.size() == 4);
@@ -810,25 +781,21 @@ TEST_CASE("filter: text term semantics relative to the root") {
 
 TEST_CASE("filter: invalid requests are rejected") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
-    request.mode = ListMode::Directories;
-    CHECK(runFileQuery(request).invalid);
-    request.mode = ListMode::Files;
     request.rootDir = index->dirCount();
     CHECK(runFileQuery(request).invalid);
     request.rootDir = 0;
     FileQuery tooMany;
     for (int i = 0; i < 9; ++i)
-        tooMany.terms.push_back({QueryTerm::Kind::Text, "x" + std::to_string(i), 0, 0});
+        tooMany.terms.push_back("x" + std::to_string(i));
     request.query = &tooMany;
     CHECK(runFileQuery(request).invalid);
 }
 
-TEST_CASE("filter: invalid inputs take precedence over a stale ticket and retain generation") {
+TEST_CASE("filter: invalid inputs take precedence over a stale ticket") {
     Tree tree("/empty");
-    constexpr uint64_t generation = 1ULL << 36;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, generation);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     FileQuery query;
     QueryRequest request = makeRequest(tree, *index, 0, &query, 1);
@@ -842,9 +809,6 @@ TEST_CASE("filter: invalid inputs take precedence over a stale ticket and retain
     }
     SUBCASE("no names") {
         request.names = nullptr;
-    }
-    SUBCASE("unknown term kind") {
-        query.terms.push_back({static_cast<QueryTerm::Kind>(99), "word"});
     }
     SUBCASE("empty text") {
         query.terms.emplace_back();
@@ -862,7 +826,6 @@ TEST_CASE("filter: invalid inputs take precedence over a stale ticket and retain
         const QueryResult result = runFileQuery(request);
         CHECK(result.invalid);
         CHECK_FALSE(result.cancelled);
-        CHECK(result.generation == (request.index ? generation : 0));
         CHECK(result.rows.empty());
         CHECK(result.ranking.nameHits.empty());
         CHECK(result.ranking.nameHitTiers.empty());
@@ -875,7 +838,7 @@ TEST_CASE("ranking: requesting ranking with only metadata returns the sorted mat
     tree.file(tree.root, "a.cpp", 10);
     tree.file(tree.root, "b.sh", 40);
     tree.file(tree.root, "c.cpp", 20);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 7);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     FileQuery query;
     query.typeFilter = TypeFilter::byType(FileType::ExtCpp);
@@ -885,7 +848,6 @@ TEST_CASE("ranking: requesting ranking with only metadata returns the sorted mat
     const QueryResult result = runFileQuery(request);
     CHECK_FALSE(result.invalid);
     CHECK_FALSE(result.cancelled);
-    CHECK(result.generation == 7);
     CHECK(result.rows == std::vector<uint32_t>{2, 0});
     CHECK(result.ranking.nameHits.empty());
     CHECK(result.ranking.nameHitTiers.empty());
@@ -896,10 +858,9 @@ TEST_CASE("sort: a reversed subset survives irrelevant query fields and missing 
     Tree tree("/subset");
     for (const auto name : {"c", "a", "b", "e", "d"})
         tree.file(tree.root, name);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 11);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     QueryRequest request = makeRequest(tree, *index, FileIndex::kNoDir, nullptr, 1);
-    request.mode = ListMode::Directories;
     request.rankMatches = true;
     const std::atomic<uint64_t> current{9};
     request.cancel = {&current, 9};
@@ -907,10 +868,10 @@ TEST_CASE("sort: a reversed subset survives irrelevant query fields and missing 
 
     SUBCASE("None restores preorder and Name uses just the supplied rows") {
         request.sort = {SortKey::None, true};
-        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(sortFileRows(rows, request));
         CHECK(rows == std::vector<uint32_t>{0, 2, 4});
         request.sort = {SortKey::Name, false};
-        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(sortFileRows(rows, request));
         CHECK(rows == std::vector<uint32_t>{2, 0, 4});
     }
 
@@ -925,10 +886,10 @@ TEST_CASE("sort: a reversed subset survives irrelevant query fields and missing 
             request.names = nullptr;
         }
         const auto before = rows;
-        CHECK_FALSE(sortFileRows(rows, request).cancelled);
+        CHECK(sortFileRows(rows, request));
         CHECK(rows == before);
         request.cancel.ticket = 8;
-        CHECK(sortFileRows(rows, request).cancelled);
+        CHECK_FALSE(sortFileRows(rows, request));
         CHECK(rows == before);
     }
 }
@@ -936,7 +897,7 @@ TEST_CASE("sort: a reversed subset survives irrelevant query fields and missing 
 TEST_CASE("cancellation: a stale single ranked hit cannot publish rows or tiers") {
     Tree tree("/tiny");
     tree.file(tree.root, "only");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 23);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto parsed = parseFileQuery("only");
     QueryRequest request = makeRequest(tree, *index, 0, &parsed.query, 1);
@@ -952,7 +913,6 @@ TEST_CASE("cancellation: a stale single ranked hit cannot publish rows or tiers"
     const QueryResult stale = runFileQuery(request);
     CHECK(stale.cancelled);
     CHECK_FALSE(stale.invalid);
-    CHECK(stale.generation == 23);
     CHECK(stale.rows.empty());
     CHECK(stale.ranking.nameHits.empty());
     CHECK(stale.ranking.nameHitTiers.empty());
@@ -961,7 +921,7 @@ TEST_CASE("cancellation: a stale single ranked hit cannot publish rows or tiers"
 
 TEST_CASE("filter: matches brute force and is identical with 1 and N threads") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     const std::vector<uint32_t> roots{0, index->dirCount() / 5, index->dirCount() / 2};
@@ -995,7 +955,7 @@ TEST_CASE("sort: owner, group and permissions by number, unknown last in both di
     add("c", 0, 100, S_IFREG | 04755);
     add("d", 65534, 5, S_IFLNK | 0777); // type bits are ignored
     add("e", 1000, 5, S_IFREG | 0600);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     std::vector<uint32_t> all(index->fileCount());
     std::iota(all.begin(), all.end(), 0u);
@@ -1003,7 +963,7 @@ TEST_CASE("sort: owner, group and permissions by number, unknown last in both di
         std::vector<uint32_t> rows = all;
         QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
         request.sort = {key, descending};
-        REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+        REQUIRE(sortFileRows(rows, request));
         std::string out;
         for (const uint32_t row : rows)
             out += tree.nameOf(index->fileRef(row));
@@ -1021,7 +981,7 @@ TEST_CASE("sort: owner, group and permissions by number, unknown last in both di
 
 TEST_CASE("sort: every key in both directions on the small tree") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     std::vector<uint32_t> all(index->fileCount());
     std::iota(all.begin(), all.end(), 0u);
     auto names = [&](const std::vector<uint32_t> &rows) {
@@ -1034,7 +994,7 @@ TEST_CASE("sort: every key in both directions on the small tree") {
         std::vector<uint32_t> rows = all;
         QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
         request.sort = {key, descending};
-        REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+        REQUIRE(sortFileRows(rows, request));
         return names(rows);
     };
     using V = std::vector<std::string>;
@@ -1124,28 +1084,28 @@ TEST_CASE("sort: name ties beyond the 8-byte prefix and equal names") {
     tree.file(tree.root, "Prefix00-a"); // folds equal to row 1: row order decides
     tree.file(tree.root, "prefix0");
     tree.file(tree.root, "prefix00-a-longer");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     std::vector<uint32_t> rows{0, 1, 2, 3, 4, 5};
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     request.sort = {SortKey::Name, false};
-    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    REQUIRE(sortFileRows(rows, request));
     CHECK(rows == std::vector<uint32_t>{4, 2, 1, 3, 5, 0});
     request.sort = {SortKey::Name, true};
-    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    REQUIRE(sortFileRows(rows, request));
     CHECK(rows == std::vector<uint32_t>{0, 5, 1, 3, 2, 4});
 }
 
 TEST_CASE("sort: Folder in both directions on the small tree and from a nested root") {
     FolderTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     auto sorted = [&](uint32_t rootDir, bool descending) {
-        const FileIndex::RowRange range = index->rowsUnder(rootDir, ListMode::Files);
+        const FileIndex::RowRange range = index->rowsUnder(rootDir);
         std::vector<uint32_t> rows(range.size());
         std::iota(rows.rbegin(), rows.rend(), range.begin); // input order must not matter
         QueryRequest request = makeRequest(tree, *index, rootDir, nullptr, 1);
         request.sort = {SortKey::Folder, descending};
-        REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+        REQUIRE(sortFileRows(rows, request));
         REQUIRE(rows == referenceSort(tree, *index, rows, request.sort));
         // The query runner applies the sort spec too.
         REQUIRE(runFileQuery(request).rows == rows);
@@ -1171,29 +1131,29 @@ TEST_CASE("sort: Folder names that agree on the first 4 folded bytes") {
     tree.file(tree.root, "abc");
     tree.file(tree.root, "abcdY");
     tree.file(tree.root, "ABCDY"); // folds equal to row 4: row order decides
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     std::vector<uint32_t> rows{0, 1, 2, 3, 4, 5};
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     request.sort = {SortKey::Folder, false};
-    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    REQUIRE(sortFileRows(rows, request));
     CHECK(rows == std::vector<uint32_t>{3, 2, 1, 0, 4, 5});
     request.sort = {SortKey::Folder, true};
-    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+    REQUIRE(sortFileRows(rows, request));
     CHECK(rows == std::vector<uint32_t>{4, 5, 0, 1, 2, 3});
 }
 
 TEST_CASE("sort: Folder matches a path-order reference on preorder input, after a Size sort and on sparse hits") {
     RandomTree tree(20000, 300000, 4);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const ParsedQuery sparse = parseFileQuery("zq");
     uint32_t nested = 1; // the largest subtree below the root
     for (uint32_t d = 1; d < index->dirCount(); ++d)
-        if (index->rowsUnder(d, ListMode::Files).size() > index->rowsUnder(nested, ListMode::Files).size()) nested = d;
-    REQUIRE(index->rowsUnder(nested, ListMode::Files).size() < index->fileCount());
+        if (index->rowsUnder(d).size() > index->rowsUnder(nested).size()) nested = d;
+    REQUIRE(index->rowsUnder(nested).size() < index->fileCount());
     for (const uint32_t rootDir : {0u, nested}) {
-        const FileIndex::RowRange range = index->rowsUnder(rootDir, ListMode::Files);
+        const FileIndex::RowRange range = index->rowsUnder(rootDir);
         std::vector<uint32_t> preorder(range.size());
         std::iota(preorder.begin(), preorder.end(), range.begin);
         const std::vector<uint32_t> hits = referenceFilter(tree, *index, rootDir, sparse.query);
@@ -1213,15 +1173,15 @@ TEST_CASE("sort: Folder matches a path-order reference on preorder input, after 
                 QueryRequest request = makeRequest(tree, *index, rootDir, nullptr, threads);
                 request.sort = folder;
                 std::vector<uint32_t> rows = preorder;
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 REQUIRE(rows == expected);
 
                 // The window's default order is Size: re-sorting from it sees rows out of preorder.
                 rows = preorder;
                 request.sort = {SortKey::Size, true};
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 request.sort = folder;
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 REQUIRE(rows == expected);
 
                 // Filter hits arrive in preorder with gaps of many directories.
@@ -1236,7 +1196,7 @@ TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and
     for (const bool wide : {false, true}) {
         CAPTURE(wide);
         RandomTree tree(20000, 300000, wide ? 5 : 4, wide);
-        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
         REQUIRE(index);
         const ParsedQuery parsed = parseFileQuery("a");
         const std::vector<uint32_t> filtered = referenceFilter(tree, *index, 0, parsed.query);
@@ -1261,7 +1221,7 @@ TEST_CASE("sort: multi-block merge sort matches a reference for every key, 1 and
                     std::reverse(rows.begin(), rows.end()); // input order must not matter
                     QueryRequest request = makeRequest(tree, *index, 0, nullptr, threads);
                     request.sort = {key, descending};
-                    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                    REQUIRE(sortFileRows(rows, request));
                     REQUIRE(rows == expected);
 
                     request.query = &parsed.query;
@@ -1313,7 +1273,7 @@ TEST_CASE("cancellation: workers claim uneven tasks once and reuse state on its 
                 ++visits[i];
                 return true;
             };
-            REQUIRE(detail::runTasks<true>(threads, tasks, {}, makeState, task));
+            REQUIRE(detail::runTasks(threads, tasks, {}, makeState, task));
             const auto limit = std::min<size_t>(threads, tasks);
             if (tasks == 0)
                 CHECK(created.load() == 1);
@@ -1326,7 +1286,7 @@ TEST_CASE("cancellation: workers claim uneven tasks once and reuse state on its 
     }
 }
 
-TEST_CASE("cancellation: workers report false and respect stale tickets when enabled") {
+TEST_CASE("cancellation: workers report false and respect stale tickets") {
     const std::atomic<uint64_t> current{5};
     const CancelTicket stale{&current, 4};
     std::atomic<int> calls{0};
@@ -1341,18 +1301,18 @@ TEST_CASE("cancellation: workers report false and respect stale tickets when ena
             ++created;
             return worker;
         };
-        const bool completed = detail::runTasks<true>(4, count, stale, makeState, task);
+        const bool completed = detail::runTasks(4, count, stale, makeState, task);
         CHECK(completed == (count == 0));
         CHECK(created.load() == (count <= 1 ? 1 : 4));
     }
-    CHECK_FALSE(detail::runTasks<true>(3, 11, stale, task));
+    CHECK_FALSE(detail::runTasks(3, 11, stale, task));
     CHECK(calls.load() == 0);
-    CHECK(detail::runTasks<false>(3, 11, stale, task));
+    CHECK(detail::runTasks(3, 11, {}, task));
     CHECK(calls.load() == 11);
 
     for (uint32_t threads : {1u, 3u}) {
         CAPTURE(threads);
-        CHECK_FALSE(detail::runTasks<true>(threads, 11, {}, [](size_t i, uint32_t) { return i != 3; }));
+        CHECK_FALSE(detail::runTasks(threads, 11, {}, [](size_t i, uint32_t) { return i != 3; }));
     }
 }
 
@@ -1370,24 +1330,23 @@ TEST_CASE("cancellation: workers join peers before propagating a worker exceptio
 
 TEST_CASE("cancellation: workers charge before each full entry slice") {
     std::atomic<uint64_t> current{0};
-    CancelPoll<true> poll({&current, 0});
+    CancelPoll poll({&current, 0});
     std::vector<uint32_t> bounds;
     auto visit = [&](uint32_t first, uint32_t last) {
         bounds.push_back(first);
         bounds.push_back(last);
         ++current;
     };
-    CHECK_FALSE(detail::forEachPolledSlice<true>(9, 138, poll, visit));
+    CHECK_FALSE(detail::forEachPolledSlice(9, 138, poll, visit));
     CHECK(bounds == std::vector<uint32_t>{9, 73});
 }
 
 TEST_CASE("cancellation: workers append ranges and both element widths across slice boundaries") {
-    auto check = []<bool enabled>() {
-        const std::atomic<uint64_t> current{9};
-        CancelPoll<enabled> poll({&current, 9});
+    const std::atomic<uint64_t> current{9};
+    for (const CancelTicket ticket : {CancelTicket{&current, 9}, CancelTicket{}}) {
+        CancelPoll poll(ticket);
         for (uint32_t count : {0u, 1u, 63u, 64u, 65u, 1023u, 1024u, 1025u, 2049u}) {
             CAPTURE(count);
-            CAPTURE(enabled);
             std::vector<uint32_t> expected{7};
             for (uint32_t i = 0; i < count; ++i)
                 expected.push_back(300 + i);
@@ -1407,9 +1366,7 @@ TEST_CASE("cancellation: workers append ranges and both element widths across sl
             REQUIRE(detail::appendRows(bytes, tiers, poll));
             CHECK(bytes == std::vector<uint8_t>(expected.begin(), expected.end()));
         }
-    };
-    check.operator()<true>();
-    check.operator()<false>();
+    }
 }
 
 TEST_CASE("cancellation: workers initialize an empty output in bounded blocks") {
@@ -1417,14 +1374,11 @@ TEST_CASE("cancellation: workers initialize an empty output in bounded blocks") 
     for (size_t count : {0, 262143, 262144, 262145}) {
         CAPTURE(count);
         std::vector<uint32_t> rows;
-        REQUIRE(detail::allocateRows<true>(rows, count, {&current, 1}));
-        CHECK(rows == std::vector<uint32_t>(count));
-        rows.clear();
-        REQUIRE(detail::allocateRows<false>(rows, count, {&current, 0}));
+        REQUIRE(detail::allocateRows(rows, count, {&current, 1}));
         CHECK(rows == std::vector<uint32_t>(count));
     }
     std::vector<uint32_t> rows;
-    CHECK_FALSE(detail::allocateRows<true>(rows, 262145, {&current, 0}));
+    CHECK_FALSE(detail::allocateRows(rows, 262145, {&current, 0}));
     CHECK(rows.empty());
 }
 
@@ -1434,11 +1388,11 @@ TEST_CASE("cancellation: a ticket bumped before the start stops every phase at o
     const CancelTicket stale{&current, 0};
     const CancelTicket live{&current, 1};
 
-    CHECK(FileIndex::build(tree.entries, tree.names, tree.root, 1, stale) == nullptr);
+    CHECK(FileIndex::build(tree.entries, tree.names, tree.root, stale) == nullptr);
     RepoTree small; // fewer directories than one check interval
-    CHECK(FileIndex::build(small.entries, small.names, small.root, 1, stale) == nullptr);
-    CHECK(FileIndex::build(small.entries, small.names, small.root, 1, live) != nullptr);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1, live);
+    CHECK(FileIndex::build(small.entries, small.names, small.root, stale) == nullptr);
+    CHECK(FileIndex::build(small.entries, small.names, small.root, live) != nullptr);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, live);
     REQUIRE(index);
     checkIndexAgainstTree(tree, *index);
 
@@ -1458,7 +1412,7 @@ TEST_CASE("cancellation: a ticket bumped before the start stops every phase at o
         std::iota(rows.rbegin(), rows.rend(), 0u);
         const std::vector<uint32_t> before = rows;
         if (key != SortKey::None) {
-            CHECK(sortFileRows(rows, request).cancelled);
+            CHECK_FALSE(sortFileRows(rows, request));
             CHECK(rows == before);
         }
 
@@ -1472,7 +1426,7 @@ TEST_CASE("cancellation: a ticket bumped before the start stops every phase at o
 
 TEST_CASE("cancellation: a stale ticket wins on jobs smaller than one check interval") {
     RepoTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const uint32_t core = *index->dirIndexOf(tree.core); // two files
     const uint32_t mnt = *index->dirIndexOf(tree.mnt);   // no files
@@ -1502,14 +1456,14 @@ TEST_CASE("cancellation: a stale ticket wins on jobs smaller than one check inte
         std::vector<uint32_t> rows(count);
         std::iota(rows.rbegin(), rows.rend(), 0u);
         const std::vector<uint32_t> before = rows;
-        CHECK(sortFileRows(rows, request).cancelled);
+        CHECK_FALSE(sortFileRows(rows, request));
         CHECK(rows == before);
     }
 }
 
 TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a large sort") {
     RandomTree tree(60000, 1200000, 13);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const ParsedQuery parsed = parseFileQuery("a b c d e f g h");
     std::vector<uint32_t> all(index->fileCount());
@@ -1590,7 +1544,7 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
                 for (int rep = 0; rep < 2; ++rep) {
                     rows = before;
                     const auto start = Clock::now();
-                    REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                    REQUIRE(sortFileRows(rows, request));
                     fullTime = std::min(fullTime, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start));
                 }
                 MESSAGE("sort key=" << static_cast<int>(key) << " threads=" << threads << " full run " << fullTime.count()
@@ -1598,11 +1552,11 @@ TEST_CASE("cancellation: a ticket bumped partway stops a large filter and a larg
                 REQUIRE(fullTime.count() > 400);
 
                 rows = before;
-                const SortResult result = runBumped([&](CancelTicket ticket) {
+                const bool complete = runBumped([&](CancelTicket ticket) {
                     request.cancel = ticket;
                     return sortFileRows(rows, request);
                 }, fullTime / 5);
-                CHECK(result.cancelled);
+                CHECK_FALSE(complete);
                 CHECK(rows == before); // same rows, same order
                 CHECK(processThreadCount() == threadsBefore);
             }
@@ -1625,7 +1579,7 @@ TEST_CASE("cancellation: a ticket bumped during the folder rank pass stops a wid
     auto fullTime = Micros::max();
     for (int rep = 0; rep < 2; ++rep) {
         const auto start = Clock::now();
-        REQUIRE(FileIndex::build(tree.entries, tree.names, tree.root, 1, CancelTicket{&never, 0}));
+        REQUIRE(FileIndex::build(tree.entries, tree.names, tree.root, CancelTicket{&never, 0}));
         fullTime = std::min(fullTime, std::chrono::duration_cast<Micros>(Clock::now() - start));
     }
     MESSAGE("wide build full run " << fullTime.count() << " us");
@@ -1642,7 +1596,7 @@ TEST_CASE("cancellation: a ticket bumped during the folder rank pass stops a wid
         Clock::time_point finishedAt;
         {
             std::jthread job([&] {
-                built = FileIndex::build(tree.entries, tree.names, tree.root, 1, CancelTicket{&current, 0});
+                built = FileIndex::build(tree.entries, tree.names, tree.root, CancelTicket{&current, 0});
                 finishedAt = Clock::now();
             });
             std::this_thread::sleep_for(fullTime * percent / 100);
@@ -1788,7 +1742,7 @@ std::vector<std::string> pathsOf(const Tree &tree, const FileIndex &index, const
 namespace {
 
 void checkRankingAgainstBruteForce(const Tree &tree, const std::vector<std::string> &queries) {
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     for (const uint32_t rootDir : {0u, index->dirCount() / 3}) {
         for (const std::string &text : queries) {
@@ -1808,7 +1762,7 @@ void checkRankingAgainstBruteForce(const Tree &tree, const std::vector<std::stri
 
                 std::vector<TermHit::Kind> kinds;
                 for (size_t t = 0; t < parsed.query.terms.size(); ++t) {
-                    const std::string_view term = parsed.query.terms[t].text;
+                    const std::string_view term = parsed.query.terms[t];
                     kinds.push_back(referenceKind(term, folded(folder), folded(name)));
                     REQUIRE(hits[t].kind == kinds.back());
                     // Spans point at the term, in the name (or reaching into it) and in the folder part.
@@ -1864,7 +1818,7 @@ TEST_CASE("ranking: classifyFileRow and the runner's tiers match a brute-force c
 TEST_CASE("ranking: a later exact dot match wins over an earlier substring") {
     Tree tree("root");
     tree.file(tree.root, "a.so.so.6");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const ParsedQuery parsed = parseFileQuery(".so");
     const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 1);
@@ -1901,7 +1855,7 @@ TEST_CASE("ranking: crossing byte spans and tiers respect output capacity") {
 
 TEST_CASE("ranking: match classes and tiers on a projects tree") {
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     auto tier = [&](std::string_view query, std::string_view relPath) {
         const ParsedQuery parsed = parseFileQuery(query);
@@ -1972,7 +1926,7 @@ TEST_CASE("ranking: match classes and tiers on a projects tree") {
 
 TEST_CASE("ranking: off returns today's rows and no ranking; on matches the same rows in every order") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     for (const std::string text : {"", "a", "zq", "common-prefix", "/C", "a/b", "x y", ".1 -", "c/", "nomatchhere"}) {
@@ -2019,7 +1973,7 @@ TEST_CASE("ranking: off returns today's rows and no ranking; on matches the same
 
 TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key in both directions") {
     RandomTree tree(30000, 400000, 3);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     for (const std::string text : {"a", "a b", ".1", "x/"}) {
@@ -2065,7 +2019,7 @@ TEST_CASE("strip: selectStrip orders by (tier, sort column, row) for every key i
 
     // The projects tree: the files named exactly LDirStat lead, then the column decides.
     ProjectsTree projects;
-    const auto projectsIndex = FileIndex::build(projects.entries, projects.names, projects.root, 1);
+    const auto projectsIndex = FileIndex::build(projects.entries, projects.names, projects.root);
     REQUIRE(projectsIndex);
     const ParsedQuery ldirstat = parseFileQuery("ldirstat");
     const QueryResult result = rankedQuery(projects, *projectsIndex, 0, ldirstat.query, 1);
@@ -2106,7 +2060,7 @@ TEST_CASE("strip: Folder order compares names from byte 4 and keeps the row tie-
     tree.file(sub, "ABCDY");          // folds equal to abcdY
     tree.file(tree.root, "abcd-top"); // the root folder ranks first
     tree.file(tree.dir(tree.root, "other"), "abcd");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const ParsedQuery parsed = parseFileQuery("abcd");
     const QueryResult result = rankedQuery(tree, *index, 0, parsed.query, 1);
@@ -2135,7 +2089,7 @@ TEST_CASE("strip: shown only for mixed tiers that do not repeat the head of the 
     CHECK_FALSE(stripVisible(ranking, main, std::vector<uint32_t>{3, 7}));
 
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     auto visible = [&](std::string_view text, SortSpec sort) {
         const ParsedQuery parsed = parseFileQuery(text);
@@ -2202,7 +2156,7 @@ TEST_CASE("filter: type and category parity with FileCategoryCounter, Unknown ex
     tree.file(sub, "named-pipe", 0, 120, 1, EntryType::Other);
     tree.add(sub, "unscanned-mnt", EntryType::MountPoint);
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 7);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     // Query state helpers and classifyFileRow fast exit on metadata-only queries.
@@ -2213,7 +2167,6 @@ TEST_CASE("filter: type and category parity with FileCategoryCounter, Unknown ex
     CHECK_FALSE(metaOnly.empty());
     CHECK_FALSE(metaOnly.hasText());
     CHECK(metaOnly.hasEntryFilter());
-    CHECK_FALSE(metaOnly.needsNames());
     std::array<TermHit, 2> hits{};
     CHECK(classifyFileRow(metaOnly, "sub", "clip.mp4", hits) == MatchTier::ViaFolders);
     CHECK(hits[0].kind == TermHit::Kind::None);
@@ -2275,7 +2228,7 @@ TEST_CASE("filter: type and category combined with text, subtree skip, ranking, 
         FileType::ExtPng,
         FileType::ExtZip,
     };
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     for (uint32_t row = 0; row < index->fileCount(); ++row) {
         DirEntry &entry = tree.entries[index->fileRef(row)];
@@ -2381,7 +2334,7 @@ TEST_CASE("filter: modified time range parity with ModifiedTimeHistogramBuilder,
     tree.file(sub, "fifo-in-range", 512, 250, 1, EntryType::Other);
     tree.add(sub, "mnt", EntryType::MountPoint);
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 3);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     auto sumBytes = [&](const std::vector<uint32_t> &rows) {
@@ -2425,7 +2378,6 @@ TEST_CASE("filter: modified time range parity with ModifiedTimeHistogramBuilder,
             CHECK_FALSE(timeOnly.empty());
             CHECK_FALSE(timeOnly.hasText());
             CHECK(timeOnly.hasEntryFilter());
-            CHECK_FALSE(timeOnly.needsNames());
 
             for (const int threads : {1, 4}) {
                 const QueryResult result = runFileQuery(makeRequest(tree, *index, scopeDir, &timeOnly, threads));
@@ -2530,7 +2482,7 @@ TEST_CASE("filter: modified time combined with text and type/category, ranking a
         FileType::ExtPdf,
         FileType::ExtZip,
     };
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     for (uint32_t row = 0; row < index->fileCount(); ++row) {
         DirEntry &entry = tree.entries[index->fileRef(row)];
@@ -2624,7 +2576,7 @@ TEST_CASE("filter: multi-worker chunk ordering across metadata-only, filtered su
         FileType::ExtMkv,
         FileType::ExtPdf,
     };
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     REQUIRE(index->fileCount() == 115000);
     for (uint32_t row = 0; row < index->fileCount(); ++row) {
@@ -2707,7 +2659,7 @@ TEST_CASE("filter: eight terms across a long path and a short sibling") {
     tree.file(sibling, "data.txt");
     REQUIRE(tree.relativePath(match, tree.root).size() > 4096);
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto parsed = parseFileQuery("base aa a/alpha alpha/sub sub/ ha/sub/da data .txt");
     REQUIRE(parsed.ok());
@@ -2737,7 +2689,7 @@ TEST_CASE("ranking: matched build ancestor spans chunks and ends before a short 
     tree.file(tail, "other", 0, 10);
     tree.file(tail, "build", 0, 20);
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     for (const std::string_view text : {"build", "build/"}) {
         CAPTURE(text);
@@ -2770,7 +2722,7 @@ TEST_CASE("sort: boundaries - equal keys always break ties by ascending global r
     Tree tree("/equal");
     for (unsigned i = 0; i < 10; ++i)
         tree.file(tree.root, i % 2 ? "dup" : "DUP", UINT64_MAX);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     for (const SortKey key : {SortKey::None,
@@ -2785,7 +2737,7 @@ TEST_CASE("sort: boundaries - equal keys always break ties by ascending global r
         for (const bool descending : {false, true}) {
             request.sort = {key, descending};
             std::vector<uint32_t> rows{9, 4, 2};
-            REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+            REQUIRE(sortFileRows(rows, request));
             CHECK(rows == std::vector<uint32_t>{2, 4, 9});
         }
     }
@@ -2800,7 +2752,7 @@ TEST_CASE("sort: boundaries - known zero permissions and high metadata alongside
     high.gid = UINT32_MAX - 1;
     tree.entries[tree.file(tree.root, "root", 1, 1)].mode = S_IFREG | 07777;
     tree.file(tree.root, "missing");
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     QueryRequest request = makeRequest(tree, *index, 0, nullptr, 1);
     for (const SortKey key :
@@ -2809,7 +2761,7 @@ TEST_CASE("sort: boundaries - known zero permissions and high metadata alongside
             request.sort = {key, descending};
             std::vector<uint32_t> rows{3, 0, 1, 2};
             const auto expected = referenceSort(tree, *index, rows, request.sort);
-            REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+            REQUIRE(sortFileRows(rows, request));
             CHECK(rows == expected);
         }
     }
@@ -2825,7 +2777,7 @@ TEST_CASE("sort: boundaries - sparse high rows and tied blocks at the packing li
             const uint64_t size = row == last ? uint64_t{1} << topBit : (row % 2) << 5;
             tree.file(tree.root, "same", size);
         }
-        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
         REQUIRE(index);
         std::vector<uint32_t> all(index->fileCount());
         std::iota(all.begin(), all.end(), 0u);
@@ -2839,15 +2791,15 @@ TEST_CASE("sort: boundaries - sparse high rows and tied blocks at the packing li
                 request.cancel = {&current, 0};
                 REQUIRE(runFileQuery(request).rows == expected);
                 std::vector<uint32_t> rows(all.rbegin(), all.rend());
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 REQUIRE(rows == expected);
 
                 rows = {last, 65537, 65536, 1, 0};
                 const auto sparse = referenceSort(tree, *index, rows, sort);
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 CHECK(rows == sparse);
                 rows = {65538, 65536, 2, 0};
-                REQUIRE_FALSE(sortFileRows(rows, request).cancelled);
+                REQUIRE(sortFileRows(rows, request));
                 CHECK(rows == std::vector<uint32_t>{0, 2, 65536, 65538});
             }
         }
@@ -2856,7 +2808,7 @@ TEST_CASE("sort: boundaries - sparse high rows and tied blocks at the packing li
 
 TEST_CASE("strip: re-pick from saved ranking with no query, missing stores and size limits") {
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto result = rankedQuery(tree, *index, 0, parseFileQuery("ldirstat").query, 1, {SortKey::Size, true});
     const auto &ranking = result.ranking;
@@ -2887,7 +2839,7 @@ TEST_CASE("strip: equal tiers with the same folded prefix can displace earlier w
         const auto tail = row == 32767 ? "a" : row == 65534 ? "A" : row == 65535 ? "0" : "z";
         tree.file(tree.root, std::string("longname") + tail);
     }
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto result = rankedQuery(tree, *index, 0, parseFileQuery("longname").query, 1);
     REQUIRE(result.ranking.nameHits.size() == 65536);
@@ -2912,7 +2864,7 @@ TEST_CASE("strip: a mixed name and folder ranking hides only the identical prefi
 
 TEST_CASE("cancellation: strip can finish a single hit before polling a stale ticket") {
     ProjectsTree tree;
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto result = rankedQuery(tree, *index, 0, parseFileQuery(".appimage").query, 1);
     REQUIRE(result.ranking.nameHits == std::vector<uint32_t>{9});
@@ -2926,7 +2878,7 @@ TEST_CASE("cancellation: strip discards all local winners when a large selection
     Tree tree("/many");
     for (uint32_t row = 0; row < 65536; ++row)
         tree.file(tree.root, row < 5 ? "match" : "match.log", row);
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     const auto result = rankedQuery(tree, *index, 0, parseFileQuery("match").query, 1);
     REQUIRE(result.ranking.nameHits.size() == 65536);
@@ -2950,14 +2902,14 @@ std::vector<uint32_t> referenceFileNameFilter(const Tree &tree,
                                               uint32_t rootDir,
                                               const FileQuery &query) {
     std::vector<uint32_t> rows;
-    const FileIndex::RowRange range = index.rowsUnder(rootDir, ListMode::Files);
+    const FileIndex::RowRange range = index.rowsUnder(rootDir);
     for (uint32_t row = range.begin; row < range.end; ++row) {
         const EntryRef ref = index.fileRef(row);
         if (!referenceMatchesEntry(tree.entries[ref], query)) continue;
         if (!query.terms.empty()) {
             const std::string name = folded(tree.nameOf(ref));
-            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const QueryTerm &term) {
-                return name.find(term.text) != std::string::npos;
+            const bool all = std::all_of(query.terms.begin(), query.terms.end(), [&](const std::string &term) {
+                return name.find(term) != std::string::npos;
             });
             if (!all) continue;
         }
@@ -2986,7 +2938,6 @@ TEST_CASE("filter: filename semantics, dotfiles, versioned suffixes, slash terms
         CHECK(scopeOnly.empty());
         CHECK_FALSE(scopeOnly.hasText());
         CHECK_FALSE(scopeOnly.hasEntryFilter());
-        CHECK_FALSE(scopeOnly.needsNames());
     }
 
     Tree tree("/workspace");
@@ -3009,7 +2960,7 @@ TEST_CASE("filter: filename semantics, dotfiles, versioned suffixes, slash terms
     tree.file(srcDir, "build-fifo", 0, 500, 1, EntryType::Other);
     tree.file(srcDir, "build-unknown.txt", 120, 0);
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     auto runNamePaths = [&](const FileQuery &query, bool rank) {
@@ -3121,7 +3072,7 @@ TEST_CASE("filter: filename parity across nested roots, threads, metadata filter
         FileType::ExtPng,
         FileType::Cache,
     };
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
     for (uint32_t row = 0; row < index->fileCount(); ++row) {
         DirEntry &entry = tree.entries[index->fileRef(row)];
@@ -3131,9 +3082,9 @@ TEST_CASE("filter: filename parity across nested roots, threads, metadata filter
     // Pick a nested root with a nontrivial subtree.
     uint32_t nestedRoot = 1;
     for (uint32_t d = 1; d < index->dirCount(); ++d) {
-        if (index->rowsUnder(d, ListMode::Files).size() > index->rowsUnder(nestedRoot, ListMode::Files).size()) nestedRoot = d;
+        if (index->rowsUnder(d).size() > index->rowsUnder(nestedRoot).size()) nestedRoot = d;
     }
-    REQUIRE(index->rowsUnder(nestedRoot, ListMode::Files).size() > 1000);
+    REQUIRE(index->rowsUnder(nestedRoot).size() > 1000);
     const uint32_t extraRoot = *index->dirIndexOf(extraDir);
 
     const std::vector<FileQuery> queries{
@@ -3217,7 +3168,7 @@ TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRo
     const EntryRef zDir = tree.dir(tree.root, "z");
     tree.file(zDir, "BUILD", 1'000, 100); // highest row among the three tied NameIs matches
 
-    const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 77);
+    const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
     REQUIRE(index);
 
     const FileQuery mixedQuery = fileNameQuery("build");
@@ -3251,7 +3202,7 @@ TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRo
         Tree single("/single");
         single.file(single.root, "one-build.ninja", 100);
         single.file(single.root, "two-build.ninja", 200);
-        const auto singleIdx = FileIndex::build(single.entries, single.names, single.root, 1);
+        const auto singleIdx = FileIndex::build(single.entries, single.names, single.root);
         REQUIRE(singleIdx);
         const FileQuery q = fileNameQuery("build");
         const QueryResult res = rankedQuery(single, *singleIdx, 0, q, 1, bySizeDesc);
@@ -3308,7 +3259,7 @@ TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRo
         CHECK(utf8Hit[0].folder.empty());
     }
 
-    // Invalid TextScope is rejected while retaining the index generation (and takes precedence over a stale ticket).
+    // Invalid TextScope is rejected and takes precedence over a stale ticket.
     {
         FileQuery badScope = parseFileQuery("build").query;
         badScope.scope = static_cast<TextScope>(99);
@@ -3320,7 +3271,6 @@ TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRo
             const QueryResult res = runFileQuery(req);
             CHECK(res.invalid);
             CHECK_FALSE(res.cancelled);
-            CHECK(res.generation == 77);
             CHECK(res.rows.empty());
             CHECK(res.ranking.empty());
         }
@@ -3331,7 +3281,6 @@ TEST_CASE("ranking: filename mixed tiers, strip visibility, ties, classifyFileRo
         const QueryResult resEmpty = runFileQuery(makeRequest(tree, *index, 0, &badEmptyScope, 1));
         CHECK(resEmpty.invalid);
         CHECK_FALSE(resEmpty.cancelled);
-        CHECK(resEmpty.generation == 77);
     }
 }
 
@@ -3339,7 +3288,7 @@ TEST_CASE("cancellation: filename stale ticket on entry and mid-scan cancellatio
     // Stale ticket on entry, including slash-term early exit, ranked and unranked.
     {
         RepoTree tree;
-        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 31);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
         REQUIRE(index);
         const std::atomic<uint64_t> current{3};
         const CancelTicket live{&current, 3};
@@ -3357,13 +3306,11 @@ TEST_CASE("cancellation: filename stale ticket on entry and mid-scan cancellatio
                     const QueryResult ok = runFileQuery(req);
                     CHECK_FALSE(ok.cancelled);
                     CHECK_FALSE(ok.invalid);
-                    CHECK(ok.generation == 31);
 
                     req.cancel = stale;
                     const QueryResult cancelled = runFileQuery(req);
                     CHECK(cancelled.cancelled);
                     CHECK_FALSE(cancelled.invalid);
-                    CHECK(cancelled.generation == 31);
                     CHECK(cancelled.rows.empty());
                     CHECK(cancelled.ranking.empty());
                     CHECK(cancelled.ranking.tierCount == MatchRanking{}.tierCount);
@@ -3375,7 +3322,7 @@ TEST_CASE("cancellation: filename stale ticket on entry and mid-scan cancellatio
     // Mid-scan cancellation (ranked and unranked, 1 and 4 workers).
     {
         RandomTree tree(20000, 800000, 43);
-        const auto index = FileIndex::build(tree.entries, tree.names, tree.root, 1);
+        const auto index = FileIndex::build(tree.entries, tree.names, tree.root);
         REQUIRE(index);
         const FileQuery query = fileNameQuery("a b c d e f g h");
         const int threadsBefore = processThreadCount();
