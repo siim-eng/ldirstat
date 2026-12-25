@@ -1,7 +1,7 @@
 #include "scanner.h"
 
-#include "filecategorizer.h"
 #include "scanio.h"
+#include "treeops.h"
 
 #include <algorithm>
 #include <cassert>
@@ -26,10 +26,6 @@ constexpr size_t kInitialPathBufSize = 4096;
 
 bool isDotOrDotdot(const char *name) {
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
-}
-
-bool isExecutableByMode(mode_t mode) {
-    return S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
 }
 
 template<typename Operation> auto retryInterrupted(Operation operation) {
@@ -91,45 +87,6 @@ void addDirectoryTotals(DirEntry &parent, const DirEntry &child) {
     parent.apparentSize += child.apparentSize;
 }
 
-// Stable descending sort by size. Ties keep chain order (getdents order before the first sort).
-// Insertion sort for small directories avoids std::stable_sort's temporary buffer per call.
-template<typename T> void stableSortBySizeDescending(std::vector<T> &items) {
-    constexpr size_t kInsertionSortLimit = 24;
-    if (items.size() <= kInsertionSortLimit) {
-        for (size_t i = 1; i < items.size(); ++i) {
-            const T item = items[i];
-            size_t j = i;
-            for (; j > 0 && items[j - 1].size < item.size; --j)
-                items[j] = items[j - 1];
-            items[j] = item;
-        }
-        return;
-    }
-    std::stable_sort(items.begin(), items.end(), [](const T &a, const T &b) { return a.size > b.size; });
-}
-
-bool isCachePathComponent(const char *component, size_t len) {
-    return (len == 5 && std::memcmp(component, "cache", 5) == 0) || (len == 6 && std::memcmp(component, ".cache", 6) == 0);
-}
-
-bool pathContainsCacheComponent(const char *path) {
-    const char *component = path;
-    while (*component != '\0') {
-        while (*component == '/')
-            ++component;
-        if (*component == '\0') break;
-
-        const char *end = component;
-        while (*end != '\0' && *end != '/')
-            ++end;
-
-        if (isCachePathComponent(component, static_cast<size_t>(end - component))) return true;
-        component = end;
-    }
-
-    return false;
-}
-
 uint32_t packModifiedMinutes(const EntryStat &st) {
     int64_t seconds = st.mtimeSeconds;
     if (st.btimeSeconds > seconds) seconds = st.btimeSeconds;
@@ -141,27 +98,6 @@ uint32_t packModifiedMinutes(const EntryStat &st) {
         return std::numeric_limits<uint32_t>::max();
     }
     return static_cast<uint32_t>(minutes);
-}
-
-template<typename Visitor> void traverseDirectoryTree(const DirEntryStore &entryStore, EntryRef rootRef, Visitor &&visit) {
-    if (!rootRef.valid()) return;
-
-    std::vector<EntryRef> stack;
-    stack.push_back(rootRef);
-
-    while (!stack.empty()) {
-        const EntryRef dirRef = stack.back();
-        stack.pop_back();
-
-        const DirEntry &dir = entryStore[dirRef];
-        if (!dir.isDir()) continue;
-
-        visit(dirRef);
-
-        for (EntryRef child = dir.firstChild; child.valid(); child = entryStore[child].nextSibling) {
-            if (entryStore[child].isDir()) stack.push_back(child);
-        }
-    }
 }
 
 } // namespace
@@ -206,7 +142,7 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     DirEntry &root = entryStore_[rootRef];
     fillRootEntry(root, rootSt);
     root.name = nameStore_.add(nameCursor, rootPath);
-    root.setCacheSubtree(pathContainsCacheComponent(rootPath.c_str()));
+    root.setCacheSubtree(pathContainsCacheComponent(rootPath));
     scanRoot_ = rootRef;
 
     // The first worker keeps appending to the pages that hold the root entry.
@@ -288,7 +224,7 @@ void Scanner::commitContinueScan(EntryRef root) {
 
     std::vector<SortEntry> scratch;
     for (EntryRef dir = rootEntry.parent; dir.valid(); dir = entryStore_[dir].parent)
-        sortDirectoryChildren(dir, scratch);
+        sortDirectoryChildren(entryStore_, dir, scratch);
 }
 
 void Scanner::revertContinueScan(EntryRef root) {
@@ -467,14 +403,11 @@ void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryS
     entry.allocatedSize = st.blocks * 512;
 
     if (entry.isDir()) {
-        entry.setCacheSubtree(cacheSubtree || isCachePathComponent(item.d_name, entry.name.length));
+        entry.setCacheSubtree(cacheSubtree || isCachePathComponent({item.d_name, entry.name.length}));
     } else if (entry.isFile()) {
         entry.setInode(st.ino);
         if (st.nlink > 1) entry.allocatedSize /= st.nlink;
-        FileType type = FileCategorizer::categorize(std::string_view(item.d_name, entry.name.length));
-        if (type == FileType::Unknown && isExecutableByMode(st.mode)) type = FileType::Executable;
-        if (type == FileType::Unknown && cacheSubtree) type = FileType::Cache;
-        entry.fileType = type;
+        entry.fileType = classifyFile({item.d_name, entry.name.length}, st.mode, cacheSubtree);
         entry.hardLinks = static_cast<uint32_t>(st.nlink);
         entry.setModifiedMinutes(packModifiedMinutes(st));
     }
@@ -586,53 +519,8 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     close(fd);
 }
 
-void Scanner::sortDirectoryChildren(EntryRef dirRef, std::vector<SortEntry> &scratch) {
-    DirEntry &dir = entryStore_[dirRef];
-    if (dir.childCount < 2) return;
-
-    scratch.clear();
-    EntryRef child = dir.firstChild;
-    while (child.valid()) {
-        scratch.push_back({entryStore_[child].allocatedSize, child});
-        child = entryStore_[child].nextSibling;
-    }
-
-    stableSortBySizeDescending(scratch);
-
-    dir.firstChild = scratch[0].ref;
-    for (size_t i = 0; i + 1 < scratch.size(); ++i)
-        entryStore_[scratch[i].ref].nextSibling = scratch[i + 1].ref;
-    entryStore_[scratch.back().ref].nextSibling = kNoEntry;
-}
-
 void Scanner::sortBySize(int workerCount) {
-    const EntryRef sortRoot = scanRoot_;
-    if (!sortRoot.valid()) return;
-
-    std::vector<EntryRef> sortTargets;
-    sortTargets.reserve(static_cast<size_t>(entryStore_[sortRoot].dirCount) + 1);
-    traverseDirectoryTree(entryStore_, sortRoot, [&sortTargets](EntryRef dirRef) { sortTargets.push_back(dirRef); });
-    if (sortTargets.empty()) return;
-
-    // Static slices: thread i sorts sortTargets[n * i / threadCount, n * (i + 1) / threadCount).
-    const size_t threadCount = std::min(static_cast<size_t>(workerCount), sortTargets.size());
-
-    auto sortSlice = [this, &sortTargets](size_t begin, size_t end) {
-        std::vector<SortEntry> scratch;
-        for (size_t i = begin; i < end; ++i) {
-            if (stop_.load(std::memory_order_relaxed)) return;
-            sortDirectoryChildren(sortTargets[i], scratch);
-        }
-    };
-
-    std::vector<std::jthread> workers;
-    workers.reserve(threadCount);
-    for (size_t i = 0; i < threadCount; ++i) {
-        const size_t begin = sortTargets.size() * i / threadCount;
-        const size_t end = sortTargets.size() * (i + 1) / threadCount;
-        workers.emplace_back(sortSlice, begin, end);
-    }
-    // Each std::jthread joins when `workers` goes out of scope.
+    sortTreeBySize(entryStore_, scanRoot_, workerCount, stop_);
 }
 
 } // namespace ldirstat

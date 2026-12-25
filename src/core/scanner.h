@@ -67,11 +67,6 @@ public:
     void sortBySize(int workerCount);
 
 private:
-    struct SortEntry {
-        uint64_t size = 0;
-        EntryRef ref;
-    };
-
     // Per-worker scratch state, reused for every directory the worker scans.
     struct WorkerCtx {
         WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerProblems);
@@ -96,7 +91,6 @@ private:
     void buildPath(EntryRef ref, std::vector<EntryRef> &chain, std::vector<char> &pathBuf);
     void resetRuntimeState();
     void stopTruncated();
-    void sortDirectoryChildren(EntryRef dirRef, std::vector<SortEntry> &scratch);
 
     DirEntryStore &entryStore_;
     NameStore &nameStore_;

@@ -38,6 +38,7 @@ add_library(ldirstat_core STATIC
     src/core/scanner.cpp
     src/core/scanproblems.cpp
     src/core/scanio.cpp
+    src/core/treeops.cpp
     src/core/flamegraph.cpp
     src/core/modifiedtimehistogram.cpp
     src/core/packedtreemap.cpp
