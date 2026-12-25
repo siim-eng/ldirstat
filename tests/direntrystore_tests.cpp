@@ -53,6 +53,35 @@ TEST_CASE("entries are default-constructed and pages fill in order") {
     CHECK(entry.allocatedSize == 0);
 }
 
+TEST_CASE("a regular file keeps its full inode number in the unused child fields") {
+    DirEntry file;
+    CHECK(file.inode() == 0);
+    file.setInode(0);
+    CHECK_FALSE(file.firstChild.valid());
+    CHECK(file.childCount == 0);
+    // Values that fill either half, both halves or neither.
+    for (const uint64_t ino : {uint64_t{0}, uint64_t{1}, uint64_t{UINT32_MAX}, uint64_t{1} << 32, UINT64_MAX - 1, UINT64_MAX}) {
+        CAPTURE(ino);
+        file.setInode(ino);
+        CHECK(file.inode() == ino);
+        CHECK_FALSE(file.hasChildren());
+
+        CHECK_FALSE(file.hasUnknownSize());
+        file.setScanProblem(ldirstat::ScanProblem::StatFailed);
+        CHECK(file.hasUnknownSize());
+        file.setScanProblem(ldirstat::ScanProblem::None);
+    }
+
+    DirEntry dir;
+    dir.type = ldirstat::EntryType::Directory;
+    dir.setScanProblem(ldirstat::ScanProblem::Excluded);
+    CHECK(dir.scanProblem() == ldirstat::ScanProblem::Excluded);
+    CHECK((dir.flags & ~DirEntry::kScanProblemMask) == 0);
+    CHECK(dir.hasUnknownSize());
+    dir.childCount = 1;
+    CHECK_FALSE(dir.hasUnknownSize());
+}
+
 TEST_CASE("the page cap returns invalid cursors and kNoEntry") {
     DirEntryStore store(2);
     auto first = store.allocateAppendCursor();

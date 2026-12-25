@@ -40,10 +40,11 @@ void PackedTreeMap::build(const DirEntryStore &store, EntryRef focus, const Pack
     if (!focus.valid() || options.width <= 0.0f || options.height <= 0.0f) return;
 
     const DirEntry &focusEntry = store[focus];
-    const uint64_t focusSize = focusEntry.firstChild.valid() ? childrenLayoutSize(store, focusEntry) : layoutSizeOf(focusEntry);
+    const uint64_t focusSize = focusEntry.hasChildren() ? childrenLayoutSize(store, focusEntry) : layoutSizeOf(focusEntry);
     if (focusSize == 0) return;
 
-    nodes_.reserve(std::max<size_t>(kMinReservedNodes, static_cast<size_t>(focusEntry.childCount) * 2 + 1));
+    const size_t childCount = focusEntry.isDir() ? focusEntry.childCount : 0;
+    nodes_.reserve(std::max(kMinReservedNodes, childCount * 2 + 1));
 
     const TreeMapRect rootRect{0.0f, 0.0f, options.width, options.height};
     nodes_.push_back({rootRect, rootRect, focus, kNoNode, kNoNode, 0, false});
@@ -55,7 +56,7 @@ void PackedTreeMap::build(const DirEntryStore &store, EntryRef focus, const Pack
 
 void PackedTreeMap::layoutChildren(const DirEntryStore &store, const PackedTreeMapOptions &options, uint32_t nodeIndex) {
     const DirEntry &entry = store[nodes_[nodeIndex].ref];
-    if (!entry.isDir() || !entry.firstChild.valid()) return;
+    if (!entry.hasChildren()) return;
 
     if (nodes_[nodeIndex].depth >= options.maxDepth || !fitsChildren(nodes_[nodeIndex].rect, options)) {
         nodes_[nodeIndex].childrenCulled = true;

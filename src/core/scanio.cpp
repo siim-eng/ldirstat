@@ -27,6 +27,7 @@ int statEntryFallback(int dirFd, const char *name, EntryStat &out) {
     if (fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
     out.size = static_cast<uint64_t>(st.st_size);
     out.blocks = static_cast<uint64_t>(st.st_blocks);
+    out.ino = static_cast<uint64_t>(st.st_ino);
     out.dev = st.st_dev;
     out.mode = st.st_mode;
     out.nlink = st.st_nlink;
@@ -47,6 +48,7 @@ int statEntry(int dirFd, const char *name, EntryStat &out, bool fallback) {
     if (syscall(SYS_statx, dirFd, name, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT, STATX_BASIC_STATS | STATX_BTIME, &stx) == 0) {
         out.size = stx.stx_size;
         out.blocks = stx.stx_blocks;
+        out.ino = stx.stx_ino;
         out.dev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
         out.mode = stx.stx_mode;
         out.nlink = stx.stx_nlink;

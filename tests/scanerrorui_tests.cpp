@@ -58,6 +58,24 @@ TEST_CASE("unknown metadata, zero bytes and partial totals stay distinct in tool
     hub.closeAll();
 }
 
+TEST_CASE("the summary does not call imported file problems directories") {
+    test::DialogTestTree tree("/tree");
+    ScanProblems problems;
+    const auto record = [&](EntryRef ref, ScanProblem problem) {
+        problems.record(tree.entries[ref], ref, problem);
+    };
+    record(tree.file(tree.root, "file", 0), ScanProblem::ImportedError);
+    record(tree.file(tree.root, "special", 0, EntryType::Other), ScanProblem::Excluded);
+    CHECK(scanSummary(tree.entries, problems) == "Scan incomplete — 1 entry with a read error · 1 entry excluded.");
+
+    record(tree.dir(tree.root, "imported"), ScanProblem::ImportedError);
+    record(tree.dir(tree.root, "excluded"), ScanProblem::Excluded);
+    record(tree.dir(tree.root, "unreadable"), ScanProblem::ReadFailed);
+    record(tree.dir(tree.root, "skipped"), ScanProblem::NotScanned);
+    CHECK(scanSummary(tree.entries, problems)
+          == "Scan incomplete — 1 directory read error · 1 directory not scanned · 2 entries with read errors · 2 entries excluded.");
+}
+
 TEST_CASE("scan error details reopen after dismissal, navigate to exact rows and detach before store mutation") {
     test::DialogTestTree tree("/tree");
     const auto dir = tree.dir(tree.root, "denied");

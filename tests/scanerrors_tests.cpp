@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace ldirstat;
@@ -236,14 +238,73 @@ TEST_CASE("a directory that automounts when opened becomes a mount point") {
     CHECK(f.entries[root].allocatedSize == f.rootStat.st_blocks * 512);
     CHECK(f.scanner.problems().refs.empty());
 
+    using Devices = std::vector<std::pair<EntryRef, uint64_t>>;
+    const Devices rootOnly{{root, f.rootStat.st_dev}};
+    CHECK(f.scanner.devices() == rootOnly);
+    const int64_t startedAt = f.scanner.startedAt();
+
     // Continuing uses the device behind the opened mount, so its own directories are scanned.
     f.childDevice = mountedDevice;
     REQUIRE(f.scanner.continueScan(snap, 1));
+    CHECK(f.scanner.devices() == rootOnly);
+    f.scanner.revertContinueScan(snap);
+    CHECK(f.scanner.devices() == rootOnly);
+
+    REQUIRE(f.scanner.continueScan(snap, 1));
     f.scanner.commitContinueScan(snap);
+    CHECK(f.scanner.devices() == Devices{{root, f.rootStat.st_dev}, {snap, mountedDevice}});
+    CHECK(f.scanner.startedAt() == startedAt);
     CHECK(f.entries[snap].fileCount == 2);
     CHECK(f.entries[snap].dirCount == 1);
     CHECK(f.entries[root].fileCount == 2);
     CHECK(f.entries[root].dirCount == 2);
+
+    // The refs would name unrelated entries once the stores are reused.
+    f.scanner.clearResults();
+    CHECK(f.scanner.devices().empty());
+    CHECK(f.scanner.startedAt() == 0);
+}
+
+TEST_CASE("a root whose device changes before it is reopened is not read") {
+    Fixture f;
+    const dev_t mountedDevice = f.rootStat.st_dev + 1;
+    std::string changing = "/tmp";
+    int opens = 0;
+    f.statOpened = [&](struct stat &st) {
+        if (directory.starts_with("/tmp/snap")) st.st_dev = mountedDevice;
+        if (directory == changing && ++opens == 2) st.st_dev = mountedDevice + 1;
+        return 0;
+    };
+    int reads = 0;
+    f.read = [&](char *b) -> long {
+        ++reads;
+        return batch == 1 ? item(b, "snap", DT_DIR) : 0;
+    };
+    SUBCASE("full scan") {
+        CHECK_FALSE(f.scanner.scan("/tmp", 1).valid());
+        CHECK(f.scanner.rootError() == ESTALE);
+        CHECK(f.scanner.devices().empty());
+        CHECK(reads == 0);
+    }
+    SUBCASE("mount continuation") {
+        changing = "/tmp/snap";
+        opens = -1; // the full scan opens the mount point once
+        const auto root = f.run();
+        const auto snap = f.entries[root].firstChild;
+        REQUIRE(snap.valid());
+        REQUIRE(f.entries[snap].isMountPoint());
+        const auto devices = f.scanner.devices();
+        reads = 0;
+        CHECK_FALSE(f.scanner.continueScan(snap, 1));
+        CHECK(f.scanner.rootError() == ESTALE);
+        CHECK_FALSE(f.scanner.stopped());
+        CHECK(reads == 0);
+        f.scanner.revertContinueScan(snap);
+        CHECK(f.entries[snap].isMountPoint());
+        CHECK_FALSE(f.entries[snap].hasDirectProblem());
+        CHECK(f.scanner.devices() == devices);
+        CHECK(f.scanner.problems().refs.empty());
+    }
 }
 
 TEST_CASE("an opened directory without a verified device is not read") {
@@ -338,6 +399,8 @@ TEST_CASE("entry limit marks active workers and drains unstarted and late work")
     CHECK(f.scanner.stopped() == cancel);
     if (cancel) {
         CHECK(f.scanner.problems().refs.empty());
+        CHECK(f.scanner.devices().empty());
+        CHECK(f.scanner.startedAt() == 0);
         return;
     }
     CHECK(f.entries[root].flags == DirEntry::kIncompleteSubtreeFlag);

@@ -34,11 +34,10 @@ void FlameGraph::build(const DirEntryStore &store, EntryRef focus, const FlameGr
     int depth = 0;
 
     // Seed with the focused entry's children above the ancestry rows.
-    EntryRef firstChild = focusEntry.firstChild;
     const uint16_t maxDepth = std::min(options.maxDepth, kMaxDepthLimit);
-    if (!firstChild.valid() || maxDepth == 0) return;
+    if (!focusEntry.hasChildren() || maxDepth == 0) return;
 
-    stack[0] = {firstChild, 0.0f, 1.0f, focusEntry.allocatedSize};
+    stack[0] = {focusEntry.firstChild, 0.0f, 1.0f, focusEntry.allocatedSize};
     const int rowOffset = static_cast<int>(ancestry.size());
 
     while (depth >= 0) {
@@ -80,7 +79,7 @@ void FlameGraph::build(const DirEntryStore &store, EntryRef focus, const FlameGr
         rows_[rowIndex].push_back({x1, x2, current});
 
         // Descend into directories with children.
-        if (entry.isDir() && entry.firstChild.valid() && depth + 1 < maxDepth) {
+        if (entry.hasChildren() && depth + 1 < maxDepth) {
             ++depth;
             stack[depth] = {entry.firstChild, x1, width, entry.allocatedSize};
         }

@@ -48,7 +48,7 @@ bool containsMount(const DirEntryStore &entries, EntryRef root, const std::stop_
     while (!stop.stop_requested()) {
         const auto &entry = entries[ref];
         if (entry.isMountBoundary()) return true;
-        if (entry.firstChild.valid()) {
+        if (entry.hasChildren()) {
             ref = entry.firstChild;
             continue;
         }

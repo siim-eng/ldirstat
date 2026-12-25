@@ -1011,6 +1011,22 @@ TEST_CASE("Removal excludes mount points and their containing folders from both 
     CHECK(individual.targets == std::vector{child});
 }
 
+TEST_CASE("Removal of a folder never follows a file's inode number as a child") {
+    test::DialogTestTree tree("/tree");
+    const auto folder = tree.dir(tree.root, "folder");
+    const auto file = tree.file(folder, "linked", 1);
+    const auto mount = tree.dir(tree.root, "backup");
+    tree.entries[mount].type = EntryType::MountPoint;
+    tree.entries[file].hardLinks = 2;
+    // Read as a child, this inode number would lead to the unrelated mount point.
+    tree.entries[file].setInode(~uint64_t{mount.value});
+    REQUIRE(tree.entries[file].firstChild == mount);
+    RemovalBatch batch{tree.entries, tree.names, tree.root, kNoEntry, true, false, {folder}};
+    batch.prepare({});
+    CHECK(batch.targets == std::vector{folder});
+    CHECK(batch.skipped == 0);
+}
+
 TEST_CASE("Removal checks main-window folders and special files before Trash or permanent deletion") {
     for (bool permanent : {false, true}) {
         QTemporaryDir root;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -29,6 +30,8 @@ enum class ScanProblem : uint8_t {
     ReadFailed = 3,
     Truncated = 4,
     NotScanned = 5,
+    ImportedError = 6, // a loaded scan file reported an error without a reason
+    Excluded = 7,      // a loaded scan file left this entry out
 };
 
 // Reference to a DirEntry in the DirEntryStore, packed as pageId << kIndexBits | index.
@@ -65,8 +68,8 @@ struct DirEntry {
     static constexpr uint8_t kScanProblemMask = 0x07u << kScanProblemShift; // 3-bit ScanProblem value.
 
     uint64_t allocatedSize = 0; // layout + sort key
-    EntryRef firstChild;        // always invalid for non-directories
-    uint32_t childCount = 0;    // number of direct children; always 0 for non-directories
+    EntryRef firstChild;        // directories only; regular files keep half of inode() here, so check isDir() first
+    uint32_t childCount = 0;    // number of direct children; directories only, like firstChild
     EntryRef nextSibling;
     EntryType type = EntryType::File;
     uint8_t flags = 0;
@@ -99,13 +102,25 @@ struct DirEntry {
     bool isMountPoint() const { return type == EntryType::MountPoint; }
     bool isMountBoundary() const { return isMountPoint() || (flags & kContinuedMountFlag) != 0; }
     bool isFile() const { return type == EntryType::File; }
+    bool hasChildren() const { return isDir() && firstChild.valid(); }
+    // Regular files only: stx_ino, split over the two child fields. 0 when it is unknown. The low half is
+    // inverted so that 0 is also the default state, with an invalid firstChild.
+    uint64_t inode() const {
+        assert(isFile());
+        return uint64_t{childCount} << 32 | static_cast<uint32_t>(~firstChild.value);
+    }
+    void setInode(uint64_t ino) {
+        assert(isFile());
+        firstChild.value = ~static_cast<uint32_t>(ino);
+        childCount = static_cast<uint32_t>(ino >> 32);
+    }
     ScanProblem scanProblem() const { return static_cast<ScanProblem>((flags & kScanProblemMask) >> kScanProblemShift); }
     void setScanProblem(ScanProblem problem) {
         flags = static_cast<uint8_t>((flags & ~kScanProblemMask) | (static_cast<uint8_t>(problem) << kScanProblemShift));
     }
     bool hasDirectProblem() const { return scanProblem() != ScanProblem::None; }
     bool hasIncompleteTotal() const { return hasDirectProblem() || (flags & kIncompleteSubtreeFlag) != 0; }
-    bool hasUnknownSize() const { return hasDirectProblem() && childCount == 0; }
+    bool hasUnknownSize() const { return hasDirectProblem() && (!isDir() || childCount == 0); }
     bool inCacheSubtree() const { return (flags & kCacheSubtreeFlag) != 0; }
     uint32_t modifiedMinutes() const { return packedModifiedMinutes; }
     void setCacheSubtree(bool enabled) {

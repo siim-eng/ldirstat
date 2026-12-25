@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <dirent.h>
@@ -186,7 +187,9 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     assert(workerCount > 0);
     resetRuntimeState();
 
-    clearProblems();
+    clearResults();
+    const int64_t startedAt =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     struct stat rootSt{};
     rootError_ = checkRoot(rootPath.c_str(), rootSt);
     if (rootError_ != 0) return kNoEntry;
@@ -210,11 +213,20 @@ EntryRef Scanner::scan(const std::string &rootPath, int workerCount) {
     runScanWorkers(rootRef, workerCount, {entryCursor}, {nameCursor});
 
     if (rootError_ != 0) return kNoEntry;
-    if (!stopped())
+    if (!stopped()) {
         publishedProblems_ = std::move(pendingProblems_);
-    else
+        devices_.emplace_back(rootRef, rootDev_);
+        startedAt_ = startedAt;
+    } else {
         pendingProblems_ = {};
+    }
     return rootRef;
+}
+
+void Scanner::clearResults() {
+    publishedProblems_ = {};
+    devices_.clear();
+    startedAt_ = 0;
 }
 
 bool Scanner::continueScan(EntryRef root, int workerCount) {
@@ -265,6 +277,7 @@ void Scanner::commitContinueScan(EntryRef root) {
     rootEntry.type = EntryType::Directory;
     rootEntry.flags |= DirEntry::kContinuedMountFlag;
     publishedProblems_.merge(std::move(pendingProblems_));
+    devices_.emplace_back(root, rootDev_);
 
     EntryRef ancestor = rootEntry.parent;
     while (ancestor.valid()) {
@@ -456,6 +469,7 @@ void fillChild(DirEntry &entry, const scanio::linux_dirent64 &item, const EntryS
     if (entry.isDir()) {
         entry.setCacheSubtree(cacheSubtree || isCachePathComponent(item.d_name, entry.name.length));
     } else if (entry.isFile()) {
+        entry.setInode(st.ino);
         if (st.nlink > 1) entry.allocatedSize /= st.nlink;
         FileType type = FileCategorizer::categorize(std::string_view(item.d_name, entry.name.length));
         if (type == FileType::Unknown && isExecutableByMode(st.mode)) type = FileType::Executable;
@@ -490,17 +504,18 @@ void Scanner::scanDir(EntryRef dirRef, WorkerCtx &ctx) {
     }
 
     // Opening can automount another filesystem, such as a ZFS snapshot, after lookupChild() saw the parent's device.
-    if (dirRef != scanRoot_) {
-        struct stat opened{};
-        const int error = retryInterrupted([&] { return scanio::statDirectory(fd, opened); }) < 0 ? errno : 0;
-        if (error != 0 || opened.st_dev != rootDev_) {
-            if (error != 0)
-                ctx.problems.direct.record(dir, dirRef, ScanProblem::OpenFailed, error);
-            else
-                markMountPoint(dir);
-            close(fd);
-            return;
-        }
+    struct stat opened{};
+    int openError = retryInterrupted([&] { return scanio::statDirectory(fd, opened); }) < 0 ? errno : 0;
+    const bool otherDevice = openError == 0 && opened.st_dev != rootDev_;
+    // The root was mounted over or unmounted since checkRoot(), so its recorded device and attributes are wrong.
+    if (otherDevice && dirRef == scanRoot_) openError = ESTALE;
+    if (openError != 0 || otherDevice) {
+        if (openError != 0)
+            ctx.problems.direct.record(dir, dirRef, ScanProblem::OpenFailed, openError);
+        else
+            markMountPoint(dir);
+        close(fd);
+        return;
     }
 
     EntryRef *next = &dir.firstChild;

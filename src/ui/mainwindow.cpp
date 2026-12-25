@@ -774,7 +774,7 @@ void MainWindow::clearScanData() {
     mountInfos_.clear();
     mountSpaceBar_->setMount(nullptr);
     fileListHub_->closeAll();
-    scanner_.clearProblems();
+    scanner_.clearResults();
     entryStore_.clear();
     nameStore_.clear();
 }

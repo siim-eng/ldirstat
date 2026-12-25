@@ -48,10 +48,11 @@ void HeaderTreeMap::build(const DirEntryStore &store, EntryRef focus, const Head
     if (!focus.valid() || options.width <= 0.0f || options.height <= 0.0f) return;
 
     const DirEntry &focusEntry = store[focus];
-    const uint64_t focusSize = focusEntry.firstChild.valid() ? childrenLayoutSize(store, focusEntry) : layoutSizeOf(focusEntry);
+    const uint64_t focusSize = focusEntry.hasChildren() ? childrenLayoutSize(store, focusEntry) : layoutSizeOf(focusEntry);
     if (focusSize == 0) return;
 
-    nodes_.reserve(std::max<size_t>(kMinReservedNodes, static_cast<size_t>(focusEntry.childCount) * 2 + 1));
+    const size_t childCount = focusEntry.isDir() ? focusEntry.childCount : 0;
+    nodes_.reserve(std::max(kMinReservedNodes, childCount * 2 + 1));
 
     uint32_t unusedSibling = kNoNode;
     appendNode(store, options, kNoNode, unusedSibling, focus, TreeMapRect{0.0f, 0.0f, options.width, options.height});
@@ -75,7 +76,7 @@ void HeaderTreeMap::appendNode(const DirEntryStore &store,
     node.ref = ref;
     node.depth = parentIndex == kNoNode ? 0 : static_cast<uint16_t>(nodes_[parentIndex].depth + 1);
 
-    const bool hasChildren = entry.firstChild.valid();
+    const bool hasChildren = entry.hasChildren();
     if (entry.isDir() && fitsHeader(rect, options)) {
         node.headerRect = TreeMapRect{rect.x, rect.y, rect.width, options.headerHeight};
         node.frame = HeaderTreeMapFrame::HeaderOnly;
