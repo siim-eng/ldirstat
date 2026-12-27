@@ -14,6 +14,7 @@
 #include "fileremoval.h"
 #include "filesystem.h"
 #include "namestore.h"
+#include "scaninfo.h"
 #include "scanner.h"
 #include "themecolors.h"
 
@@ -48,6 +49,7 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
     friend class MainWindowBuilder;
     friend struct MountSpaceTest;
+    friend struct OperationTest;
 
 public:
     explicit MainWindow(QWidget *parent = nullptr, bool loadWelcome = true);
@@ -60,13 +62,9 @@ protected:
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
-signals:
-    void scanComplete(EntryRef root, MountInfo mount);
-
 private slots:
     void onOverview();
     void onRescan();
-    void onScanFinished(EntryRef root, MountInfo mount);
     void onDirSelected(EntryRef ref);
     void onEntrySelected(EntryRef ref);
     void onGraphEntrySelected(EntryRef ref);
@@ -94,11 +92,34 @@ private slots:
     void showFileListEntry(EntryRef ref);
 
 private:
-    enum class ScanMode : uint8_t {
-        FullRootScan,
-        ContinueMountPoint,
+    // Only one of these can run at a time. A mount passes on to the scan that follows it without a gap, and a
+    // removal lasts from the check of the selection through its confirmation to the updated tree.
+    enum class Operation : uint8_t {
+        None,
+        Scan,
+        ContinueScan,
+        Mount,
+        Removal,
+        Save,
+        Load,
+    };
+    // Identifies the operation and the scan that a delayed callback belongs to.
+    struct OperationTag {
+        uint64_t operation = 0;
+        uint64_t document = 0;
     };
 
+    bool operationActive() const { return activeOp_ != Operation::None; }
+    void beginOperation(Operation operation);
+    void endOperation();
+    OperationTag operationTag() const { return {opGeneration_, scanInfo_.documentGeneration}; }
+    // Every delayed callback must check this before it touches the UI or an EntryRef.
+    bool isCurrent(OperationTag tag) const;
+    // Whether an action may open, copy, remove or scan the files behind the entries. The entry handlers check
+    // this themselves, because a disabled action does not cover every way to reach them.
+    bool canModifyLiveFiles() const;
+
+    void onScanFinished(OperationTag tag, EntryRef root, MountInfo mount);
     void refreshWelcomeScreen();
     void clampFrameIfNeeded();
     void setMountInProgress(bool inProgress, const QString &status = {});
@@ -110,11 +131,12 @@ private:
     void setCurrentEntry(EntryRef ref);
     void openEntry(EntryRef ref);
     void openEntryTerminal(EntryRef ref);
+    void showEntriesInFileManager(const std::vector<EntryRef> &refs);
     void copyEntries(const std::vector<EntryRef> &refs);
     void copyEntryPaths(const std::vector<EntryRef> &refs);
     void syncGraphHighlight();
     void syncGraphSelection();
-    void updateEntryActions();
+    void updateActions();
     void updateBreadcrumbPath();
     EntryRef breadcrumbDirectory() const;
     const MountInfo *mountInfoFor(EntryRef directory) const;
@@ -143,6 +165,7 @@ private:
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToEntry(EntryRef ref);
     bool canListFiles(EntryRef dir) const;
+    void findFilesIn(EntryRef ref);
     void openFileList(EntryRef ref,
                       TypeFilter initialTypeFilter = TypeFilter::none(),
                       std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
@@ -156,7 +179,6 @@ private:
     QThread *scanThread_ = nullptr;
     QProcess *mountProcess_ = nullptr;
     QString lastScanPath_;
-    ScanMode activeScanMode_ = ScanMode::FullRootScan;
     EntryRef pendingContinueMount_ = kNoEntry;
 
     // Core state.
@@ -166,6 +188,10 @@ private:
     DirEntryStore entryStore_;
     NameStore nameStore_;
     Scanner scanner_;
+    ScanInfo scanInfo_;
+
+    Operation activeOp_ = Operation::None;
+    uint64_t opGeneration_ = 0;
 
     EntryRef currentRoot_ = kNoEntry;
     EntryRef currentEntry_ = kNoEntry;

@@ -128,7 +128,7 @@ TEST_CASE("ModifiedTimeHistogramDialog enables per-row Find Files buttons, stays
     CHECK(requested[1] == ModifiedTimeRange{expectedBins[23].startMinutes, expectedBins[23].endMinutes});
 
     // Open FileListWindow with the chosen bucket range and verify exact count and byte total parity with bin 0.
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root, TypeFilter::none(), requested[0]);
     FileListWindow *window = findOpenFileListWindow();
     REQUIRE(window != nullptr);
@@ -222,7 +222,7 @@ TEST_CASE("FileListHub returns focus to histogram and stops its slider timer on 
 
     tree.entries[tree.root].flags = DirEntry::kIncompleteSubtreeFlag;
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
 
     QPointer<ModifiedTimeHistogramDialog> dialog = new ModifiedTimeHistogramDialog(tree.entries, tree.names, tree.root, colors);
     hub.trackWindow(dialog);

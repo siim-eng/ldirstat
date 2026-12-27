@@ -4,6 +4,7 @@
 #include "direntrystore.h"
 #include "filesystem.h"
 #include "namestore.h"
+#include "scaninfo.h"
 
 #include <QStringList>
 
@@ -29,10 +30,11 @@ struct DuplicateCheck {
 };
 
 // Frozen, distinct targets in display order. Only refs are retained for the whole
-// batch. The stores are read-only from preparation through the worker join.
+// batch. The stores and the scan info are read-only from preparation through the worker join.
 struct RemovalBatch {
     const DirEntryStore &entries;
     const NameStore &names;
+    const ScanInfo &scan; // the current scan of the owner, not a copy
     EntryRef scanRoot;
     EntryRef fileRoot; // Find Files scope. Invalid for main-window selections, which may include directories.
     bool permanent = false;
@@ -49,10 +51,12 @@ struct RemovalBatch {
     QStringList failures;
     QString error;
     std::atomic<int> processed{0};
+    uint64_t preparedGeneration = 0; // of the scan, set only when prepare() has checked every target
 
     QString title() const;
     void prepare(const std::stop_token &stop, std::span<const std::pair<EntryRef, MountInfo>> mountInfos = {});
     using Trash = std::function<bool(const QString &)>;
+    // Refuses a batch that was not completely prepared for the current scan, and any saved scan.
     void run(const std::stop_token &stop, const Trash &trash);
     QString report() const;
 };

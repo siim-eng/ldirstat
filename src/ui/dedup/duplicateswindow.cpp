@@ -135,11 +135,11 @@ DuplicatesWindow::DuplicatesWindow(FileListHub &hub, EntryRef root, std::vector<
     }
     layout->addLayout(footer);
 
-    search_ = new DuplicateSearch(hub_.entries(), hub_.names(), this);
+    search_ = new DuplicateSearch(hub_.entries(), hub_.names(), hub_.scan(), this);
     connect(search_, &DuplicateSearch::progress, this, &DuplicatesWindow::showProgress);
     connect(search_, &DuplicateSearch::finished, this, &DuplicatesWindow::showResult);
     connect(startButton_, &QPushButton::clicked, this, &DuplicatesWindow::toggleSearch);
-    connect(&hub_, &FileListHub::removalBusyChanged, this, &DuplicatesWindow::updateActions);
+    connect(&hub_, &FileListHub::operationActiveChanged, this, &DuplicatesWindow::updateActions);
     connect(model_, &DuplicatesModel::ticksChanged, this, [this] {
         tree_->viewport()->update();
         updateActions();
@@ -238,7 +238,8 @@ void DuplicatesWindow::buildFileActions() {
         warning->open();
     };
     connect(showInFileManagerAction_, &QAction::triggered, this, [this, withPath] {
-        withPath([this](const QStringList &paths) { showInFileManager(this, paths); });
+        if (!hub_.canModifyLiveFiles()) return;
+        withPath([this](const QStringList &paths) { showInFileManager(this, hub_.scan(), paths); });
     });
     connect(copyPathAction_, &QAction::triggered, this, [withPath] { withPath(copyPathsToClipboard); });
     connect(trashAction_, &QAction::triggered, this, [this] { requestRemoval(false); });
@@ -267,6 +268,7 @@ void DuplicatesWindow::toggleSearch() {
         statusLabel_->setText(tr("Stopping…"));
         return;
     }
+    if (!hub_.canModifyLiveFiles()) return;
     minimumSize_->commitText();
     AppSettings settings;
     settings.setValue(settingskeys::kDuplicatesMinimumSize, QVariant::fromValue<qulonglong>(minimumSize_->value()));
@@ -344,26 +346,27 @@ void DuplicatesWindow::updateStatus() {
 void DuplicatesWindow::updateActions() {
     const bool running = search_->running();
     startButton_->setText(running ? tr("Stop") : tr("Start"));
-    startButton_->setEnabled(running ? !stopping_ : !hub_.removalBusy());
-    model_->setTicksLocked(hub_.removalBusy());
+    startButton_->setEnabled(running ? !stopping_ : hub_.canModifyLiveFiles());
+    model_->setTicksLocked(hub_.operationActive());
     minimumSize_->setEnabled(!running);
     verifyCheck_->setEnabled(!running);
-    selectButton_->setEnabled(!running && !hub_.removalBusy() && !model_->result().groups.empty());
+    selectButton_->setEnabled(!running && !hub_.operationActive() && !model_->result().groups.empty());
 
     const size_t count = model_->tickedCount();
     tickedLabel_->setText(
         count ? tr("%1 ticked · frees up to %2").arg(QLocale().toString(count), formatSizePrecise(model_->tickedBytes()))
               : QString());
     const bool file = currentFile().valid();
-    for (QAction *action : {showAction_, showInFileManagerAction_, copyPathAction_})
+    for (QAction *action : {showAction_, copyPathAction_})
         action->setEnabled(file);
-    const bool removable = count > 0 && !running && !hub_.removalBusy();
+    showInFileManagerAction_->setEnabled(file && hub_.canModifyLiveFiles());
+    const bool removable = count > 0 && !running && hub_.canModifyLiveFiles();
     trashAction_->setEnabled(removable);
     deleteAction_->setEnabled(removable);
 }
 
 void DuplicatesWindow::requestRemoval(bool permanent) {
-    if (model_->tickedCount() == 0 || search_->running() || hub_.removalBusy()) return;
+    if (model_->tickedCount() == 0 || search_->running() || !hub_.canModifyLiveFiles()) return;
     emit removalRequested(model_->tickedFiles(), model_->removalChecks(), permanent);
 }
 
@@ -411,7 +414,7 @@ EntryRef DuplicatesWindow::folderAt(const QString &path) const {
 
 void DuplicatesWindow::tickFolder(const QString &path) {
     // A search or removal can have started while the folder dialog was open.
-    if (search_->running() || hub_.removalBusy()) return;
+    if (search_->running() || hub_.operationActive()) return;
     const EntryRef folder = folderAt(path);
     QString message;
     if (!folder.valid()) {

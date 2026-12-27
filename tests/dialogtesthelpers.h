@@ -7,6 +7,7 @@
 #include "filelist/filelistwindow.h"
 #include "namestore.h"
 #include "scanerrors.h"
+#include "scaninfo.h"
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -25,6 +26,7 @@ namespace ldirstat::test {
 struct DialogTestTree {
     DirEntryStore entries;
     NameStore names;
+    ScanInfo scan;
     DirEntryStore::AppendCursor entryCursor;
     NameStore::AppendCursor nameCursor;
     std::unordered_map<uint32_t, EntryRef> lastChild;
@@ -34,6 +36,7 @@ struct DialogTestTree {
         entryCursor = entries.allocateAppendCursor();
         nameCursor = names.allocateAppendCursor();
         root = add(kNoEntry, rootName, EntryType::Directory);
+        scan.replace(ScanInfo::Origin::Live);
     }
 
     EntryRef add(EntryRef parent, std::string_view name, EntryType type) {

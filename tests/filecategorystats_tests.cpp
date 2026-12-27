@@ -241,7 +241,7 @@ TEST_CASE("FileListHub tracks stats windows, returns to opener on close, and clo
     SampleTree tree;
     tree.entries[tree.root].flags = DirEntry::kIncompleteSubtreeFlag;
     const ThemeColors colors = ThemeColors::fromPalette(QApplication::palette());
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
 
     QPointer<FileCategoryStatsDialog> dialog = new FileCategoryStatsDialog(tree.entries, tree.names, tree.root, colors);
     hub.trackWindow(dialog);
@@ -297,7 +297,7 @@ TEST_CASE("FileListHub tracks stats windows, returns to opener on close, and clo
 
 TEST_CASE("FileListHub::openWindow applies an initial TypeFilter on cold and warm indexes") {
     SampleTree tree;
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
 
     // Cold index: category filter (Video -> master.mp4 and take.mkv, excluding cover.png and link.mp4).
     hub.openWindow(tree.root, tree.root, TypeFilter::byCategory(FileCategory::Video));

@@ -255,7 +255,7 @@ void DirListColumn::rebuildVisibleRows() {
 }
 
 void DirListColumn::applyFilter() {
-    // A delayed filter can fire after a rescan has started replacing the stores.
+    // A delayed filter can fire while a continued scan is changing the stores.
     if (!isEnabled()) return;
     const EntryRef previousFocus = focusedRef();
     appliedFilterUtf8_ = filterEdit_->text().toUtf8();

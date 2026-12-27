@@ -306,7 +306,7 @@ if(BUILD_TESTING)
     target_link_libraries(scanerrorui_tests PRIVATE ldirstat_ui)
     add_test(NAME scanerrorui_tests COMMAND scanerrorui_tests)
 
-    add_executable(savedscanui_tests tests/savedscanui_tests.cpp)
+    add_executable(savedscanui_tests tests/savedscanui_tests.cpp tests/fileurlrecorder.h)
     target_include_directories(savedscanui_tests PRIVATE third_party)
     target_link_libraries(savedscanui_tests PRIVATE ldirstat_ui Qt6::Test)
     add_test(NAME savedscanui_tests COMMAND savedscanui_tests)

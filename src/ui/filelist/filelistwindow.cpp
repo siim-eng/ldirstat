@@ -288,7 +288,7 @@ FileListWindow::FileListWindow(FileListHub *hub,
 
 void FileListWindow::attachToHub(FileListHub *hub) {
     hub_ = hub;
-    connect(hub_, &FileListHub::removalBusyChanged, this, &FileListWindow::updateActions);
+    connect(hub_, &FileListHub::operationActiveChanged, this, &FileListWindow::updateActions);
     const bool incomplete = hub_->entries()[root_].hasIncompleteTotal();
     coverageLabel_->setText(incomplete ? coverageWarning() : QString());
     coverageLabel_->setVisible(incomplete);
@@ -320,7 +320,7 @@ bool FileListWindow::eventFilter(QObject *watched, QEvent *event) {
     if (watched == rootLabel_ && event->type() == QEvent::Resize) updateRootLabel();
     if (table_ && watched == table_->viewport() && event->type() == QEvent::Resize) resizeNameAndFolderColumns();
     // When Copy is disabled QTableView would still copy the current cell as text.
-    if (watched == table_ && event->type() == QEvent::KeyPress && !selection_->count()
+    if (watched == table_ && event->type() == QEvent::KeyPress && !copyAction_->isEnabled()
         && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy))
         return true;
     return QWidget::eventFilter(watched, event);
@@ -412,8 +412,12 @@ void FileListWindow::buildActions(QToolButton *button) {
     connect(invertAction_, &QAction::triggered, selection_, &FileListSelection::invert);
     connect(clearAction_, &QAction::triggered, selection_, &QItemSelectionModel::clearSelection);
     connect(showAction_, &QAction::triggered, this, [this] { showInMainWindow(fileAt(table_->currentIndex().row())); });
-    connect(showInFileManagerAction_, &QAction::triggered, this, [this] { showInFileManager(this, selectedPaths()); });
-    connect(copyAction_, &QAction::triggered, this, [this] { copyFilesToClipboard(selectedPaths()); });
+    connect(showInFileManagerAction_, &QAction::triggered, this, [this] {
+        if (canModifyLiveFiles()) showInFileManager(this, hub_->scan(), selectedPaths());
+    });
+    connect(copyAction_, &QAction::triggered, this, [this] {
+        if (canModifyLiveFiles()) copyFilesToClipboard(selectedPaths());
+    });
     connect(copyPathAction_, &QAction::triggered, this, [this] { copyPathsToClipboard(selectedPaths()); });
     connect(selection_, &QItemSelectionModel::selectionChanged, this, &FileListWindow::updateActions);
     connect(selection_, &QItemSelectionModel::currentRowChanged, this, &FileListWindow::updateActions);
@@ -421,9 +425,13 @@ void FileListWindow::buildActions(QToolButton *button) {
     updateActions();
 }
 
+bool FileListWindow::canModifyLiveFiles() const {
+    return hub_ && hub_->canModifyLiveFiles();
+}
+
 bool FileListWindow::canRemove() const {
     // After a query error the list can contain files that the dropped words would exclude.
-    return hub_ && published_ && !debounceTimer_->isActive() && diagnosticLabel_->text().isEmpty() && !hub_->removalBusy()
+    return canModifyLiveFiles() && published_ && !debounceTimer_->isActive() && diagnosticLabel_->text().isEmpty()
            && selection_->count() > 0;
 }
 
@@ -434,8 +442,10 @@ void FileListWindow::updateActions() {
     selectAllAction_->setEnabled(model_->rowCount() > 0);
     invertAction_->setEnabled(model_->rowCount() > 0);
     showAction_->setEnabled(count && fileAt(selection_->currentIndex().row()).valid());
-    for (QAction *action : {clearAction_, showInFileManagerAction_, copyAction_, copyPathAction_})
+    for (QAction *action : {clearAction_, copyPathAction_})
         action->setEnabled(count > 0);
+    for (QAction *action : {showInFileManagerAction_, copyAction_})
+        action->setEnabled(count > 0 && canModifyLiveFiles());
     trashAction_->setEnabled(canRemove());
     deleteAction_->setEnabled(canRemove());
     copyPathAction_->setText(count > 1 ? tr("Copy Paths") : tr("Copy Path"));

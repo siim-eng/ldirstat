@@ -160,6 +160,12 @@ void DirListView::setRoot(const DirEntryStore &store, const NameStore &names, En
     updateActiveColumnState();
 }
 
+void DirListView::clear() {
+    truncateColumnsAfter(-1);
+    store_ = nullptr;
+    names_ = nullptr;
+}
+
 void DirListView::selectEntry(EntryRef ref) {
     if (!store_ || !ref.valid()) return;
 

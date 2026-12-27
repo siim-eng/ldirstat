@@ -330,11 +330,11 @@ void MainWindowBuilder::connectGraphTypeSignals(MainWindow *w, const GraphTypeAc
 void MainWindowBuilder::connectVisibilitySignals(MainWindow *w) {
     QObject::connect(w->viewStack_, &QStackedWidget::currentChanged, w, [w](int) {
         updateGraphControlsVisibility(w);
-        w->updateEntryActions();
+        w->updateActions();
     });
     QObject::connect(w->flameStack_, &QStackedWidget::currentChanged, w, [w](int) {
         updateGraphControlsVisibility(w);
-        w->updateEntryActions();
+        w->updateActions();
     });
 }
 

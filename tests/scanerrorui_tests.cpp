@@ -44,7 +44,7 @@ TEST_CASE("unknown metadata, zero bytes and partial totals stay distinct in tool
     CHECK(entryTooltip(tree.entries, tree.names, empty).contains("Size on disk: 0 B"));
     CHECK(entryTooltip(tree.entries, tree.names, missing).contains("Size on disk: ?"));
 
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -91,7 +91,7 @@ TEST_CASE("scan error details reopen after dismissal, navigate to exact rows and
     ScanProblems problems;
     problems.record(tree.entries[dir], dir, ScanProblem::OpenFailed, EACCES);
     problems.record(tree.entries[file], file, ScanProblem::StatFailed, EIO);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     std::vector<EntryRef> shown;
     QObject::connect(&hub, &FileListHub::showEntryRequested, [&](EntryRef ref) { shown.push_back(ref); });
     ScanErrorBar bar(hub, problems, nullptr);
@@ -172,7 +172,7 @@ TEST_CASE("a loaded scan shows its saved reasons or says that they were not save
     // The hub and the bar keep their references while the stores get the loaded tree.
     test::DialogTestTree tree("/old");
     Scanner scanner(tree.entries, tree.names);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     ScanErrorBar bar(hub, scanner.problems(), nullptr);
     bar.refresh();
     REQUIRE_FALSE(bar.action()->isVisible());

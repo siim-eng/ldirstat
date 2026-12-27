@@ -16,6 +16,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QDBusConnection>
+#include <QDBusPendingCallWatcher>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
@@ -32,10 +33,10 @@
 #include <QScrollBar>
 #include <QTableView>
 #include <QTemporaryDir>
+#include <QTest>
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
-#include <QtTest/qtestmouse.h>
 
 #include <sys/stat.h>
 
@@ -292,6 +293,67 @@ TEST_CASE("Show in File Manager falls back to opening the containing directory o
     CHECK(opened.urls == QList<QUrl>{QUrl::fromLocalFile(root.path())});
 }
 
+// Only a connected bus without a file manager replies later, with an error.
+TEST_CASE("Show in File Manager opens nothing if another scan starts before the reply"
+          * doctest::skip(!qEnvironmentVariableIsSet("LDIRSTAT_TEST_REAL_BUS"))) {
+    REQUIRE(QDBusConnection::sessionBus().isConnected());
+    QTemporaryDir root;
+    REQUIRE(root.isValid());
+    REQUIRE(QDir(root.path()).mkdir("folder"));
+    MainWindow window;
+    window.show();
+    auto *view = window.findChild<DirListView *>();
+    window.scanDirectory(root.path());
+    waitUntil([&] { return view->isEnabled(); });
+    view->setFocus();
+    press(*view, Qt::Key_Home);
+
+    const test::FileUrlRecorder opened;
+    press(*view, Qt::Key_O, Qt::ControlModifier | Qt::ShiftModifier);
+    REQUIRE(window.findChild<QDBusPendingCallWatcher *>());
+    window.scanDirectory(root.path());
+    waitUntil([&] { return view->isEnabled() && !window.findChild<QDBusPendingCallWatcher *>(); });
+    CHECK(opened.urls.isEmpty());
+}
+
+TEST_CASE("a failed rescan drops a filter that was still pending") {
+    QTemporaryDir root;
+    REQUIRE(root.isValid());
+    REQUIRE(QDir(root.path()).mkpath("scan/child/nested"));
+    MainWindow window;
+    window.show();
+    auto *view = window.findChild<DirListView *>();
+    window.scanDirectory(root.filePath("scan"));
+    waitUntil([&] { return view->isEnabled(); });
+    REQUIRE(QDir(root.filePath("scan")).removeRecursively());
+
+    auto *filter = view->findChild<QLineEdit *>();
+    REQUIRE(filter);
+    REQUIRE(QTest::qWaitForWindowActive(&window));
+    filter->setFocus();
+    QElapsedTimer typed;
+    typed.start();
+    QTest::keyClick(filter, Qt::Key_C);
+    bool failed = false;
+    QTimer closeWarning;
+    QObject::connect(&closeWarning, &QTimer::timeout, &window, [&] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        if (!box || typed.elapsed() < 400) return; // the filter is applied 250 ms after the last key
+        failed = box->windowTitle() == "Scan Failed";
+        box->close();
+    });
+    closeWarning.start(10);
+    QTest::keyClick(window.windowHandle(), Qt::Key_F5);     // the rescan deletes the filter field
+    CHECK(view->findChildren<DirListColumn *>().isEmpty()); // before the stores were cleared
+    waitUntil([&] { return failed; });
+    CHECK(view->selectedEntries().empty());
+
+    // The empty list accepts another scan.
+    window.scanDirectory(root.path());
+    waitUntil([&] { return view->isEnabled(); });
+    CHECK(view->findChildren<DirListColumn *>().size() == 1);
+}
+
 TEST_CASE("main window Copy copies files as MIME data and Copy Path copies paths with shortcuts") {
     QTemporaryDir root;
     REQUIRE(root.isValid());
@@ -405,7 +467,7 @@ TEST_CASE("Find Files supports copying and showing a result in the file manager 
     const auto sub = tree.dir(tree.root, "sub");
     tree.file(sub, "hello world.txt", 4096);
 
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -475,7 +537,7 @@ TEST_CASE("Find Files actions process selected paths once in result order across
     auto second = tree.file(tree.root, "two", 10);
     tree.entries[first].hardLinks = tree.entries[second].hardLinks = 2;
     tree.entries[tree.file(tree.root, "unknown", 0)].setScanProblem(ScanProblem::StatFailed);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     std::vector<EntryRef> shown;
     QObject::connect(&hub, &FileListHub::showEntryRequested, [&](EntryRef ref) { shown.push_back(ref); });
     hub.openWindow(tree.root, tree.root);
@@ -538,7 +600,7 @@ TEST_CASE("Find Files rejects an entire copy if decoding a path would point to a
     test::DialogTestTree tree("/tree");
     tree.file(tree.root, "a�", 2);
     tree.file(tree.root, "a\xff", 1);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -560,7 +622,7 @@ TEST_CASE("Find Files keeps the Best matches strip in sync through ranges, drag,
     tree.file(tree.root, "build.txt", 2);
     tree.file(tree.root, "build.log", 3);
     tree.file(tree.root, "other", 4);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -642,7 +704,7 @@ TEST_CASE("Find Files keeps the Best matches strip in sync through ranges, drag,
 
 TEST_CASE("Find Files reports a worker job that throws instead of ending the app") {
     test::DialogTestTree tree("/tree");
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     bool finished = false;
     hub.runJob(&hub, [] { throw std::bad_alloc(); }, [&] { finished = true; });
     waitUntil([&] { return finished; });
@@ -654,7 +716,7 @@ TEST_CASE("Find Files inverts a selection that a sort split into separate blocks
     const std::vector<int> sizes{5, 12, 1, 9, 3, 11, 7, 2, 10, 4, 8, 6};
     for (size_t i = 0; i < sizes.size(); ++i)
         tree.file(tree.root, "f" + std::to_string(10 + i), sizes[i]);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -715,7 +777,7 @@ TEST_CASE("Find Files keeps the scrollbar in place when sorting with no selectio
     test::DialogTestTree tree("/tree");
     for (int i = 0; i < 100; ++i)
         tree.file(tree.root, "row" + std::to_string(i), i);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -750,7 +812,7 @@ TEST_CASE("Find Files preserves the current file, selection and scroll anchor on
     const auto root = tree.dir(tree.root, "sub");
     for (int i = 0; i < 100; ++i)
         tree.file(root, "row" + std::to_string(i), i);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -822,7 +884,7 @@ TEST_CASE("Find Files clears the filter highlight and selection when Delete clea
     tree.file(tree.root, "clip.mp4", 10, 100);
     tree.file(tree.root, "note.txt", 5, 100);
     tree.file(tree.root, "old.txt", 1, 50);
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root, TypeFilter::byCategory(FileCategory::Video), ModifiedTimeRange{90, 110});
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);
@@ -917,7 +979,7 @@ TEST_CASE("Removal preview skips special, unreadable and ambiguous paths and che
     const auto c = tree.file(sub, "unreadable", 2);
     tree.entries[c].setScanProblem(ScanProblem::StatFailed);
     const auto d = tree.file(sub, "a\xff", 3);
-    RemovalBatch batch{tree.entries, tree.names, tree.root, sub, false, true, {a, b, c, d}};
+    RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, sub, false, true, {a, b, c, d}};
     batch.prepare({});
     CHECK(batch.targets == std::vector{a});
     CHECK(batch.skipped == 3);
@@ -927,11 +989,11 @@ TEST_CASE("Removal preview skips special, unreadable and ambiguous paths and che
     CHECK(batch.prompt.contains("Unavailable metadata: 1"));
     CHECK(batch.prompt.contains("Paths that cannot be represented exactly: 1"));
     CHECK(batch.prompt.contains("/tree/sub/a%FF"));
-    RemovalBatch none{tree.entries, tree.names, tree.root, sub, true, false, {b, c, d}};
+    RemovalBatch none{tree.entries, tree.names, tree.scan, tree.root, sub, true, false, {b, c, d}};
     none.prepare({});
     CHECK(none.targets.empty());
     CHECK(none.prompt.contains("None of the 3"));
-    RemovalBatch outside{tree.entries, tree.names, tree.root, sub, true, false, {tree.file(tree.root, "outside", 1)}};
+    RemovalBatch outside{tree.entries, tree.names, tree.scan, tree.root, sub, true, false, {tree.file(tree.root, "outside", 1)}};
     outside.prepare({});
     CHECK_FALSE(outside.error.isEmpty());
 }
@@ -953,7 +1015,7 @@ TEST_CASE("Removal refuses redirected parents and replacement directories, unlin
     const auto file = tree.file(tree.root, "file", 4);
     const auto link = tree.file(tree.root, "link", 1, EntryType::Symlink);
     const auto missing = tree.file(tree.root, "missing", 1);
-    RemovalBatch batch{tree.entries, tree.names, tree.root, tree.root, true, true, {redirect, file, link, missing}};
+    RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, tree.root, true, true, {redirect, file, link, missing}};
     batch.prepare({});
     REQUIRE(dir.rename("real/sub", "real/old"));
     REQUIRE(QFile::link(dir.filePath("other"), dir.filePath("real/sub")));
@@ -967,7 +1029,7 @@ TEST_CASE("Removal refuses redirected parents and replacement directories, unlin
     CHECK(dir.exists("real/file/child"));
     CHECK(dir.exists("other/keep"));
     CHECK_FALSE(dir.exists("real/link"));
-    RemovalBatch trash{tree.entries, tree.names, tree.root, sub, false, true, {redirect}};
+    RemovalBatch trash{tree.entries, tree.names, tree.scan, tree.root, sub, false, true, {redirect}};
     trash.prepare({});
     bool called = false;
     trash.run({}, [&](const QString &) {
@@ -988,12 +1050,12 @@ TEST_CASE("Removal excludes mount points and their containing folders from both 
     const auto mount = tree.dir(nested, "backup");
     tree.entries[mount].type = EntryType::MountPoint;
     for (bool permanent : {false, true}) {
-        RemovalBatch direct{tree.entries, tree.names, tree.root, kNoEntry, permanent, false, {mount}};
+        RemovalBatch direct{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, permanent, false, {mount}};
         direct.prepare({});
         CHECK(direct.targets.empty());
         CHECK(direct.skipped == 1);
         CHECK(direct.prompt.contains("mount point", Qt::CaseInsensitive));
-        RemovalBatch mixed{tree.entries, tree.names, tree.root, kNoEntry, permanent, false, {safe, folder}};
+        RemovalBatch mixed{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, permanent, false, {safe, folder}};
         mixed.prepare({});
         CHECK(mixed.targets == std::vector{safe});
         CHECK(mixed.skipped == 1);
@@ -1003,10 +1065,10 @@ TEST_CASE("Removal excludes mount points and their containing folders from both 
     tree.entries[mount].type = EntryType::Directory;
     tree.entries[mount].flags |= DirEntry::kContinuedMountFlag;
     const auto child = tree.file(mount, "inside", 1);
-    RemovalBatch continued{tree.entries, tree.names, tree.root, kNoEntry, true, false, {folder}};
+    RemovalBatch continued{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, true, false, {folder}};
     continued.prepare({});
     CHECK(continued.targets.empty());
-    RemovalBatch individual{tree.entries, tree.names, tree.root, mount, true, false, {child}};
+    RemovalBatch individual{tree.entries, tree.names, tree.scan, tree.root, mount, true, false, {child}};
     individual.prepare({});
     CHECK(individual.targets == std::vector{child});
 }
@@ -1021,7 +1083,7 @@ TEST_CASE("Removal of a folder never follows a file's inode number as a child") 
     // Read as a child, this inode number would lead to the unrelated mount point.
     tree.entries[file].setInode(~uint64_t{mount.value});
     REQUIRE(tree.entries[file].firstChild == mount);
-    RemovalBatch batch{tree.entries, tree.names, tree.root, kNoEntry, true, false, {folder}};
+    RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, true, false, {folder}};
     batch.prepare({});
     CHECK(batch.targets == std::vector{folder});
     CHECK(batch.skipped == 0);
@@ -1042,7 +1104,7 @@ TEST_CASE("Removal checks main-window folders and special files before Trash or 
         const auto folder = tree.dir(parent, "sub");
         const auto fifo = tree.add(tree.root, "pipe", EntryType::Other);
         tree.entries[fifo].mode = S_IFIFO | 0600;
-        RemovalBatch batch{tree.entries, tree.names, tree.root, kNoEntry, permanent, false, {folder, fifo}};
+        RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, permanent, false, {folder, fifo}};
         batch.prepare({});
         REQUIRE(batch.targets.size() == 2);
         REQUIRE(dir.rename("parent", "old"));
@@ -1080,7 +1142,7 @@ TEST_CASE("Removal deletes ordinary nested folders and FIFOs without traversing 
     const auto folder = tree.dir(parent, "selected");
     const auto fifo = tree.add(parent, "pipe", EntryType::Other);
     tree.entries[fifo].mode = S_IFIFO | 0600;
-    RemovalBatch batch{tree.entries, tree.names, tree.root, kNoEntry, true, false, {folder, fifo}};
+    RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, kNoEntry, true, false, {folder, fifo}};
     batch.prepare({});
     batch.run({}, {});
     CHECK(batch.removed == std::vector<EntryRef>{folder, fifo});
@@ -1098,7 +1160,7 @@ TEST_CASE("Removal reports failed Trash and stops between files without falling 
         writeFile(root.filePath(name));
         files.push_back(tree.file(tree.root, name, 4));
     }
-    RemovalBatch batch{tree.entries, tree.names, tree.root, tree.root, false, true, files};
+    RemovalBatch batch{tree.entries, tree.names, tree.scan, tree.root, tree.root, false, true, files};
     batch.prepare({});
     std::stop_source stop;
     batch.run(stop.get_token(), [&](const QString &path) {
@@ -1163,12 +1225,12 @@ TEST_CASE("Find Files removal guards pending actions, cancellation, competing sc
     CHECK(main.findChild<DirListView *>()->isEnabled());
     CHECK(window->isVisible());
     dialog->reject();
-    CHECK_FALSE(hub->removalBusy());
+    CHECK_FALSE(hub->operationActive());
     REQUIRE(permanent->isEnabled());
     permanent->trigger();
     confirmation(window);
     hub->closeAll();
-    CHECK_FALSE(hub->removalBusy());
+    CHECK_FALSE(hub->operationActive());
     CHECK(QFile::exists(root.filePath("<b>test")));
 }
 
@@ -1214,7 +1276,7 @@ TEST_CASE("Find Files removal refreshes the same search twice, preserves the mai
     auto *label = confirmation(window)->findChild<QLabel *>();
     CHECK(label->text().contains("Permanently delete 2 files?"));
     confirmDelete(window);
-    waitUntil([&] { return !hub->removalBusy() && window && window->isEnabled() && model->snapshot()->rows->size() == 1; });
+    waitUntil([&] { return !hub->operationActive() && window && window->isEnabled() && model->snapshot()->rows->size() == 1; });
     CHECK_FALSE((aux && aux->isVisible()));
     CHECK_FALSE(picker->hasCounts());
     CHECK_FALSE(table->selectionModel()->hasSelection());
@@ -1231,7 +1293,7 @@ TEST_CASE("Find Files removal refreshes the same search twice, preserves the mai
     control<QAction>(window, "Select All")->trigger();
     control<QAction>(window, "Delete Permanently…")->trigger();
     confirmDelete(window);
-    waitUntil([&] { return !hub->removalBusy() && window && window->isEnabled() && model->rowCount() == 0; });
+    waitUntil([&] { return !hub->operationActive() && window && window->isEnabled() && model->rowCount() == 0; });
     CHECK(modified->text() == "Last 7 days");
     CHECK(hub->entries()[scan].fileCount == 1);
     CHECK(view->selectedEntries() == selected);
@@ -1255,7 +1317,7 @@ TEST_CASE("Find Files removal reconciles only successes after a partial failure 
     confirmDelete(window);
     SUBCASE("close before the worker completion is delivered") {
         window->close();
-        waitUntil([&] { return !hub->removalBusy(); });
+        waitUntil([&] { return !hub->operationActive(); });
         CHECK_FALSE(test::findOpenFileListWindow());
         CHECK(main.findChild<QMessageBox *>());
     }
@@ -1263,11 +1325,11 @@ TEST_CASE("Find Files removal reconciles only successes after a partial failure 
         QPointer<QWidget> stop = control<QPushButton>(window, "Stop");
         delete window;
         CHECK_FALSE(stop);
-        waitUntil([&] { return !hub->removalBusy(); });
+        waitUntil([&] { return !hub->operationActive(); });
         CHECK(main.findChild<QMessageBox *>());
     }
     SUBCASE("show failures on the surviving origin") {
-        waitUntil([&] { return !hub->removalBusy() && window->isEnabled(); });
+        waitUntil([&] { return !hub->operationActive() && window->isEnabled(); });
         auto *box = window->findChild<QMessageBox *>();
         REQUIRE(box);
         CHECK(box->textFormat() == Qt::PlainText);
@@ -1302,7 +1364,7 @@ TEST_CASE("Find Files removal leaves failed selections and other windows open") 
     CHECK_FALSE(control<QAction>(other, "Delete Permanently…")->isEnabled());
     REQUIRE(QFile::rename(root.filePath("file"), root.filePath("renamed")));
     control<QPushButton>(dialog, "Move to Trash")->click();
-    waitUntil([&] { return !hub->removalBusy(); });
+    waitUntil([&] { return !hub->operationActive(); });
     REQUIRE(window->findChild<QMessageBox *>());
     CHECK(control<QAction>(other, "Delete Permanently…")->isEnabled());
     CHECK(other->isVisible());
@@ -1337,7 +1399,7 @@ TEST_CASE("Find Files removal keeps the visible file when a row above it is remo
     REQUIRE(table->rowAt(0) == position);
     control<QAction>(window, "Delete Permanently…")->trigger();
     confirmDelete(window);
-    waitUntil([&] { return !hub->removalBusy() && window->isEnabled() && model->snapshot()->rows->size() == 80; });
+    waitUntil([&] { return !hub->operationActive() && window->isEnabled() && model->snapshot()->rows->size() == 80; });
     CHECK(table->rowAt(0) == position - 1);
     CHECK(model->index(table->rowAt(0), 0).data() == top);
     CHECK_FALSE(table->selectionModel()->hasSelection());
@@ -1370,8 +1432,8 @@ TEST_CASE("Find Files removal progress stays modal while stopping") {
     REQUIRE(progress->isVisible());
     CHECK_FALSE(stop->isEnabled());
     CHECK(control<QLabel>(progress, "Stopping…")->isVisible());
-    CHECK(hub->removalBusy());
-    waitUntil([&] { return !hub->removalBusy(); });
+    CHECK(hub->operationActive());
+    waitUntil([&] { return !hub->operationActive(); });
     CHECK_FALSE(progress);
     CHECK(QFile::exists(root.filePath("file")));
 }
@@ -1389,16 +1451,16 @@ TEST_CASE("Find Files removal joins the worker at shutdown and cancels abandoned
         control<QAction>(window, "Delete Permanently…")->trigger();
         SUBCASE("shut down immediately after acceptance") {
             confirmDelete(window);
-            CHECK(hub->removalBusy());
+            CHECK(hub->operationActive());
         }
         SUBCASE("destroy the origin while confirming") {
             confirmation(window);
             delete window.data();
-            CHECK_FALSE(hub->removalBusy());
+            CHECK_FALSE(hub->operationActive());
             CHECK(QFile::exists(root.filePath("file")));
         }
         SUBCASE("shut down while preparing") {
-            CHECK(hub->removalBusy());
+            CHECK(hub->operationActive());
         }
     }
     QApplication::processEvents();
@@ -1422,7 +1484,7 @@ TEST_CASE("Main window removal uses the shared confirmation and closes open sear
     REQUIRE(view->selectedEntries().size() == 1);
     REQUIRE(QMetaObject::invokeMethod(&main, "deleteCurrentEntryPermanently"));
     confirmDelete(&main);
-    waitUntil([&] { return !hub->removalBusy(); });
+    waitUntil([&] { return !hub->operationActive(); });
     CHECK_FALSE(QFile::exists(root.filePath("dir")));
     CHECK(hub->entries()[scan].childCount == 0);
     CHECK_FALSE((window && window->isVisible()));
@@ -1432,7 +1494,7 @@ TEST_CASE("Find Files resizes Name and Folder columns with window while enforcin
     test::DialogTestTree tree("/tree");
     tree.file(tree.root, "file.txt", 4096);
 
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     hub.openWindow(tree.root, tree.root);
     auto *window = test::findOpenFileListWindow();
     REQUIRE(window);

@@ -30,6 +30,8 @@ public:
     void setThemeColors(const ThemeColors &colors);
     void setRoot(const DirEntryStore &store, const NameStore &names, EntryRef root);
     void selectEntry(EntryRef ref);
+    // Drop every column, together with its pending filter. Call this before the stores are cleared.
+    void clear();
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;

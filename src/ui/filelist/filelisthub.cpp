@@ -11,10 +11,11 @@
 
 namespace ldirstat {
 
-FileListHub::FileListHub(const DirEntryStore &entries, const NameStore &names, QObject *parent)
+FileListHub::FileListHub(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent)
     : QObject(parent),
       entries_(entries),
       names_(names),
+      scan_(scan),
       // The scanner's rule (MainWindow::startScan).
       threadCount_(std::clamp(QThread::idealThreadCount() / 2, 1, 8)) {}
 
@@ -100,9 +101,9 @@ void FileListHub::ensureIndex() {
     });
 }
 
-void FileListHub::setRemovalBusy(bool busy) {
-    removalBusy_ = busy;
-    emit removalBusyChanged();
+void FileListHub::setOperationActive(bool active) {
+    operationActive_ = active;
+    emit operationActiveChanged();
 }
 
 void FileListHub::reattach(FileListWindow *window, EntryRef scanRoot) {

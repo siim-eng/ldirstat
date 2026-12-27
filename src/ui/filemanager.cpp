@@ -1,4 +1,5 @@
 #include "filemanager.h"
+#include "scaninfo.h"
 
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -10,7 +11,7 @@
 
 namespace ldirstat {
 
-void showInFileManager(QWidget *parent, const QStringList &paths) {
+void showInFileManager(QWidget *parent, const ScanInfo &scan, const QStringList &paths) {
     if (paths.isEmpty()) return;
 
     const auto openFolder = [parent, folder = QFileInfo(paths.front()).path()] {
@@ -36,10 +37,11 @@ void showInFileManager(QWidget *parent, const QStringList &paths) {
                                                           QStringLiteral("ShowItems"));
     request << uris << QString{};
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(request), parent);
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, parent, [openFolder](QDBusPendingCallWatcher *call) {
+    const auto onReply = [openFolder, &scan, document = scan.documentGeneration](QDBusPendingCallWatcher *call) {
         call->deleteLater();
-        if (call->isError()) openFolder();
-    });
+        if (call->isError() && document == scan.documentGeneration) openFolder();
+    };
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, parent, onReply);
 }
 
 } // namespace ldirstat
