@@ -12,6 +12,7 @@
 #include "filemanager.h"
 #include "fileremoval.h"
 #include "graphwidget.h"
+#include "jobprogressdialog.h"
 #include "modifiedtimehistogramdialog.h"
 #include "mountspacebar.h"
 #include "recentdirectories.h"
@@ -39,7 +40,6 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -1109,52 +1109,20 @@ void MainWindow::beginRemoval(QWidget *origin,
     runRemovalJob(true);
 }
 
-namespace {
-
-// Stop, Escape and the title-bar close button all request cancellation.
-// Only the worker completion dismisses the modal dialog.
-class RemovalProgress final : public QDialog {
-public:
-    RemovalProgress(QWidget *parent, const RemovalBatch &batch, bool preparing, std::jthread &worker)
-        : QDialog(parent) {
-        setWindowTitle(batch.title());
-        setWindowModality(Qt::ApplicationModal);
-        auto *layout = new QVBoxLayout(this);
-        auto *label = new QLabel(preparing ? tr("Checking selection…") : tr("Processing files…"), this);
-        layout->addWidget(label);
-        auto *bar = new QProgressBar(this);
-        bar->setRange(0, preparing ? 0 : static_cast<int>(batch.targets.size()));
-        bar->setFormat(QStringLiteral("%v / %m"));
-        layout->addWidget(bar);
-        stop_ = new QPushButton(tr("Stop"), this);
-        layout->addWidget(stop_, 0, Qt::AlignRight);
-        connect(stop_, &QPushButton::clicked, this, [this, &worker, label] {
-            worker.request_stop();
-            stop_->setEnabled(false);
-            label->setText(tr("Stopping…"));
-        });
-        if (!preparing) {
-            auto *timer = new QTimer(this);
-            connect(timer, &QTimer::timeout, this, [&batch, bar] { bar->setValue(batch.processed.load()); });
-            timer->start(100);
-        }
-        QTimer::singleShot(300, this, &QWidget::show);
-    }
-
-    void reject() override { stop_->click(); }
-
-private:
-    QPushButton *stop_;
-};
-
-} // namespace
-
 QWidget *MainWindow::removalParent() {
     return removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : this;
 }
 
 void MainWindow::runRemovalJob(bool preparing) {
-    QPointer<QDialog> progress = new RemovalProgress(removalParent(), *removal_, preparing, removalWorker_);
+    const auto poll = [this, preparing]() -> JobProgress {
+        if (preparing) return {.status = tr("Checking selection…")};
+        return {.status = tr("Processing files…"),
+                .done = static_cast<uint64_t>(removal_->processed.load()),
+                .total = removal_->targets.size(),
+                .barFormat = QStringLiteral("%v / %m")};
+    };
+    QPointer<QDialog> progress =
+        new JobProgressDialog(removalParent(), removal_->title(), poll, [this] { removalWorker_.request_stop(); });
 
     // A deletion or Trash destination can affect other roots on the same storage pool.
     std::vector<std::pair<EntryRef, std::string>> localRoots;

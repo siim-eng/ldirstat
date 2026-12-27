@@ -214,6 +214,49 @@ TEST_CASE("a failed file alone marks its ancestors until removed") {
     CHECK(f.scanner.problems().refs.empty());
 }
 
+TEST_CASE("problems of a loaded tree replace those of the last scan until the next one") {
+    Fixture f;
+    f.read = [](char *b) {
+        return batch > 1 ? 0L : item(b, "unknown");
+    };
+    f.lookup = [](std::string_view, bool) {
+        return fail(EIO);
+    };
+    const ScanProblems &shown = f.scanner.problems();
+    f.run();
+    REQUIRE(shown.refs.size() == 1);
+    REQUIRE(f.scanner.devices().size() == 1);
+    REQUIRE(f.scanner.startedAt() != 0);
+
+    DirEntryStore entries;
+    auto cursor = entries.allocateAppendCursor();
+    const EntryRef root = entries.add(cursor);
+    const EntryRef child = entries.add(cursor);
+    entries[root].type = EntryType::Directory;
+    entries[root].firstChild = child;
+    entries[root].childCount = 1;
+    entries[child].parent = root;
+    ScanProblems loaded;
+    loaded.record(entries[child], child, ScanProblem::ImportedError);
+    loaded.record(entries[root], root, ScanProblem::ReadFailed);
+
+    f.entries.swap(entries);
+    f.scanner.adoptProblems(std::move(loaded));
+    CHECK(shown.refs == std::vector{child, root});
+    // These described the last scan, so they must not be saved with the loaded tree.
+    CHECK(f.scanner.devices().empty());
+    CHECK(f.scanner.startedAt() == 0);
+
+    f.scanner.clearResults();
+    f.entries.clear();
+    f.names.clear();
+    CHECK(shown.refs.empty());
+    f.scanner.adoptProblems({{root}});
+    f.lookup = {};
+    f.run();
+    CHECK(shown.refs.empty());
+}
+
 TEST_CASE("vanished children leave no holes in the sibling chain or totals") {
     Fixture f;
     f.lookup = [](std::string_view name, bool) {

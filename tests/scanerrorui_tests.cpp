@@ -5,16 +5,24 @@
 #include "entrytooltip.h"
 #include "filelist/filelisthub.h"
 #include "filelist/filelistmodel.h"
+#include "savedscan/savedscan.h"
 #include "scanerrors.h"
+#include "scanner.h"
 #include "scanproblems.h"
 
 #include <QAction>
 #include <QDialog>
 #include <QKeyEvent>
 #include <QPushButton>
+#include <QTemporaryFile>
 #include <QToolButton>
 
+#include <atomic>
 #include <cerrno>
+#include <map>
+#include <stop_token>
+#include <string>
+#include <utility>
 
 using namespace ldirstat;
 
@@ -125,6 +133,79 @@ TEST_CASE("scan error details reopen after dismissal, navigate to exact rows and
     QApplication::processEvents();
     CHECK_FALSE(bar.action()->isVisible());
     CHECK_FALSE(dialog);
+}
+
+TEST_CASE("a loaded scan shows its saved reasons or says that they were not saved") {
+    const QString notSaved = QStringLiteral("The reason was not saved");
+    using Row = std::pair<QString, QString>;
+    std::map<QString, Row> expected;
+    std::string extension;
+    SUBCASE("saved by LDirStat") {
+        extension = R"(,"ld_version":1)";
+        expected = {{"/data/denied", {"Open directory", errnoMessage(EACCES)}},
+                    {"/data/file", {"Read metadata", errnoMessage(EIO)}},
+                    {"/data/no number", {"Read directory", notSaved}},
+                    {"/data/cut", {"Directory partially scanned", "Scan entry limit reached"}},
+                    {"/data/pattern", {"Excluded from the scan", notSaved}}};
+    }
+    SUBCASE("saved by another program") {
+        expected = {{"/data/denied", {"Read directory", notSaved}},
+                    {"/data/file", {"Read error", notSaved}},
+                    {"/data/no number", {"Read directory", notSaved}},
+                    {"/data/cut", {"Read directory", notSaved}},
+                    {"/data/pattern", {"Excluded from the scan", notSaved}}};
+    }
+    const std::string json = R"([1,2,{"progname":"x","progver":"1","timestamp":1797984910)" + extension + R"(},[{"name":"/data"},
+[{"name":"denied","read_error":true,"ld_problem":"open","ld_errno":13}],
+{"name":"file","read_error":true,"ld_problem":"stat","ld_errno":5},
+[{"name":"no number","read_error":true,"ld_problem":"read"}],
+[{"name":"cut","read_error":true,"ld_problem":"truncated"}],
+{"name":"pattern","excluded":"pattern"}]])";
+    QTemporaryFile file;
+    REQUIRE(file.open());
+    REQUIRE(file.write(json.data(), static_cast<qint64>(json.size())) == static_cast<qint64>(json.size()));
+    REQUIRE(file.seek(0));
+    LoadedScan loaded;
+    std::atomic<uint64_t> bytesRead{0};
+    REQUIRE(loadScan(file.handle(), loaded, 1, std::stop_token{}, bytesRead).kind == SavedScanError::Kind::None);
+
+    // The hub and the bar keep their references while the stores get the loaded tree.
+    test::DialogTestTree tree("/old");
+    Scanner scanner(tree.entries, tree.names);
+    FileListHub hub(tree.entries, tree.names, nullptr);
+    ScanErrorBar bar(hub, scanner.problems(), nullptr);
+    bar.refresh();
+    REQUIRE_FALSE(bar.action()->isVisible());
+    tree.entries.swap(loaded.entries);
+    tree.names.swap(loaded.names);
+    scanner.adoptProblems(std::move(loaded.problems));
+    bar.refresh();
+    REQUIRE(bar.action()->isVisible());
+    bar.action()->trigger();
+
+    QTableView *table = nullptr;
+    for (auto *widget : QApplication::topLevelWidgets()) {
+        if (widget->isVisible() && widget->windowTitle() == "Scan Errors") table = widget->findChild<QTableView *>();
+    }
+    REQUIRE(table);
+    const auto *model = table->model();
+    std::map<QString, Row> shown;
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const auto text = [&](int column) {
+            return model->index(row, column).data().toString();
+        };
+        shown[text(0)] = {text(1), text(2)};
+        CHECK(model->index(row, 0).data(Qt::ToolTipRole).toString().contains(text(1) + QStringLiteral(" — ") + text(2)));
+    }
+    CHECK(shown == expected);
+
+    hub.closeAll();
+    scanner.clearResults();
+    tree.entries.clear();
+    tree.names.clear();
+    bar.refresh();
+    CHECK_FALSE(bar.isVisible());
+    CHECK_FALSE(bar.action()->isVisible());
 }
 
 int main(int argc, char **argv) {

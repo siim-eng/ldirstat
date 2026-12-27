@@ -90,6 +90,7 @@ add_library(ldirstat_ui STATIC
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
+    src/ui/jobprogressdialog.cpp
     src/ui/modifiedtimehistogramdialog.cpp
     src/ui/packedtreemapwidget.cpp
     src/ui/rangeslider.cpp
@@ -304,6 +305,12 @@ if(BUILD_TESTING)
     target_include_directories(scanerrorui_tests PRIVATE third_party)
     target_link_libraries(scanerrorui_tests PRIVATE ldirstat_ui)
     add_test(NAME scanerrorui_tests COMMAND scanerrorui_tests)
+
+    add_executable(savedscanui_tests tests/savedscanui_tests.cpp)
+    target_include_directories(savedscanui_tests PRIVATE third_party)
+    target_link_libraries(savedscanui_tests PRIVATE ldirstat_ui Qt6::Test)
+    add_test(NAME savedscanui_tests COMMAND savedscanui_tests)
+    set_tests_properties(savedscanui_tests PROPERTIES TIMEOUT 30)
 
     add_executable(filecategorystats_tests tests/filecategorystats_tests.cpp)
     target_include_directories(filecategorystats_tests PRIVATE third_party)

@@ -60,6 +60,10 @@ public:
         pages_.clear();
     }
 
+    // Exchange the contents. References to the stores stay valid, and each NameRef belongs to the other store.
+    // No other thread may use either store.
+    void swap(NameStore &other) noexcept { pages_.swap(other.pages_); }
+
     // Thread-safe. Allocates a new empty page and returns an append cursor
     // that can be reused without page lookup on the hot path.
     AppendCursor allocateAppendCursor() {

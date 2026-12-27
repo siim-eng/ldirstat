@@ -5,10 +5,13 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <set>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "direntrystore.h"
+#include "namestore.h"
 
 namespace {
 
@@ -114,6 +117,64 @@ TEST_CASE("clear() releases pages and the next pages start fresh") {
     CHECK(again == ref);
     CHECK(store[again].allocatedSize == 0);
     CHECK_FALSE(store[again].firstChild.valid());
+}
+
+TEST_CASE("swap() exchanges entries and names behind references to the stores") {
+    static_assert(noexcept(std::declval<DirEntryStore &>().swap(std::declval<DirEntryStore &>())));
+    static_assert(noexcept(std::declval<ldirstat::NameStore &>().swap(std::declval<ldirstat::NameStore &>())));
+
+    struct Stores {
+        DirEntryStore entries;
+        ldirstat::NameStore names;
+        std::vector<EntryRef> refs;
+        void fill(uint32_t count, const std::string &prefix) {
+            auto entryCursor = entries.allocateAppendCursor();
+            auto nameCursor = names.allocateAppendCursor();
+            for (uint32_t i = 0; i < count; ++i) {
+                refs.push_back(entries.add(entryCursor));
+                entries[refs.back()].allocatedSize = i;
+                entries[refs.back()].name = names.add(nameCursor, prefix + std::to_string(i));
+            }
+        }
+    };
+    Stores shown;
+    const DirEntryStore &entries = shown.entries;
+    const ldirstat::NameStore &names = shown.names;
+    const DirEntry *address = nullptr;
+    const uint32_t count = DirEntryStore::kEntriesPerPage + 1; // two pages
+    {
+        Stores loaded;
+        loaded.fill(count, "new");
+        SUBCASE("over an earlier scan") {
+            shown.fill(3, "old");
+        }
+        SUBCASE("into empty stores") {}
+        address = &loaded.entries[loaded.refs.back()];
+        const uint32_t oldEntryPages = entries.pageCount();
+        const uint32_t oldNamePages = names.pageCount();
+        const uint32_t newNamePages = loaded.names.pageCount();
+        shown.entries.swap(loaded.entries);
+        shown.names.swap(loaded.names);
+        shown.refs.swap(loaded.refs);
+        CHECK(entries.pageCount() == 2);
+        CHECK(names.pageCount() == newNamePages);
+        CHECK(loaded.entries.pageCount() == oldEntryPages);
+        CHECK(loaded.names.pageCount() == oldNamePages);
+        if (!loaded.refs.empty()) CHECK(loaded.names.get(loaded.entries[loaded.refs[2]].name) == "old2");
+    } // the earlier scan is released here
+
+    REQUIRE(shown.refs.size() == count);
+    CHECK(&entries[shown.refs.back()] == address);
+    for (const uint32_t i : {0u, count - 1}) {
+        CHECK(entries[shown.refs[i]].allocatedSize == i);
+        CHECK(names.get(entries[shown.refs[i]].name) == "new" + std::to_string(i));
+    }
+    // The stores stay usable for the next scan.
+    shown.entries.clear();
+    shown.names.clear();
+    shown.refs.clear();
+    shown.fill(1, "next");
+    CHECK(names.get(entries[shown.refs[0]].name) == "next0");
 }
 
 TEST_CASE("reusableAppendCursors skips full and nearly full pages") {

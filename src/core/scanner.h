@@ -45,6 +45,9 @@ public:
 
     // Forget everything recorded about the displayed tree. Call it before clearing the stores.
     void clearResults();
+    // Publish the problems of a loaded tree instead of the results of the last scan. Call it when the stores hold
+    // that tree. References to problems() stay valid.
+    void adoptProblems(ScanProblems problems) noexcept;
     int rootError() const { return rootError_; }
 
     // Signals all workers to stop. Can be called from any thread.

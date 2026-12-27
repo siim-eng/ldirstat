@@ -8,6 +8,7 @@
 #include <new>
 #include <shared_mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "direntry.h"
@@ -46,6 +47,13 @@ public:
     void clear() {
         std::unique_lock lock(mutex_);
         pages_.clear();
+    }
+
+    // Exchange the contents. References to the stores stay valid, and each EntryRef belongs to the other store.
+    // No other thread may use either store.
+    void swap(DirEntryStore &other) noexcept {
+        pages_.swap(other.pages_);
+        std::swap(maxPages_, other.maxPages_);
     }
 
     // Thread-safe. Allocates a new empty page and returns an append cursor

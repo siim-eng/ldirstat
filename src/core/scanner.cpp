@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace ldirstat {
 
@@ -163,6 +164,11 @@ void Scanner::clearResults() {
     publishedProblems_ = {};
     devices_.clear();
     startedAt_ = 0;
+}
+
+void Scanner::adoptProblems(ScanProblems problems) noexcept {
+    clearResults();
+    publishedProblems_ = std::move(problems);
 }
 
 bool Scanner::continueScan(EntryRef root, int workerCount) {

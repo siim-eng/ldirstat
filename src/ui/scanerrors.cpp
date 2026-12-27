@@ -49,15 +49,18 @@ QString scanProblemLabel(const DirEntry &entry) {
 }
 
 QString scanReason(const DirEntry &entry) {
+    const QString notSaved = QObject::tr("The reason was not saved");
     switch (entry.scanProblem()) {
     case ScanProblem::None: return {};
     case ScanProblem::Truncated:
     case ScanProblem::NotScanned: return QObject::tr("Scan entry limit reached");
     case ScanProblem::StatFailed:
     case ScanProblem::OpenFailed:
-    case ScanProblem::ReadFailed: return errnoMessage(entry.scanErrno);
+    case ScanProblem::ReadFailed:
+        // Only a loaded scan can lack the error number. The text for 0 would be "Success".
+        return entry.scanErrno != 0 ? errnoMessage(entry.scanErrno) : notSaved;
     case ScanProblem::ImportedError:
-    case ScanProblem::Excluded: return QObject::tr("The reason was not saved");
+    case ScanProblem::Excluded: return notSaved;
     }
     return {};
 }
