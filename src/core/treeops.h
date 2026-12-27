@@ -34,4 +34,8 @@ bool pathContainsCacheComponent(std::string_view path);
 // `mode` is 0 when it is unknown.
 FileType classifyFile(std::string_view name, mode_t mode, bool inCacheSubtree);
 
+// False if the type bits of the mode contradict the entry's type. A mode can have no type bits, for example after
+// a failed stat. Scan files are neither written nor loaded with a contradiction.
+bool modeMatchesType(const DirEntry &entry);
+
 } // namespace ldirstat

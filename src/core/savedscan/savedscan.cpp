@@ -2,18 +2,25 @@
 
 #include "fileparallel.h"
 #include "gzip.h"
+#include "jsonreader.h"
 #include "jsonwriter.h"
+#include "treebuilder.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <exception>
+#include <fstream>
+#include <memory>
 #include <mutex>
 #include <new>
+#include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -125,6 +132,65 @@ SavedScanError syncToDisk(int fd) {
     return {Kind::Io, error};
 }
 
+// Passes text from the thread that reads the file to the one that parses it.
+class TextQueue {
+public:
+    static constexpr size_t kChunkSize = size_t{256} << 10;
+
+    struct Slot {
+        std::unique_ptr<char[]> buffer =
+            std::make_unique_for_overwrite<char[]>(detail::TextChunk::kHeadroom + kChunkSize + detail::TextChunk::kTailroom);
+        size_t size = 0;
+        SavedScanError error;
+
+        char *text() const { return buffer.get() + detail::TextChunk::kHeadroom; }
+    };
+
+    // The slot to fill next. nullptr after a stop request.
+    Slot *waitForSpace(const std::stop_token &stop) {
+        return wait(stop, written_, [&] { return written_ - released_ < slots_.size(); });
+    }
+    void write() { advance(written_); }
+
+    // The slot to read next. nullptr after a stop request.
+    Slot *waitForText(const std::stop_token &stop) {
+        return wait(stop, released_, [&] { return released_ < written_; });
+    }
+    void release() { advance(released_); }
+
+private:
+    template<class Ready> Slot *wait(const std::stop_token &stop, const size_t &position, const Ready &ready) {
+        std::unique_lock lock(mutex_);
+        if (!changed_.wait(lock, stop, ready) || stop.stop_requested()) return nullptr;
+        return &slots_[position % slots_.size()];
+    }
+    void advance(size_t &position) {
+        std::lock_guard lock(mutex_);
+        ++position;
+        changed_.notify_all();
+    }
+
+    std::array<Slot, 4> slots_;
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    size_t written_ = 0; // slots filled since the start
+    size_t released_ = 0;
+};
+
+// Three quarters of the memory that is free now, so that a hostile file can't make the system swap or kill the program.
+uint64_t loadMemoryLimit() {
+    uint64_t available = static_cast<uint64_t>(::sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
+    std::ifstream file("/proc/meminfo");
+    for (std::string key; file >> key;) {
+        uint64_t kib = 0;
+        if (key == "MemAvailable:" && file >> kib) {
+            available = kib * 1024;
+            break;
+        }
+    }
+    return available / 4 * 3;
+}
+
 } // namespace
 
 SavedScanError saveScan(int fd,
@@ -190,6 +256,43 @@ SavedScanError saveScan(int fd,
     const SavedScanError error = syncToDisk(fd);
     if (error.kind == Kind::None && stop.stop_requested()) return {Kind::Cancelled};
     return error;
+}
+
+SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, std::atomic<uint64_t> &bytesRead) {
+    if (stop.stop_requested()) return {Kind::Cancelled};
+    try {
+        detail::TreeBuilder tree(out, loadMemoryLimit());
+        detail::GzipReader file(fd, bytesRead);
+        TextQueue queue;
+        // Every way out of this function stops and joins the thread.
+        const std::jthread fileReader([&](const std::stop_token &done) {
+            while (TextQueue::Slot *slot = queue.waitForSpace(done)) {
+                slot->error = file.read(slot->text(), TextQueue::kChunkSize, slot->size);
+                const bool last = slot->size == 0;
+                queue.write();
+                if (last) return;
+            }
+        });
+
+        bool hasChunk = false;
+        detail::JsonReader json([&](detail::TextChunk &chunk) -> SavedScanError {
+            if (std::exchange(hasChunk, true)) queue.release();
+            const TextQueue::Slot *slot = queue.waitForText(stop);
+            if (slot == nullptr) return {Kind::Cancelled};
+            chunk = {slot->text(), slot->size};
+            return slot->error;
+        }, tree);
+        SavedScanError error = json.read();
+        if (error.kind == Kind::None) error.kind = tree.finish(workers, stop);
+        if (error.kind != Kind::None) return error;
+
+        out.info = json.info();
+        out.info.hasForeignEstimates = tree.hasEstimatedLinks() || (!json.hasExtensions() && !tree.hasDirectorySizes());
+        return {};
+    } catch (...) {
+        const SavedScanError error = currentExceptionError();
+        return error.systemError == ENOMEM ? SavedScanError{Kind::TooLarge} : error;
+    }
 }
 
 } // namespace ldirstat

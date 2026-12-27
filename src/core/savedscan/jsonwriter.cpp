@@ -1,14 +1,13 @@
 #include "jsonwriter.h"
 
 #include "savedscan.h"
+#include "treeops.h"
 
 #include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <cstring>
 #include <limits>
-
-#include <sys/stat.h>
 
 namespace ldirstat::detail {
 namespace {
@@ -48,20 +47,6 @@ bool isValidUtf8(std::string_view text) {
         i += following;
     }
     return true;
-}
-
-// The mode can have no type bits, for example after a failed stat.
-bool modeMatchesType(const DirEntry &entry) {
-    switch (entry.mode & S_IFMT) {
-    case S_IFDIR: return entry.isDir();
-    case S_IFREG: return entry.isFile();
-    case S_IFLNK: return entry.type == EntryType::Symlink;
-    case S_IFIFO:
-    case S_IFCHR:
-    case S_IFBLK:
-    case S_IFSOCK: return entry.type == EntryType::Other;
-    default: return true;
-    }
 }
 
 struct Sizes {

@@ -55,8 +55,10 @@ add_library(ldirstat_core STATIC
     src/core/filelist/filesort.cpp
     src/core/filelist/filestrip.cpp
     src/core/savedscan/gzip.cpp
+    src/core/savedscan/jsonreader.cpp
     src/core/savedscan/jsonwriter.cpp
     src/core/savedscan/savedscan.cpp
+    src/core/savedscan/treebuilder.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_include_directories(ldirstat_core SYSTEM PRIVATE third_party)
@@ -252,7 +254,8 @@ if(BUILD_TESTING)
     add_test(NAME dedup_tests COMMAND dedup_tests)
     set_tests_properties(dedup_tests PROPERTIES TIMEOUT 60)
 
-    add_executable(savedscan_tests tests/savedscan_tests.cpp)
+    add_executable(savedscan_tests
+        tests/savedscan_tests.cpp tests/savedscanload_tests.cpp tests/savedscantesthelpers.h)
     target_include_directories(savedscan_tests PRIVATE third_party)
     target_link_libraries(savedscan_tests PRIVATE ldirstat_core ZLIB::ZLIB)
     add_test(NAME savedscan_tests COMMAND savedscan_tests)

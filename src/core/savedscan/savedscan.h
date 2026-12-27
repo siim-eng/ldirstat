@@ -11,7 +11,8 @@
 #include "namestore.h"
 #include "scanproblems.h"
 
-// Saves a scan to a gzip-compressed file in the ncdu JSON export format 1.2, with optional ld_* fields.
+// Saves a scan to a gzip-compressed file in the ncdu JSON export format 1.2, with optional ld_* fields. Loads such
+// files and those of ncdu and gdu.
 
 namespace ldirstat {
 
@@ -37,7 +38,9 @@ struct SavedScanInfo {
     int64_t scannedAt = 0;  // Unix seconds, 0 if unknown
     int64_t exportedAt = 0; // Unix seconds, 0 if unknown
     bool modifiedAfterScan = false;
-    bool hasForeignEstimates = false; // loading only
+    // Loading only. The file has hard links without a link count, or no sizes of directories (gdu leaves out both),
+    // so totals can differ from those in the program that wrote it.
+    bool hasForeignEstimates = false;
 };
 
 struct LoadedScan {
@@ -64,7 +67,11 @@ SavedScanError saveScan(int fd,
                         std::atomic<uint64_t> &entriesWritten,
                         std::atomic<uint64_t> &bytesWritten);
 
-// Not implemented yet.
+// Loads a file of LDirStat, ncdu or gdu, compressed by gzip or plain, from the current position of `fd` to its end.
+// `out` must be new. It is only complete and valid if the result is Kind::None. Otherwise, discard it.
+// The sibling order, the file types and all totals are as after a live scan. Owners and groups are not loaded.
+// Uses one more thread to read the file and at most 8 workers to sort. `bytesRead` counts bytes of the file. When it
+// has reached the size of the file, the rest of the work is not measured.
 SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, std::atomic<uint64_t> &bytesRead);
 
 } // namespace ldirstat

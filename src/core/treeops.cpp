@@ -123,4 +123,17 @@ FileType classifyFile(std::string_view name, mode_t mode, bool inCacheSubtree) {
     return inCacheSubtree ? FileType::Cache : FileType::Unknown;
 }
 
+bool modeMatchesType(const DirEntry &entry) {
+    switch (entry.mode & S_IFMT) {
+    case S_IFDIR: return entry.isDir();
+    case S_IFREG: return entry.isFile();
+    case S_IFLNK: return entry.type == EntryType::Symlink;
+    case S_IFIFO:
+    case S_IFCHR:
+    case S_IFBLK:
+    case S_IFSOCK: return entry.type == EntryType::Other;
+    default: return true;
+    }
+}
+
 } // namespace ldirstat
