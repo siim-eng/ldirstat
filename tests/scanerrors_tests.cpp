@@ -37,6 +37,7 @@ struct Fixture {
     struct stat rootStat{};
     std::function<int(std::string_view)> open;
     std::function<int(std::string_view, bool)> lookup;
+    std::function<mode_t(std::string_view)> mode;
     std::function<long(char *)> read;
     std::function<int(struct stat &)> statOpened;
     dev_t childDevice = 0;
@@ -98,6 +99,7 @@ long readDirectory(int, char *buffer, size_t) {
 int statEntry(int, const char *name, EntryStat &out, bool fallback) {
     if (fixture->lookup && fixture->lookup(name, fallback) < 0) return -1;
     out.dev = fixture->childDevice;
+    if (fixture->mode) out.mode = fixture->mode(name);
     out.blocks = 1;
     out.size = 9;
     return 0;
@@ -141,6 +143,44 @@ TEST_CASE("failed metadata and reads have distinct local and inherited states") 
     CHECK(dir.scanProblem() == ScanProblem::ReadFailed);
     CHECK((dir.flags & DirEntry::kIncompleteSubtreeFlag) == 0);
     CHECK(f.scanner.problems().refs == std::vector{root});
+}
+
+TEST_CASE("an entry replaced after the directory was listed gets the type of its mode") {
+    Fixture f;
+    f.read = [](char *b) -> long {
+        if (batch > 1) return 0;
+        if (directory == "/tmp/newdir") return item(b, "inside");
+        if (directory != "/tmp") return fail(EIO);
+        auto n = item(b, "newdir", DT_REG);
+        n += item(b + n, "newfile", DT_DIR);
+        n += item(b + n, "newlink", DT_REG);
+        n += item(b + n, "newfifo", DT_LNK);
+        n += item(b + n, "failed", DT_LNK);
+        return n + item(b + n, "nohint", DT_UNKNOWN);
+    };
+    f.lookup = [](std::string_view name, bool) {
+        return name == "failed" ? fail(EACCES) : 0;
+    };
+    f.mode = [](std::string_view name) -> mode_t {
+        if (name == "newdir") return S_IFDIR | 0755;
+        if (name == "newlink") return S_IFLNK | 0777;
+        if (name == "newfifo") return S_IFIFO | 0600;
+        return S_IFREG | 0644;
+    };
+    const auto root = f.run();
+    std::vector<std::pair<std::string_view, EntryType>> children;
+    for (EntryRef ref = f.entries[root].firstChild; ref.valid(); ref = f.entries[ref].nextSibling)
+        children.emplace_back(f.names.get(f.entries[ref].name), f.entries[ref].type);
+    CHECK(children
+          == std::vector<std::pair<std::string_view, EntryType>>{{"newdir", EntryType::Directory},
+                                                                 {"newfile", EntryType::File},
+                                                                 {"newlink", EntryType::Symlink},
+                                                                 {"newfifo", EntryType::Other},
+                                                                 {"failed", EntryType::Symlink},
+                                                                 {"nohint", EntryType::File}});
+    CHECK(f.entries[root].dirCount == 1);
+    CHECK(f.entries[root].fileCount == 3); // with the file inside the new directory
+    CHECK(f.scanner.problems().refs.size() == 1);
 }
 
 TEST_CASE("a failed file alone marks its ancestors until removed") {

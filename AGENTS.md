@@ -18,6 +18,7 @@ Short repository notes for coding agents. Prefer code over prose when they disag
 - `src/core/`: core logic without Qt (scanner, filesystem info, flamegraph and treemap layout, arena stores)
 - `src/core/dedup/`: duplicate file finder (candidate collection, staged hashing, optional byte comparison). Only `filehash.cpp` includes the vendored xxHash.
 - `src/core/filelist/`: File List search (file index, query parsing, filter and sort runner, match classes, best-match strip)
+- `src/core/savedscan/`: saved scan files (ncdu-compatible JSON writer, parallel gzip members). Only `gzip.cpp` includes `zlib.h`.
 - `src/ui/`: UI components (`MainWindow`, builder, directory column browser, graph widgets, scan progress, welcome screen)
 - `src/ui/dedup/`: duplicate files UI (window, tree model, detachable search thread, size field)
 - `src/ui/filelist/`: File List UI (window, hub, table model, row map, snapshot, highlight delegate)
@@ -55,7 +56,7 @@ Run the applicable sanitizer checks in separate build directories.
 ```sh
 set -e
 cmake -B build-tsan -G Ninja -DBUILD_TESTING=ON -DLDIRSTAT_SANITIZE=thread && cmake --build build-tsan
-ctest --test-dir build-tsan --output-on-failure --no-tests=error -R '^(scanner_tests|dirworkqueue_tests|dedup_tests)$'
+ctest --test-dir build-tsan --output-on-failure --no-tests=error -R '^(scanner_tests|dirworkqueue_tests|dedup_tests|savedscan_tests)$'
 ./build-tsan/filelist_tests -tc='cancellation*'
 ```
 

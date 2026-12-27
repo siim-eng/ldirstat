@@ -380,16 +380,14 @@ void Scanner::workerLoop(WorkerCtx &ctx) {
 
 namespace {
 
+// The hint from the directory listing can be out of date when the entry was replaced before its lookup, so use it
+// only when the lookup failed and there is no mode.
 EntryType childType(uint8_t hint, mode_t mode) {
-    switch (hint) {
+    switch ((mode & S_IFMT) != 0 ? IFTODT(mode) : hint) {
     case DT_DIR: return EntryType::Directory;
     case DT_REG: return EntryType::File;
     case DT_LNK: return EntryType::Symlink;
-    default:
-        if (S_ISDIR(mode)) return EntryType::Directory;
-        if (S_ISREG(mode)) return EntryType::File;
-        if (S_ISLNK(mode)) return EntryType::Symlink;
-        return EntryType::Other;
+    default: return EntryType::Other;
     }
 }
 

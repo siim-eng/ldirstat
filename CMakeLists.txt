@@ -24,6 +24,7 @@ configure_file(packaging/linux/ldirstat.metainfo.xml.in
                @ONLY)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+find_package(ZLIB REQUIRED)
 
 # Sanitizer builds, e.g. cmake -B build-tsan -DLDIRSTAT_SANITIZE=thread (also: address,undefined).
 set(LDIRSTAT_SANITIZE "" CACHE STRING "Comma-separated -fsanitize= list for all targets")
@@ -53,10 +54,13 @@ add_library(ldirstat_core STATIC
     src/core/filelist/filequeryrunner.cpp
     src/core/filelist/filesort.cpp
     src/core/filelist/filestrip.cpp
+    src/core/savedscan/gzip.cpp
+    src/core/savedscan/jsonwriter.cpp
+    src/core/savedscan/savedscan.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_include_directories(ldirstat_core SYSTEM PRIVATE third_party)
-target_link_libraries(ldirstat_core PRIVATE pthread)
+target_link_libraries(ldirstat_core PRIVATE pthread ZLIB::ZLIB)
 
 # UI library (Qt).
 add_library(ldirstat_ui STATIC
@@ -247,6 +251,12 @@ if(BUILD_TESTING)
     target_link_libraries(dedup_tests PRIVATE ldirstat_core)
     add_test(NAME dedup_tests COMMAND dedup_tests)
     set_tests_properties(dedup_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(savedscan_tests tests/savedscan_tests.cpp)
+    target_include_directories(savedscan_tests PRIVATE third_party)
+    target_link_libraries(savedscan_tests PRIVATE ldirstat_core ZLIB::ZLIB)
+    add_test(NAME savedscan_tests COMMAND savedscan_tests)
+    set_tests_properties(savedscan_tests PROPERTIES TIMEOUT 60)
 
     add_executable(mountspacebar_tests tests/mountspacebar_tests.cpp)
     target_include_directories(mountspacebar_tests PRIVATE third_party)
