@@ -14,6 +14,7 @@
 #include "fileremoval.h"
 #include "filesystem.h"
 #include "namestore.h"
+#include "scanfile.h"
 #include "scaninfo.h"
 #include "scanner.h"
 #include "themecolors.h"
@@ -65,6 +66,7 @@ protected:
 private slots:
     void onOverview();
     void onRescan();
+    void onSaveScan();
     void onDirSelected(EntryRef ref);
     void onEntrySelected(EntryRef ref);
     void onGraphEntrySelected(EntryRef ref);
@@ -158,6 +160,9 @@ private:
     void confirmRemoval();
     void finishRemoval(const QString &message);
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
+    // Asks where to save the scan. Returns an empty path if the user cancels.
+    ScanFileTarget askForSaveTarget();
+    void saveScanTo(const ScanFileTarget &target);
     void clearScanData();
     void showTruncatedScanWarning();
     void startContinueScan(EntryRef ref);
@@ -202,11 +207,14 @@ private:
     std::unique_ptr<RemovalBatch> removal_;
     QPointer<QWidget> removalOrigin_;
     std::jthread removalWorker_;
+    std::jthread saveWorker_; // reads the stores
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;
     QAction *overviewAction_ = nullptr;
+    QAction *actionsMenuAction_ = nullptr; // the toolbar button with the next two
     QAction *rescanAction_ = nullptr;
+    QAction *saveScanAction_ = nullptr;
     QAction *openEntryAction_ = nullptr;
     QAction *showInFileManagerAction_ = nullptr;
     QAction *openEntryTerminalAction_ = nullptr;

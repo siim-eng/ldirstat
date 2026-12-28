@@ -81,7 +81,8 @@ The top bar helps you move around the scan without starting over.
 - The clear button jumps back to the scan root
 - **Overview** returns to the welcome screen
 - **Back** returns from the welcome screen to your current results
-- **Rescan** starts the same scan again from the original starting location
+- **Actions > Rescan** starts the same scan again from the original starting location
+- **Actions > Save Scan…** saves the current results to a file
 - **Graph Type** switches between the available graph views
 - The help button opens Help, Report an Issue, and About
 
@@ -256,6 +257,7 @@ Moving items to Trash on the same filesystem frees no space. Even after you empt
 | Space / Shift+F10 | Open the focused item's menu in the directory list |
 | Space in Find Duplicate Files | Tick or untick the current file |
 | F5 | Rescan from the original starting directory |
+| Ctrl+S | Save the current scan to a file |
 | Ctrl+O | Open the selected file or directory |
 | Ctrl+Shift+O | Show the selection in your file manager from the main window or Find Files |
 | Ctrl+T | Open a terminal at the selected location |

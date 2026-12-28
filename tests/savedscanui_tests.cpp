@@ -12,15 +12,19 @@
 #include "jobprogressdialog.h"
 #include "mainwindow.h"
 #include "modifiedtimehistogramdialog.h"
+#include "savedscan/savedscan.h"
+#include "scanfile.h"
 #include "scaninfo.h"
 #include "welcomewidget.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -35,16 +39,70 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QToolBar>
+#include <QToolButton>
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <semaphore>
 #include <stop_token>
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
 using namespace ldirstat;
+
+namespace {
+
+// Run before a system call of the same name and return 0, or an errno value to make the call fail.
+struct SystemCallHooks {
+    std::function<int()> fchmod, fsync, rename, renameat2;
+};
+SystemCallHooks hooks;
+
+template<class... Args> int hooked(const std::function<int()> &hook, long number, Args... args) {
+    if (const int error = hook ? hook() : 0; error != 0) {
+        errno = error;
+        return -1;
+    }
+    return static_cast<int>(::syscall(number, args...));
+}
+
+struct ScopedHooks {
+    explicit ScopedHooks(SystemCallHooks next) { hooks = std::move(next); }
+    ~ScopedHooks() { hooks = {}; }
+    ScopedHooks(const ScopedHooks &) = delete;
+    ScopedHooks &operator=(const ScopedHooks &) = delete;
+};
+
+} // namespace
+
+// These replace the functions of the C library in this program.
+extern "C" {
+int fchmod(int fd, mode_t mode) noexcept {
+    return hooked(hooks.fchmod, SYS_fchmod, fd, mode);
+}
+int fsync(int fd) {
+    return hooked(hooks.fsync, SYS_fsync, fd);
+}
+int rename(const char *from, const char *to) noexcept {
+    return hooked(hooks.rename, SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 0U);
+}
+int renameat2(int fromDir, const char *from, int toDir, const char *to, unsigned flags) noexcept {
+    return hooked(hooks.renameat2, SYS_renameat2, fromDir, from, toDir, to, flags);
+}
+}
 
 namespace {
 
@@ -137,6 +195,28 @@ TEST_CASE("job progress above the int range is complete only at the end and show
         const JobProgressDialog dialog(nullptr, "Job", [&] { return progress; }, [] {});
         CHECK(dialog.findChild<QProgressBar *>()->text() == "100%");
     }
+}
+
+TEST_CASE("job progress shows that the job finishes, also if the stop came too late") {
+    JobProgress progress{.status = "Working…"};
+    int stops = 0;
+    JobProgressDialog dialog(nullptr, "Job", [&] { return progress; }, [&] { ++stops; });
+    dialog.show();
+    auto *stop = dialog.findChild<QPushButton *>();
+    REQUIRE(stop);
+    progress = {.status = "Finishing…", .canStop = false};
+    SUBCASE("without a stop") {
+        waitUntil([&] { return !stop->isEnabled(); });
+        dialog.close();
+        CHECK(stops == 0);
+    }
+    SUBCASE("before the dialog noticed it") {
+        stop->click();
+        CHECK(stops == 1);
+        CHECK_FALSE(stop->isEnabled());
+    }
+    CHECK(dialog.isVisible());
+    CHECK(labelWith(dialog, "Finishing…"));
 }
 
 TEST_CASE("job progress requests a stop once and stays open until the job ends") {
@@ -256,7 +336,8 @@ struct OperationTest {
                 window.copyEntryAction_,
                 window.trashEntryAction_,
                 window.deleteEntryPermanentlyAction_,
-                window.rescanAction_};
+                window.rescanAction_,
+                window.saveScanAction_};
     }
 
     void checkLiveActions(bool enabled) const {
@@ -303,11 +384,14 @@ struct OperationTest {
         if (!window.canModifyLiveFiles()) window.startContinueScan(folder);
         window.entryStore_[folder].type = type;
         if (!window.canModifyLiveFiles()) window.onRescan();
+        if (!window.canModifyLiveFiles()) window.onSaveScan();
+        if (!window.canModifyLiveFiles()) window.saveScanTo({.path = tools.filePath("refused.json.gz")});
         window.trashCurrentEntry();
         window.deleteCurrentEntryPermanently();
         window.beginRemoval(nullptr, kNoEntry, {file}, true, false);
         if (auto *files = test::findOpenFileListWindow()) emit hub.removalRequested(files, {file}, true, false);
         if (window.opGeneration_ != operation) effects << "operation";
+        if (QFile::exists(tools.filePath("refused.json.gz"))) effects << "save";
         return effects;
     }
 
@@ -366,6 +450,53 @@ struct OperationTest {
         return dialog;
     }
 
+    // Makes a save long enough to interrupt it.
+    void addManyFiles() {
+        auto &entries = window.entryStore_;
+        auto entryCursor = entries.allocateAppendCursor();
+        auto nameCursor = window.nameStore_.allocateAppendCursor();
+        const NameRef name = window.nameStore_.add(nameCursor, "another file with a long name");
+        for (int i = 0; i < 400'000; ++i) {
+            const EntryRef ref = entries.add(entryCursor);
+            if (!ref.valid()) FAIL("Out of memory");
+            DirEntry &entry = entries[ref];
+            entry.type = EntryType::File;
+            entry.name = name;
+            entry.parent = folder;
+            entry.hardLinks = 1;
+            entry.nextSibling = entries[folder].firstChild;
+            entries[folder].firstChild = ref;
+            ++entries[folder].childCount;
+        }
+    }
+
+    // Answers the dialogs of a save, one after another, until none is left to answer.
+    // Returns the text of every message box, and the names that the file dialogs suggested.
+    QStringList save(std::vector<std::function<void(QWidget &)>> answers) {
+        QStringList texts;
+        size_t next = 0;
+        QPointer<QWidget> last;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+            QWidget *dialog = QApplication::activeModalWidget();
+            if (!dialog || dialog == last || next == answers.size()) return;
+            last = dialog;
+            if (const auto *box = qobject_cast<QMessageBox *>(dialog)) texts << box->text();
+            if (const auto *files = qobject_cast<QFileDialog *>(dialog)) texts << files->selectedFiles().value(0);
+            answers[next++](*dialog);
+        });
+        timer.start(10);
+        window.saveScanAction_->trigger();
+        CHECK(next == answers.size());
+        return texts;
+    }
+
+    JobProgressDialog *saveProgress() const {
+        for (auto *dialog : window.findChildren<QDialog *>())
+            if (auto *job = dynamic_cast<JobProgressDialog *>(dialog)) return job;
+        return nullptr;
+    }
+
     // The test cases. They are members because MainWindow has only this struct as a friend.
     void liveScanAllowsActions();
     void savedScanRefusesActions();
@@ -381,6 +512,15 @@ struct OperationTest {
     void staleRemovalResult();
     void closeDuringMount();
     void scanInfoFollowsScan();
+    void actionsMenu();
+    void saveReplacesFile();
+    void saveDialogs();
+    void saveOfIncompleteScan();
+    void saveAfterScanChanged();
+    void failedSave();
+    void stoppedSave();
+    void stopWhileSaveEnds();
+    void closeDuringSave();
 };
 
 } // namespace ldirstat
@@ -723,6 +863,502 @@ void OperationTest::scanInfoFollowsScan() {
         CHECK(window.scanInfo_.documentGeneration > first);
         CHECK_FALSE(window.canModifyLiveFiles());
     }
+}
+
+namespace {
+
+void press(QWidget &box, const QString &text) {
+    for (auto *button : box.findChildren<QPushButton *>()) {
+        if (button->text().remove('&') != text) continue;
+        button->click();
+        return;
+    }
+    FAIL("Missing button: " << text.toStdString());
+}
+
+std::function<void(QWidget &)> pressing(const QString &text) {
+    return [text](QWidget &box) {
+        press(box, text);
+    };
+}
+
+std::function<void(QWidget &)> choosing(const QString &path) {
+    return [path](QWidget &dialog) {
+        auto *files = qobject_cast<QFileDialog *>(&dialog);
+        REQUIRE(files);
+        files->findChild<QLineEdit *>("fileNameEdit")->setText(path);
+        QMetaObject::invokeMethod(files, "accept");
+    };
+}
+
+unsigned fileMode(const QString &path) {
+    struct stat st{};
+    REQUIRE(::stat(QFile::encodeName(path).constData(), &st) == 0);
+    return st.st_mode & 07777;
+}
+
+QByteArray readFile(const QString &path) {
+    QFile file(path);
+    REQUIRE(file.open(QIODevice::ReadOnly));
+    return file.readAll();
+}
+
+QStringList filesIn(const QTemporaryDir &dir) {
+    return QDir(dir.path()).entryList(QDir::Files | QDir::Hidden | QDir::System);
+}
+
+SavedScanError load(const QString &path, LoadedScan &scan) {
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+    REQUIRE(fd >= 0);
+    std::atomic<uint64_t> bytesRead{0};
+    const SavedScanError error = loadScan(fd, scan, 1, {}, bytesRead);
+    ::close(fd);
+    return error;
+}
+
+} // namespace
+
+void OperationTest::actionsMenu() {
+    const auto *button = qobject_cast<QToolButton *>(window.toolbar_->widgetForAction(window.actionsMenuAction_));
+    REQUIRE(button);
+    CHECK(button->text() == "Actions");
+    CHECK(button->menu()->actions() == QList<QAction *>{window.rescanAction_, window.saveScanAction_});
+    const auto checkVisible = [&](bool visible) {
+        for (const QAction *action : {window.actionsMenuAction_, window.rescanAction_, window.saveScanAction_})
+            CHECK(action->isVisible() == visible);
+    };
+    checkVisible(true);
+    window.overviewAction_->trigger();
+    checkVisible(false);
+    window.overviewAction_->trigger();
+    checkVisible(true);
+
+    window.activateWindow();
+    waitUntil([&] { return window.isActiveWindow(); });
+    bool asked = false;
+    QTimer::singleShot(100, &window, [&] {
+        auto *files = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        asked = files != nullptr;
+        if (files) files->reject();
+    });
+    QTest::keyClick(&window, Qt::Key_S, Qt::ControlModifier);
+    CHECK(asked);
+    window.activateWindow();
+    waitUntil([&] { return window.isActiveWindow(); }); // again after the dialog
+    QTest::keyClick(&window, Qt::Key_F5);
+    CHECK(window.activeOp_ == Operation::Scan);
+    waitUntil([&] { return !window.operationActive(); });
+
+    file = child("file");
+    makeSaved();
+    checkVisible(false);
+}
+
+void OperationTest::saveReplacesFile() {
+    const QString path = tools.filePath("scan.json.gz");
+    SUBCASE("a new file") {}
+    bool replace = false;
+    SUBCASE("a file that others can read") {
+        replace = true;
+        writeFile(path);
+        REQUIRE(::chmod(QFile::encodeName(path).constData(), 0644) == 0);
+    }
+    window.scanInfo_.details.modifiedAfterScan = true;
+    window.saveScanTo({.path = path, .replace = replace});
+    CHECK(window.activeOp_ == Operation::Save);
+    CHECK_FALSE(window.saveScanAction_->isEnabled());
+    waitUntil([&] { return !window.operationActive(); });
+    CHECK(window.saveScanAction_->isEnabled());
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(fileMode(path) == 0600);
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+
+    LoadedScan scan;
+    REQUIRE(load(path, scan).kind == SavedScanError::Kind::None);
+    CHECK(scan.names.get(scan.entries[scan.root].name) == dir.path().toStdString());
+    CHECK(scan.entries[scan.root].fileCount == 2);
+    CHECK(scan.info.program == "ldirstat");
+    CHECK(scan.info.version == QApplication::applicationVersion().toStdString());
+    CHECK(scan.info.scannedAt == window.scanInfo_.details.scannedAt);
+    CHECK(scan.info.exportedAt >= scan.info.scannedAt);
+    CHECK(scan.info.modifiedAfterScan);
+}
+
+void OperationTest::saveDialogs() {
+    const QString path = tools.filePath("my.scan");
+    const QString saved = path + ".json.gz";
+    SUBCASE("cancelled at the file dialog") {
+        const QStringList texts = save({[](QWidget &files) { qobject_cast<QFileDialog *>(&files)->reject(); }});
+        CHECK(texts.value(0) == QDir::home().filePath(suggestedScanFileName(dir.path(), window.scanInfo_.details.scannedAt)));
+    }
+    SUBCASE("the suffix is added") {
+        save({choosing(path)});
+        CHECK(window.activeOp_ == Operation::Save);
+        waitUntil([&] { return !window.operationActive(); });
+        CHECK(filesIn(tools) == QStringList{"my.scan.json.gz"});
+        return;
+    }
+    SUBCASE("a file with the completed name is replaced only after a confirmation") {
+        writeFile(saved);
+        const QString other = tools.filePath("other");
+        const QStringList texts = save({choosing(path), pressing("No"), choosing(other)});
+        CHECK(texts.value(1).contains(saved));
+        CHECK(texts.value(2) == saved); // the dialog opens again with the same name
+        waitUntil([&] { return !window.operationActive(); });
+        CHECK(readFile(saved) == "data");
+        CHECK(QFile::exists(other + ".json.gz"));
+
+        save({choosing(path), pressing("Yes")});
+        waitUntil([&] { return !window.operationActive(); });
+        CHECK(readFile(saved) != "data");
+        return;
+    }
+    SUBCASE("a link without a file counts as an existing file") {
+        REQUIRE(QFile::link(tools.filePath("missing"), saved));
+        CHECK(save({choosing(path), pressing("No"), [](QWidget &files) { qobject_cast<QFileDialog *>(&files)->reject(); }})
+                  .value(1)
+                  .contains("already exists"));
+        REQUIRE(QFile::remove(saved));
+    }
+    CHECK_FALSE(window.operationActive());
+    CHECK(filesIn(tools).isEmpty());
+}
+
+void OperationTest::saveOfIncompleteScan() {
+    REQUIRE(QFile::setPermissions(dir.filePath("dir"), {}));
+    window.scanDirectory(dir.path());
+    waitUntil([&] { return !window.operationActive(); });
+    QFile::setPermissions(dir.filePath("dir"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    if (::geteuid() == 0) return; // root can read it
+    CHECK(save({pressing("Cancel")}).value(0).contains("This scan is incomplete."));
+    CHECK_FALSE(window.operationActive());
+    save({pressing("Save Anyway…"), choosing(tools.filePath("scan"))});
+    waitUntil([&] { return !window.operationActive(); });
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+}
+
+void OperationTest::saveAfterScanChanged() {
+    const auto operation = window.opGeneration_;
+    const auto chooseFile = choosing(tools.filePath("scan"));
+    SUBCASE("another scan") {
+        save({[&](QWidget &files) {
+            window.scanInfo_.replace(ScanInfo::Origin::Live);
+            chooseFile(files);
+        }});
+        CHECK(window.opGeneration_ == operation);
+    }
+    SUBCASE("another operation") {
+        save({[&](QWidget &files) {
+            window.beginOperation(Operation::Load);
+            chooseFile(files);
+        }});
+        CHECK(window.activeOp_ == Operation::Load);
+        CHECK(window.opGeneration_ == operation + 1);
+        window.endOperation();
+    }
+    CHECK(filesIn(tools).isEmpty());
+}
+
+void OperationTest::failedSave() {
+    QString path = tools.filePath("scan.json.gz");
+    QString reason;
+    writeFile(path);
+    // The limit of the file size makes a write fail after the first bytes.
+    rlimit previous{};
+    REQUIRE(::getrlimit(RLIMIT_FSIZE, &previous) == 0);
+    const auto previousHandler = std::signal(SIGXFSZ, SIG_IGN);
+    SUBCASE("write error") {
+        const rlimit limited{.rlim_cur = 64, .rlim_max = previous.rlim_max};
+        REQUIRE(::setrlimit(RLIMIT_FSIZE, &limited) == 0);
+        reason = "File too large";
+    }
+    SUBCASE("missing directory") {
+        path = tools.filePath("missing/scan.json.gz");
+        reason = "No such file or directory";
+    }
+    window.saveScanTo({.path = path, .replace = true});
+    const bool finished = QTest::qWaitFor([&] { return !window.operationActive(); }, 5000);
+    ::setrlimit(RLIMIT_FSIZE, &previous);
+    std::signal(SIGXFSZ, previousHandler);
+    REQUIRE(finished);
+
+    const auto *box = window.findChild<QMessageBox *>();
+    REQUIRE(box);
+    CHECK(box->text() == "Could not save the scan to “" + path + "”. " + reason);
+    CHECK(window.saveScanAction_->isEnabled());
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+    CHECK(readFile(tools.filePath("scan.json.gz")) == "data");
+}
+
+void OperationTest::stoppedSave() {
+    addManyFiles();
+    const QString path = tools.filePath("scan.json.gz");
+    writeFile(path);
+    window.saveScanTo({.path = path, .replace = true});
+    JobProgressDialog *progress = saveProgress();
+    REQUIRE(progress);
+    CHECK(progress->findChild<QProgressBar *>()->maximum() == 0); // indeterminate
+    CHECK(labelWith(*progress, "Saving scan…"));
+    press(*progress, "Stop");
+    waitUntil([&] { return !window.operationActive(); });
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(window.saveScanAction_->isEnabled());
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+    CHECK(readFile(path) == "data");
+}
+
+void OperationTest::stopWhileSaveEnds() {
+    const QString path = tools.filePath("scan.json.gz");
+    writeFile(path);
+    std::binary_semaphore reached{0}, pressed{0};
+    const auto pause = [&] {
+        reached.release();
+        pressed.acquire();
+        return 0;
+    };
+    bool saved = false;
+    SystemCallHooks pauses;
+    SUBCASE("before the file is replaced") {
+        pauses.fsync = pause;
+    }
+    SUBCASE("too late") {
+        saved = true;
+        pauses.rename = pause;
+    }
+    const ScopedHooks scoped(pauses);
+    window.saveScanTo({.path = path, .replace = true});
+    const bool paused = reached.try_acquire_for(std::chrono::seconds(5));
+    auto *progress = saveProgress();
+    if (progress) {
+        press(*progress, "Stop");
+        CHECK(labelWith(*progress, saved ? "Finishing…" : "Stopping…"));
+    }
+    pressed.release();
+    waitUntil([&] { return !window.operationActive(); });
+    CHECK(paused);
+    CHECK(progress);
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+    CHECK((readFile(path) != "data") == saved);
+}
+
+void OperationTest::closeDuringSave() {
+    const QString path = tools.filePath("scan.json.gz");
+    writeFile(path);
+    {
+        OperationTest closing;
+        closing.addManyFiles();
+        closing.window.saveScanTo({.path = path, .replace = true});
+        CHECK(closing.window.activeOp_ == Operation::Save);
+    }
+    CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
+    CHECK(readFile(path) == "data");
+}
+
+TEST_CASE("a saved file gets a name from the scan and always the same suffix") {
+    const int64_t time = QDateTime(QDate(2026, 12, 23), QTime(14, 5)).toSecsSinceEpoch();
+    CHECK(suggestedScanFileName("/home/user", time) == "ldirstat-user-2026-12-23.json.gz");
+    CHECK(suggestedScanFileName("/home/node.js/", time) == "ldirstat-node.js-2026-12-23.json.gz");
+    CHECK(suggestedScanFileName("/tmp/%2", time) == "ldirstat-%2-2026-12-23.json.gz");
+    CHECK(suggestedScanFileName("/", time) == "ldirstat-root-2026-12-23.json.gz");
+
+    CHECK(withScanFileSuffix("/tmp/a.json.gz") == "/tmp/a.json.gz");
+    CHECK(withScanFileSuffix("/tmp/a.JSON.GZ") == "/tmp/a.JSON.GZ");
+    CHECK(withScanFileSuffix("/tmp/a.json") == "/tmp/a.json.gz");
+    CHECK(withScanFileSuffix("/tmp/node.js") == "/tmp/node.js.json.gz");
+}
+
+TEST_CASE("a failed save names the file, or the directory that is full") {
+    using Kind = SavedScanError::Kind;
+    CHECK(saveErrorMessage("/data/a.json.gz", {}).isEmpty());
+    CHECK(saveErrorMessage("/data/a.json.gz", {.kind = Kind::Cancelled}).isEmpty());
+    CHECK(saveErrorMessage("/data/a.json.gz", {.kind = Kind::Io, .systemError = ENOSPC})
+          == "Could not save the scan. There is not enough space in “/data”.");
+    CHECK(saveErrorMessage("/data/%2.json.gz", {.kind = Kind::Io, .systemError = EIO})
+          == "Could not save the scan to “/data/%2.json.gz”. Input/output error");
+    CHECK(saveErrorMessage("/data/a.json.gz", {.kind = Kind::Damaged}).contains("contradictory data"));
+}
+
+TEST_CASE("a scan file is private while it is written and replaces the previous one only when it is complete") {
+    const QTemporaryDir dir;
+    const QString path = dir.filePath("scan.json.gz");
+    writeFile(path, "previous");
+    REQUIRE(::chmod(QFile::encodeName(path).constData(), 0644) == 0);
+    SavedScanError result;
+    SystemCallHooks failures;
+    bool stopped = false;
+    QString expected;
+    const QString full = "Could not save the scan. There is not enough space in “" + dir.path() + "”.";
+    SUBCASE("complete") {}
+    SUBCASE("stopped after the last write") {
+        stopped = true;
+    }
+    SUBCASE("full disk during a write") {
+        result = {.kind = SavedScanError::Kind::Io, .systemError = ENOSPC};
+        expected = full;
+    }
+    SUBCASE("full disk during the sync") {
+        failures.fsync = [] {
+            return ENOSPC;
+        };
+        expected = full;
+    }
+    SUBCASE("full disk during the replacement") {
+        failures.rename = [] {
+            return ENOSPC;
+        };
+        expected = full;
+    }
+    SUBCASE("a filesystem that cannot sync") {
+        failures.fsync = [] {
+            return EINVAL;
+        };
+    }
+    const bool complete = !stopped && expected.isEmpty();
+    const ScopedHooks scoped(failures);
+    const QString message = writeScanFile({.path = path, .replace = true}, [&](int fd) {
+        struct stat st{};
+        CHECK(::fstat(fd, &st) == 0);
+        CHECK((st.st_mode & 07777) == 0600);
+        CHECK(::write(fd, "new", 3) == 3);
+        CHECK(readFile(path) == "previous");
+        return result;
+    }, [&] { return !stopped; });
+    CHECK(message == expected);
+    CHECK(readFile(path) == (complete ? "new" : "previous"));
+    CHECK(fileMode(path) == (complete ? 0600 : 0644));
+    CHECK(filesIn(dir) == QStringList{"scan.json.gz"});
+}
+
+TEST_CASE("a file that appears during the save is not replaced") {
+    const QTemporaryDir dir;
+    const QString path = dir.filePath("scan.json.gz");
+    SystemCallHooks failures;
+    SUBCASE("in one step") {}
+    SUBCASE("on a filesystem that cannot refuse a replacement") {
+        failures.renameat2 = [] {
+            return EINVAL;
+        };
+    }
+    const ScopedHooks scoped(failures);
+    const auto save = [&](bool createOther) {
+        return writeScanFile({.path = path}, [](int fd) {
+            CHECK(::write(fd, "new", 3) == 3);
+            return SavedScanError{};
+        }, [&] {
+            if (createOther) writeFile(path, "other");
+            return true;
+        });
+    };
+    CHECK(save(true) == "Could not save the scan to “" + path + "”. Another program created this file in the meantime.");
+    CHECK(readFile(path) == "other");
+    CHECK(filesIn(dir) == QStringList{"scan.json.gz"});
+
+    REQUIRE(QFile::remove(path));
+    CHECK(save(false).isEmpty());
+    CHECK(readFile(path) == "new");
+    CHECK(filesIn(dir) == QStringList{"scan.json.gz"});
+
+    // A failure must not leave the empty file that reserved the name.
+    REQUIRE(QFile::remove(path));
+    if (!hooks.renameat2)
+        hooks.renameat2 = [] {
+            return ENOSPC;
+        };
+    hooks.rename = [] {
+        return ENOSPC;
+    };
+    CHECK(save(false).contains("not enough space"));
+    CHECK(filesIn(dir).isEmpty());
+}
+
+TEST_CASE("a scan is saved only if the file can be made private") {
+    const QTemporaryDir dir;
+    const QString path = dir.filePath("scan.json.gz");
+    SystemCallHooks failures;
+    mode_t mask = 0777; // creates files that not even the owner can read
+    bool allowed = false;
+    SUBCASE("under any creation mask") {
+        allowed = true;
+    }
+    SUBCASE("the change fails") {
+        failures.fchmod = [] {
+            return EPERM;
+        };
+        mask = 0277;
+    }
+    const ScopedHooks scoped(failures);
+    const mode_t previous = ::umask(mask);
+    bool written = false;
+    const QString message = writeScanFile({.path = path}, [&](int) {
+        written = true;
+        return SavedScanError{};
+    }, [] { return true; });
+    ::umask(previous);
+    CHECK(written == allowed);
+    CHECK(message.isEmpty() == allowed);
+    CHECK(message.contains("readable only by you") != allowed);
+    CHECK(filesIn(dir).size() == (allowed ? 1 : 0));
+    if (allowed) CHECK(fileMode(path) == 0600);
+}
+
+TEST_CASE("saving over a link replaces its file, and a write-protected file stays") {
+    const QTemporaryDir dir;
+    const QString path = dir.filePath("scan.json.gz");
+    const QString link = dir.filePath("link.json.gz");
+    writeFile(path, "previous");
+    REQUIRE(QFile::link(path, link));
+    const auto save = [&] {
+        return writeScanFile({.path = link, .replace = true}, [](int fd) {
+            CHECK(::write(fd, "new", 3) == 3);
+            return SavedScanError{};
+        }, [] { return true; });
+    };
+    if (::geteuid() != 0) { // root can write it
+        REQUIRE(::chmod(QFile::encodeName(path).constData(), 0400) == 0);
+        CHECK(save() == "Could not save the scan to “" + link + "”. Permission denied");
+        CHECK(readFile(path) == "previous");
+        REQUIRE(::chmod(QFile::encodeName(path).constData(), 0600) == 0);
+    }
+    CHECK(save().isEmpty());
+    CHECK(readFile(path) == "new");
+    CHECK(QFileInfo(link).isSymbolicLink());
+}
+
+TEST_CASE("the Actions menu rescans and saves, only where a live scan is shown") {
+    OperationTest().actionsMenu();
+}
+
+TEST_CASE("a save writes a private file that can be loaded") {
+    OperationTest().saveReplacesFile();
+}
+
+TEST_CASE("the save dialogs complete the name and protect other files") {
+    OperationTest().saveDialogs();
+}
+
+TEST_CASE("saving an incomplete scan shows a warning") {
+    OperationTest().saveOfIncompleteScan();
+}
+
+TEST_CASE("nothing is saved if the scan or the operation changes during the file dialog") {
+    OperationTest().saveAfterScanChanged();
+}
+
+TEST_CASE("a failed save reports the reason and keeps the previous file") {
+    OperationTest().failedSave();
+}
+
+TEST_CASE("a stopped save reports nothing and keeps the previous file") {
+    OperationTest().stoppedSave();
+}
+
+TEST_CASE("Stop keeps the previous file until the save can only finish") {
+    OperationTest().stopWhileSaveEnds();
+}
+
+TEST_CASE("closing the window during a save keeps the previous file") {
+    OperationTest().closeDuringSave();
 }
 
 TEST_CASE("a live scan allows every action on its files") {

@@ -104,11 +104,41 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
                                                 MainWindow::tr("Overview"));
     QObject::connect(w->overviewAction_, &QAction::triggered, w, &MainWindow::onOverview);
 
-    w->rescanAction_ = w->toolbar_->addAction(themedIcon(w, QStringLiteral("view-refresh-symbolic"), QStyle::SP_BrowserReload),
-                                              MainWindow::tr("Rescan"));
-    w->rescanAction_->setShortcut(QKeySequence(Qt::Key_F5));
-    w->rescanAction_->setAutoRepeat(false);
-    QObject::connect(w->rescanAction_, &QAction::triggered, w, &MainWindow::onRescan);
+    auto *actionsButton = new QToolButton(w->toolbar_);
+    actionsButton->setIcon(themedIcon(w, QStringLiteral("open-menu-symbolic"), QStyle::SP_FileDialogDetailedView));
+    actionsButton->setText(MainWindow::tr("Actions"));
+    actionsButton->setPopupMode(QToolButton::InstantPopup);
+    actionsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    actionsButton->setFocusPolicy(Qt::NoFocus);
+    auto *actionsMenu = new QMenu(actionsButton);
+    actionsButton->setMenu(actionsMenu);
+    w->actionsMenuAction_ = w->toolbar_->addWidget(actionsButton);
+
+    const auto configureScanAction = [w, actionsMenu](QAction *&action,
+                                                      const QString &iconName,
+                                                      QStyle::StandardPixmap fallback,
+                                                      const QString &text,
+                                                      const QKeySequence &shortcut,
+                                                      auto slot) {
+        action = actionsMenu->addAction(themedIcon(w, iconName, fallback), text);
+        action->setShortcut(shortcut);
+        action->setShortcutVisibleInContextMenu(true); // some desktops hide it in the menu of a button
+        action->setAutoRepeat(false);
+        w->addAction(action); // the shortcut must work while the toolbar has no space for the button
+        QObject::connect(action, &QAction::triggered, w, slot);
+    };
+    configureScanAction(w->rescanAction_,
+                        QStringLiteral("view-refresh-symbolic"),
+                        QStyle::SP_BrowserReload,
+                        MainWindow::tr("Rescan"),
+                        QKeySequence(Qt::Key_F5),
+                        &MainWindow::onRescan);
+    configureScanAction(w->saveScanAction_,
+                        QStringLiteral("document-save-symbolic"),
+                        QStyle::SP_DialogSaveButton,
+                        MainWindow::tr("Save Scan…"),
+                        QKeySequence(Qt::CTRL | Qt::Key_S),
+                        &MainWindow::onSaveScan);
 
     auto configureEntryAction = [w](QAction *&action,
                                     const QString &iconName,

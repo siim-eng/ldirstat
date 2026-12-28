@@ -96,6 +96,7 @@ add_library(ldirstat_ui STATIC
     src/ui/rangeslider.cpp
     src/ui/recentdirectories.cpp
     src/ui/scanerrors.cpp
+    src/ui/scanfile.cpp
     src/ui/scanprogresswidget.cpp
     src/ui/welcomewidget.cpp
     src/ui/windowsettings.cpp

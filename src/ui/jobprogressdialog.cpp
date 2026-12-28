@@ -68,13 +68,18 @@ void JobProgressDialog::refresh() {
     bar_->setFormat(format);
     detailsLabel_->setText(progress.details);
     detailsLabel_->setVisible(!progress.details.isEmpty());
-    if (stopButton_->isEnabled()) statusLabel_->setText(progress.status);
+    if (!progress.canStop) stopButton_->setEnabled(false);
+    if (!stopping_) statusLabel_->setText(progress.status);
 }
 
 void JobProgressDialog::requestStop() {
     stopButton_->setEnabled(false);
-    statusLabel_->setText(tr("Stopping…"));
     stop_();
+    stopping_ = poll_().canStop;
+    if (stopping_)
+        statusLabel_->setText(tr("Stopping…"));
+    else
+        refresh();
 }
 
 } // namespace ldirstat

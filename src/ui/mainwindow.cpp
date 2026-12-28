@@ -2,6 +2,7 @@
 #include "appsettings.h"
 #include "mainwindowbuilder.h"
 
+#include "capacityformat.h"
 #include "clipboardutil.h"
 #include "dedup/duplicateswindow.h"
 #include "dirlistview.h"
@@ -17,6 +18,7 @@
 #include "mountspacebar.h"
 #include "recentdirectories.h"
 #include "scanerrors.h"
+#include "scanfile.h"
 #include "scanprogresswidget.h"
 #include "welcomewidget.h"
 #include "windowsettings.h"
@@ -25,6 +27,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -37,6 +40,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
@@ -52,8 +56,21 @@
 #include <QWindow>
 
 #include <algorithm>
+#include <atomic>
 
 namespace ldirstat {
+namespace {
+
+// Does not wait for the user. The text can contain file names, so it is never formatted.
+void showWarning(QWidget *parent, const QString &title, const QString &text) {
+    auto *box = new QMessageBox(QMessageBox::Warning, title, {}, QMessageBox::Ok, parent);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setTextFormat(Qt::PlainText);
+    box->setText(text);
+    box->open();
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
     : QMainWindow(parent),
@@ -92,6 +109,7 @@ MainWindow::~MainWindow() {
     // Request Stop and join before the stores or the origin are torn down.
     removalWorker_ = {};
     removal_.reset();
+    saveWorker_ = {};
 
     // File List jobs read the stores: join them before anything else is torn down.
     fileListHub_->closeAll();
@@ -294,8 +312,12 @@ void MainWindow::updateActions() {
     for (QAction *action : {trashEntryAction_, deleteEntryPermanentlyAction_})
         action->setEnabled(selected && live && currentEntry_ != currentRoot_);
 
-    rescanAction_->setVisible(viewStack_->currentWidget() != welcomeWidget_ && scanInfo_.origin != ScanInfo::Origin::Saved);
-    rescanAction_->setEnabled(live);
+    const bool scanShown = viewStack_->currentWidget() != welcomeWidget_ && scanInfo_.origin != ScanInfo::Origin::Saved;
+    actionsMenuAction_->setVisible(scanShown);
+    for (QAction *action : {rescanAction_, saveScanAction_}) {
+        action->setVisible(scanShown);
+        action->setEnabled(live);
+    }
 }
 
 bool MainWindow::dirListSelectionIsActive() const {
@@ -765,6 +787,125 @@ void MainWindow::onOverview() {
 
 void MainWindow::onRescan() {
     if (canModifyLiveFiles() && !lastScanPath_.isEmpty()) startScan(lastScanPath_);
+}
+
+void MainWindow::onSaveScan() {
+    if (!canModifyLiveFiles()) return;
+
+    const uint64_t document = scanInfo_.documentGeneration;
+    const ScanFileTarget target = askForSaveTarget();
+    // The dialogs run an event loop, in which the scan can change.
+    if (!target.path.isEmpty() && document == scanInfo_.documentGeneration) saveScanTo(target);
+}
+
+ScanFileTarget MainWindow::askForSaveTarget() {
+    if (scanner_.truncated() || !scanner_.problems().refs.empty()) {
+        QMessageBox warning(QMessageBox::Warning,
+                            tr("Save Scan"),
+                            tr("This scan is incomplete. The missing entries will also be missing from the saved file."),
+                            QMessageBox::Cancel,
+                            this);
+        QPushButton *saveButton = warning.addButton(tr("Save Anyway…"), QMessageBox::AcceptRole);
+        warning.setDefaultButton(saveButton);
+        warning.exec();
+        if (warning.clickedButton() != saveButton) return {};
+    }
+
+    QString path = QDir::home().filePath(suggestedScanFileName(pathForEntry(currentRoot_), scanInfo_.details.scannedAt));
+    while (true) {
+        // The file dialog would ask about the name without the suffix.
+        path = QFileDialog::getSaveFileName(this,
+                                            tr("Save Scan"),
+                                            path,
+                                            tr("Saved scans (*.json.gz)"),
+                                            nullptr,
+                                            QFileDialog::DontConfirmOverwrite);
+        if (path.isEmpty()) return {};
+        path = withScanFileSuffix(path);
+        const QFileInfo existing(path);
+        if (!existing.exists() && !existing.isSymbolicLink()) return {.path = path};
+
+        QMessageBox replaceBox(QMessageBox::Warning,
+                               tr("Save Scan"),
+                               tr("“%1” already exists. Do you want to replace it?").arg(path),
+                               QMessageBox::Yes | QMessageBox::No,
+                               this);
+        replaceBox.setTextFormat(Qt::PlainText);
+        replaceBox.setDefaultButton(QMessageBox::No);
+        if (replaceBox.exec() == QMessageBox::Yes) return {.path = path, .replace = true};
+    }
+}
+
+void MainWindow::saveScanTo(const ScanFileTarget &target) {
+    if (!canModifyLiveFiles()) return;
+    beginOperation(Operation::Save);
+
+    enum class Phase : uint8_t {
+        Writing,
+        Stopping,
+        Finishing
+    };
+    struct State {
+        std::atomic<uint64_t> entries{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<Phase> phase{Phase::Writing};
+
+        // Either Stop or the worker ends the writing, never both. So a file is not replaced after "Stopping…".
+        bool endWriting(Phase next) {
+            Phase expected = Phase::Writing;
+            return phase.compare_exchange_strong(expected, next);
+        }
+    };
+    const auto state = std::make_shared<State>();
+    const auto poll = [state]() -> JobProgress {
+        const bool finishing = state->phase == Phase::Finishing;
+        return {.status = finishing ? tr("Finishing…") : tr("Saving scan…"),
+                .details = tr("Entries: %1 · Written: %2")
+                               .arg(QLocale().toString(static_cast<qulonglong>(state->entries.load())),
+                                    formatCapacity(state->bytes.load())),
+                .canStop = !finishing};
+    };
+    const auto requestStop = [this, state] {
+        if (state->endWriting(Phase::Stopping)) saveWorker_.request_stop();
+    };
+    QPointer<QDialog> progress = new JobProgressDialog(this, tr("Save Scan"), poll, requestStop);
+
+    const auto done = [this, progress, tag = operationTag()](const QString &error) {
+        delete progress.data(); // it blocks every window, so even a stale result must take it down
+        if (!isCurrent(tag)) return;
+        if (saveWorker_.joinable()) saveWorker_.join();
+        endOperation();
+        if (!error.isEmpty()) showWarning(this, tr("Save Failed"), error);
+    };
+
+    SavedScanInfo info = scanInfo_.details;
+    info.version = QApplication::applicationVersion().toStdString();
+    info.exportedAt = QDateTime::currentSecsSinceEpoch();
+    const int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
+    try {
+        saveWorker_ = std::jthread(
+            [this, target, root = currentRoot_, info = std::move(info), workers, state, done](const std::stop_token &stop) {
+            const auto write = [&](int fd) {
+                return saveScan(fd,
+                                entryStore_,
+                                nameStore_,
+                                root,
+                                scanner_.devices(),
+                                info,
+                                workers,
+                                stop,
+                                state->entries,
+                                state->bytes);
+            };
+            const auto beginPublish = [&] {
+                return !stop.stop_requested() && state->endWriting(Phase::Finishing);
+            };
+            const QString error = writeScanFile(target, write, beginPublish);
+            QMetaObject::invokeMethod(this, [done, error] { done(error); }, Qt::QueuedConnection);
+        });
+    } catch (const std::system_error &e) {
+        done(saveErrorMessage(target.path, {.kind = SavedScanError::Kind::Io, .systemError = e.code().value()}));
+    }
 }
 
 void MainWindow::startScan(const QString &path) {
@@ -1287,13 +1428,7 @@ void MainWindow::confirmRemoval() {
 }
 
 void MainWindow::finishRemoval(const QString &message) {
-    if (!message.isEmpty()) {
-        auto *box = new QMessageBox(QMessageBox::Warning, removal_->title(), {}, QMessageBox::Ok, removalParent());
-        box->setAttribute(Qt::WA_DeleteOnClose);
-        box->setTextFormat(Qt::PlainText);
-        box->setText(message);
-        box->open();
-    }
+    if (!message.isEmpty()) showWarning(removalParent(), removal_->title(), message);
     removal_.reset();
     removalOrigin_.clear();
     endOperation();
