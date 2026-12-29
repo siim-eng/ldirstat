@@ -33,6 +33,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
 #include <QHeaderView>
 #include <QImage>
 #include <QKeyEvent>
@@ -47,6 +48,7 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QStyle>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
@@ -1669,11 +1671,12 @@ VolumeInfo measuredVolume() {
 }
 
 QPalette capacityPalette(bool dark = false) {
+    // Breeze Dark's Mid is close to the button background, especially on an empty track.
     QPalette palette;
-    palette.setColor(QPalette::Button, dark ? QColor("#303030") : QColor("#efefef"));
-    palette.setColor(QPalette::ButtonText, dark ? Qt::white : Qt::black);
-    palette.setColor(QPalette::Mid, dark ? QColor("#555566") : QColor("#bcbccc"));
-    palette.setColor(QPalette::Highlight, dark ? QColor("#84c8ff") : QColor("#2372ad"));
+    palette.setColor(QPalette::Button, dark ? QColor("#292c30") : QColor("#efefef"));
+    palette.setColor(QPalette::ButtonText, dark ? QColor("#fcfcfc") : Qt::black);
+    palette.setColor(QPalette::Mid, dark ? QColor("#1c1f21") : QColor("#bcbccc"));
+    palette.setColor(QPalette::Highlight, dark ? QColor("#3daee9") : QColor("#2372ad"));
     return palette;
 }
 
@@ -1687,7 +1690,9 @@ PaintedBar paintedBar(QPushButton &button) {
     QImage image(button.size(), QImage::Format_RGB32);
     button.render(&image);
     const QColor fill = button.palette().highlight().color();
-    const QColor rest = button.palette().mid().color();
+    // Expected 3:1 blends of Button and ButtonText in the two test palettes.
+    const bool dark = button.palette().button().color().lightness() < 128;
+    const QColor rest = dark ? QColor("#5d6063") : QColor("#b3b3b3");
     for (int y = 4; y < image.height() - 4; ++y) {
         int x = 0;
         while (x < image.width()) {
@@ -1713,7 +1718,12 @@ PaintedBar paintedBar(QPushButton &button) {
 
 TEST_CASE("the welcome screen fills the unavailable fraction and labels the available fraction") {
     WelcomeWidget welcome;
-    welcome.setPalette(capacityPalette());
+    SUBCASE("light") {
+        welcome.setPalette(capacityPalette());
+    }
+    SUBCASE("Breeze Dark") {
+        welcome.setPalette(capacityPalette(true));
+    }
     auto volume = measuredVolume();
     const auto check = [&](uint64_t available, double percent) {
         CAPTURE(available);
@@ -1754,7 +1764,9 @@ TEST_CASE("the welcome screen drops stale bars and keeps only reliable capacity 
         CHECK(button->text().section('\n', -1) == lastLine);
         CHECK_FALSE(button->accessibleDescription().contains('%'));
     };
-    volume.totalBytes = volume.availBytes = 0;
+    volume.totalBytes = 0;
+    check("Mounted");
+    volume.availBytes = 0;
     check("Mounted");
     volume = measuredVolume();
     volume.availBytes = volume.totalBytes + 1;
@@ -1822,6 +1834,60 @@ TEST_CASE("the welcome screen keeps a capacity bar inside one accessible filesys
     CHECK(scans.size() == 3);
     welcome.setBusy(false);
     CHECK(button->isEnabled());
+}
+
+TEST_CASE("the welcome screen keeps a filesystem header on three lines when there is room") {
+    VolumeInfo volume;
+    SUBCASE("network share") {
+        volume.devicePath = "nas.local:/volume1/media-library";
+        volume.mountPoint = "/media";
+        volume.fsType = "nfs";
+        volume.kind = FileSystemType::Network;
+        volume.mounted = true;
+    }
+    SUBCASE("labeled USB drive") {
+        volume.devicePath = "/dev/sdb1";
+        volume.label = "Portable family archive";
+        volume.fsType = "exfat";
+        volume.kind = FileSystemType::Real;
+        volume.removable = true;
+    }
+    WelcomeWidget welcome;
+    welcome.populate({volume}, {});
+    welcome.resize(1600, 800);
+    welcome.show();
+    QApplication::processEvents();
+    auto *button = fileSystemButton(welcome, QString::fromStdString(volume.devicePath));
+    REQUIRE(button);
+    // At the full window width only the explicit line breaks remain.
+    CHECK(button->height() == button->heightForWidth(welcome.width()));
+}
+
+TEST_CASE("the welcome screen wraps the label and read-only status at word boundaries") {
+    auto volume = measuredVolume();
+    volume.label = "External Backup Drive";
+    volume.mounted = false;
+    volume.readOnly = true;
+    WelcomeWidget welcome;
+    welcome.populate({volume}, {});
+    auto *button = fileSystemButton(welcome, "/dev/test");
+    REQUIRE(button);
+
+    QFont font("monospace");
+    font.setPixelSize(26);
+    button->setFont(font);
+    const auto metrics = button->fontMetrics();
+    const int margin = button->style()->pixelMetric(QStyle::PM_ButtonMargin, nullptr, button) + 4;
+    const auto check = [&](int columns, const QString &status) {
+        CAPTURE(columns);
+        const int labelWidth = metrics.horizontalAdvance(QString(columns, 'M')) + 1;
+        const int width = 2 * margin + button->iconSize().width() + 6 + labelWidth;
+        const QString lines = "External\nBackup\nDrive\n(ext4)\n/dev/test\n" + status;
+        const int expected = 2 * margin + metrics.size(0, lines).height() + 6 + metrics.size(0, "120.0 GB").height();
+        CHECK(button->heightForWidth(width) == expected);
+    };
+    check(10, "Not\nmounted\n(read-\nonly)");
+    check(11, "Not mounted\n(read-only)");
 }
 
 TEST_CASE("the welcome screen resizes the bars and makes room for wrapped measurements") {

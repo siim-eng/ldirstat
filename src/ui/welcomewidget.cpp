@@ -20,6 +20,8 @@
 #include <QStyle>
 #include <QStyleOptionButton>
 #include <QStylePainter>
+#include <QTextLayout>
+#include <QTextOption>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -84,13 +86,42 @@ VolumeCapacity volumeCapacity(const VolumeInfo &volume) {
     if (!volume.mounted) return {volume.sizeBytes ? formatCapacity(volume.sizeBytes) : WelcomeWidget::tr("Size unavailable"), {}};
     const auto total = volume.totalBytes;
     const auto available = volume.availBytes;
-    if (volume.kind != FileSystemType::Real || (total == 0 && available == 0) || (total && available > total))
-        return {WelcomeWidget::tr("Mounted"), {}};
+    const bool zfs = volume.fsType == "zfs";
+    const bool measured = total > 0 ? available <= total : zfs && available > 0;
+    if (volume.kind != FileSystemType::Real || !measured) return {WelcomeWidget::tr("Mounted"), {}};
 
     const auto text = formatAvailableSpace(volume.fsType, available, total);
-    if (volume.fsType == "zfs" || total == 0) return {text, {}};
+    if (zfs) return {text, {}};
     // The part unavailable to this user includes blocks reserved for privileged users.
     return {text, static_cast<double>(total - available) / total};
+}
+
+QColor capacityTrackColor(const QPalette &palette) {
+    // Mid can be almost the same as the button face in dark themes.
+    const QColor base = palette.button().color();
+    const QColor text = palette.buttonText().color();
+    const auto blend = [](int background, int foreground) {
+        return (3 * background + foreground) / 4;
+    };
+    return {blend(base.red(), text.red()), blend(base.green(), text.green()), blend(base.blue(), text.blue())};
+}
+
+int wrapText(QTextLayout &text,
+             int width,
+             Qt::Alignment alignment,
+             QTextOption::WrapMode mode = QTextOption::WrapAtWordBoundaryOrAnywhere) {
+    QTextOption option(alignment);
+    option.setWrapMode(mode);
+    text.setTextOption(option);
+    text.beginLayout();
+    qreal height = 0;
+    for (auto line = text.createLine(); line.isValid(); line = text.createLine()) {
+        line.setLineWidth(std::max(1, width));
+        line.setPosition({0, height});
+        height += line.height();
+    }
+    text.endLayout();
+    return qCeil(height);
 }
 
 class FileSystemButton final : public QPushButton {
@@ -108,6 +139,9 @@ public:
         setAccessibleDescription(volume.mounted
                                      ? WelcomeWidget::tr("Scan %1. %2").arg(mount, capacity_.text)
                                      : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device, state, capacity_.text));
+        // QTextLayout takes a single paragraph with explicit line separators.
+        details_.replace('\n', QChar::LineSeparator);
+        capacity_.text.replace('\n', QChar::LineSeparator);
         // Keep the percentage with its label when the caption wraps.
         capacity_.text.replace(QStringLiteral("% "), QStringLiteral("%\u00a0"));
         setIcon(volumeIcon(this, volume));
@@ -120,13 +154,17 @@ public:
     QSize minimumSizeHint() const override { return {220, 90}; }
 
     QSize sizeHint() const override {
-        const int width = std::clamp(QPushButton::sizeHint().width(), minimumSizeHint().width(), 360);
+        ensurePolished();
+        const auto metrics = fontMetrics();
+        const int header = iconSpace() + metrics.size(0, details_).width();
+        const int caption = metrics.size(0, capacity_.text).width();
+        const int width = std::clamp(std::max(header, caption) + 2 * contentMargin(), minimumSizeHint().width(), 360);
         return {width, heightForWidth(width)};
     }
 
     int heightForWidth(int width) const override {
-        const auto layout = measure(width);
-        return std::max(minimumSizeHint().height(), layout.height() + 2 * layout.margin);
+        const Layout layout(*this, width);
+        return std::max(minimumSizeHint().height(), layout.height + 2 * layout.margin);
     }
 
 protected:
@@ -146,8 +184,8 @@ protected:
         option.icon = {};
         painter.drawControl(QStyle::CE_PushButton, option);
 
-        const auto layout = measure(width());
-        int y = (height() - layout.height()) / 2;
+        const Layout layout(*this, width());
+        int y = (height() - layout.height) / 2;
         const QRect header(layout.margin, y, width() - 2 * layout.margin, layout.headerHeight);
         const QRect iconArea(header.topLeft(), QSize(iconSize().width(), header.height()));
         icon().paint(&painter,
@@ -155,48 +193,50 @@ protected:
                      Qt::AlignCenter,
                      isEnabled() ? QIcon::Normal : QIcon::Disabled);
         painter.setPen(option.palette.buttonText().color());
-        const auto label = header.adjusted(iconSize().width() + kGap, 0, 0, 0);
-        painter.drawText(QStyle::visualRect(layoutDirection(), header, label), kDetailsFlags, details_);
+        const auto label = QStyle::visualRect(layoutDirection(), header, header.adjusted(iconSpace(), 0, 0, 0));
+        layout.details.draw(&painter, label.topLeft());
         y += layout.headerHeight + kGap;
         if (capacity_.fill) {
             const QRect track(header.left(), y, header.width(), kBarHeight);
-            painter.fillRect(track, option.palette.mid());
+            painter.fillRect(track, capacityTrackColor(option.palette));
             const QRect fill(track.topLeft(), QSize(qRound(track.width() * *capacity_.fill), kBarHeight));
             painter.fillRect(QStyle::visualRect(layoutDirection(), track, fill), option.palette.highlight());
             y += kBarHeight + kGap;
         }
-        painter.drawText(QRect(header.left(), y, header.width(), layout.captionHeight), layout.captionFlags, capacity_.text);
+        layout.caption.draw(&painter, QPoint(header.left(), y));
     }
 
 private:
     static constexpr int kBarHeight = 8;
     static constexpr int kGap = 6;
-    static constexpr int kDetailsFlags = Qt::AlignVCenter | Qt::TextWrapAnywhere;
 
     struct Layout {
+        QTextLayout details;
+        QTextLayout caption;
         int margin;
         int headerHeight;
-        int captionHeight;
-        int captionFlags;
-        int barSpace;
+        int height;
 
-        int height() const { return headerHeight + kGap + barSpace + captionHeight; }
+        Layout(const FileSystemButton &button, int width)
+            : details(button.details_, button.font(), &button),
+              caption(button.capacity_.text, button.font(), &button),
+              margin(button.contentMargin()) {
+            const int inner = width - 2 * margin;
+            const int textHeight = wrapText(details, inner - button.iconSpace(), Qt::AlignLeading);
+            headerHeight = std::max(button.iconSize().height(), textHeight);
+            int captionHeight = wrapText(caption, inner, Qt::AlignHCenter, QTextOption::WordWrap);
+            if (caption.minimumWidth() > inner) {
+                // Allow a break after the percentage before splitting any oversized word.
+                caption.setText(caption.text().replace(QStringLiteral("%\u00a0"), QStringLiteral("% ")));
+                captionHeight = wrapText(caption, inner, Qt::AlignHCenter);
+            }
+            height = headerHeight + kGap + captionHeight;
+            if (button.capacity_.fill) height += kBarHeight + kGap;
+        }
     };
 
-    Layout measure(int width) const {
-        const int margin = style()->pixelMetric(QStyle::PM_ButtonMargin, nullptr, this) + 4;
-        const int inner = std::max(1, width - 2 * margin);
-        const auto metrics = fontMetrics();
-        const int labelWidth = std::max(1, inner - iconSize().width() - kGap);
-        const int details = metrics.boundingRect(0, 0, labelWidth, 0, kDetailsFlags, details_).height();
-        int flags = Qt::AlignCenter | Qt::TextWordWrap;
-        auto caption = metrics.boundingRect(0, 0, inner, 0, flags, capacity_.text);
-        if (caption.width() > inner) {
-            flags = Qt::AlignCenter | Qt::TextWrapAnywhere;
-            caption = metrics.boundingRect(0, 0, inner, 0, flags, capacity_.text);
-        }
-        return {margin, std::max(iconSize().height(), details), caption.height(), flags, capacity_.fill ? kBarHeight + kGap : 0};
-    }
+    int contentMargin() const { return style()->pixelMetric(QStyle::PM_ButtonMargin, nullptr, this) + 4; }
+    int iconSpace() const { return iconSize().width() + kGap; }
 
     QString details_;
     VolumeCapacity capacity_;
