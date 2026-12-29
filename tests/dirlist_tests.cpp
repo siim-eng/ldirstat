@@ -37,10 +37,12 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QUrl>
+#include <QWheelEvent>
 
 #include <sys/stat.h>
 
 #include <chrono>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -116,6 +118,87 @@ DirListColumn *showTree(DirListView &view, const test::DialogTestTree &tree) {
 }
 
 } // namespace
+
+TEST_CASE("a directory with very many entries can be scrolled and filtered to its last row") {
+    test::DialogTestTree tree("/tree");
+    constexpr int kCount = 300'000;
+    EntryRef last;
+    for (int i = 0; i < kCount; ++i)
+        last = tree.file(tree.root, i + 1 < kCount ? "file" : "last", 1);
+    DirListView view;
+    auto *column = showTree(view, tree);
+    CHECK(column->rowCount() == kCount);
+    press(view, Qt::Key_End);
+    CHECK(column->focusedRef() == last);
+    const auto *bar = column->findChild<QScrollBar *>();
+    CHECK(bar->value() == bar->maximum());
+    CHECK(bar->maximum() + bar->pageStep() == kCount * DirListColumn::kRowHeight);
+    column->findChild<QLineEdit *>()->setText("last");
+    waitUntil([&] { return column->rowCount() == 1; });
+    CHECK(column->refAtRow(0) == last);
+}
+
+TEST_CASE("scrolling reaches every row, also with more pixels than an int can hold") {
+    static constexpr int kView = 100;
+    const auto check = [](int rows, int step) {
+        CAPTURE(rows);
+        const RowScroll scroll{.rows = rows, .rowHeight = DirListColumn::kRowHeight, .viewHeight = kView};
+        CHECK(scroll.pixelsPerStep() == step);
+        const int bottom = scroll.valueToShow(rows - 1, 0);
+        CHECK(bottom == scroll.maximum());
+        CHECK(scroll.rowAt(kView - 1, bottom) >= rows - 1);
+        CHECK(scroll.rowTop(rows - 1, bottom) >= 0);
+        CHECK(scroll.rowTop(rows - 1, bottom) + scroll.rowHeight <= kView);
+        CHECK(scroll.valueToShow(rows - 1, bottom) == bottom);
+        CHECK(scroll.valueToShow(0, bottom) == 0);
+
+        int rest = 0;
+        CHECK(scroll.valueAfterWheel(bottom, -120, rest) == bottom);
+        CHECK(scroll.valueAfterWheel(bottom, std::numeric_limits<int>::min(), rest) == bottom);
+        rest = 0;
+        CHECK(scroll.valueAfterWheel(0, 120, rest) == 0);
+        rest = 0;
+        CHECK(scroll.valueAfterWheel(bottom, 120, rest) == bottom - 120 / step);
+        // Small movements of a touchpad add up.
+        rest = 0;
+        int value = bottom;
+        for (int i = 0; i < scroll.rowHeight; ++i)
+            value = scroll.valueAfterWheel(value, 1, rest);
+        CHECK(value == bottom - scroll.rowHeight / step);
+    };
+    check(1000, 1);
+    check(97'612'893, 1); // the last count whose pixels fit
+    check(97'612'894, DirListColumn::kRowHeight);
+    check(std::numeric_limits<int>::max(), DirListColumn::kRowHeight);
+}
+
+TEST_CASE("the wheel stops at both ends of a directory list") {
+    test::DialogTestTree tree("/tree");
+    for (int i = 0; i < 100; ++i)
+        tree.file(tree.root, "file", 1);
+    DirListView view;
+    auto *column = showTree(view, tree);
+    const auto *bar = column->findChild<QScrollBar *>();
+    const auto wheel = [&](int delta) {
+        QWheelEvent event({10, 10},
+                          column->mapToGlobal(QPointF(10, 10)),
+                          {},
+                          {0, delta},
+                          Qt::NoButton,
+                          Qt::NoModifier,
+                          Qt::NoScrollPhase,
+                          false);
+        QApplication::sendEvent(column, &event);
+    };
+    wheel(-120);
+    CHECK(bar->value() == 120);
+    wheel(-1'000'000);
+    CHECK(bar->value() == bar->maximum());
+    wheel(-120);
+    CHECK(bar->value() == bar->maximum());
+    wheel(1'000'000);
+    CHECK(bar->value() == 0);
+}
 
 TEST_CASE("paging and range selection use the filtered rows and the current viewport") {
     test::DialogTestTree tree("/tree");

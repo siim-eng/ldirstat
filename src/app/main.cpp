@@ -8,7 +8,6 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QIcon>
 #include <QMutex>
 #include <QMutexLocker>
@@ -18,6 +17,7 @@
 #include <QTimer>
 
 #include "mainwindow.h"
+#include "startuppath.h"
 
 namespace {
 
@@ -64,20 +64,6 @@ void printError(const QString &message) {
     std::fprintf(stderr, "LDirStat: %s\n", qPrintable(message));
 }
 
-// Returns the canonical path of arg, or an empty string after printing why it can't be scanned.
-QString checkedScanDirectory(const QString &arg) {
-    const QFileInfo info(arg);
-    if (!info.exists()) {
-        printError(QStringLiteral("%1: no such file or directory").arg(arg));
-        return {};
-    }
-    if (!info.isDir()) {
-        printError(QStringLiteral("%1: not a directory").arg(arg));
-        return {};
-    }
-    return info.canonicalFilePath();
-}
-
 // QApplication aborts when it can't reach a display. --help and --version only print text,
 // so they run on a QCoreApplication instead and work over ssh or in scripts.
 bool requestsTextOnly(int argc, char *argv[]) {
@@ -93,9 +79,15 @@ bool requestsTextOnly(int argc, char *argv[]) {
 } // namespace
 
 int main(int argc, char *argv[]) {
-    // A lone plain argument is the directory: check it before QApplication needs a display.
+    // A lone plain argument is the path: check it before QApplication needs a display.
     // Anything with options (including Qt's own, such as -platform) is checked after parsing.
-    if (argc == 2 && argv[1][0] != '-' && checkedScanDirectory(QString::fromLocal8Bit(argv[1])).isEmpty()) return EXIT_FAILURE;
+    if (argc == 2 && argv[1][0] != '-') {
+        const auto startup = ldirstat::checkStartupPath(QString::fromLocal8Bit(argv[1]));
+        if (!startup.error.isEmpty()) {
+            printError(startup.error);
+            return EXIT_FAILURE;
+        }
+    }
 
     const bool textOnly = requestsTextOnly(argc, argv);
     std::unique_ptr<QCoreApplication> app;
@@ -114,29 +106,32 @@ int main(int argc, char *argv[]) {
     parser.setApplicationDescription(QStringLiteral("Analyze disk usage statistics by directory."));
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addPositionalArgument(QStringLiteral("directory"),
-                                 QStringLiteral("Directory to scan on startup."),
-                                 QStringLiteral("[directory]"));
+    parser.addPositionalArgument(QStringLiteral("path"),
+                                 QStringLiteral("Directory to scan, or saved scan to open, on startup."),
+                                 QStringLiteral("[path]"));
     parser.process(*app);
     if (textOnly) return EXIT_SUCCESS; // process() has already printed help or version and exited
 
     const QStringList positional = parser.positionalArguments();
     if (positional.size() > 1) {
-        printError(QStringLiteral("too many arguments; expected at most one directory"));
+        printError(QStringLiteral("too many arguments; expected at most one path"));
         return EXIT_FAILURE;
     }
 
-    QString scanPath;
+    ldirstat::StartupPath startup;
     if (!positional.isEmpty()) {
-        scanPath = checkedScanDirectory(positional.first());
-        if (scanPath.isEmpty()) return EXIT_FAILURE;
+        startup = ldirstat::checkStartupPath(positional.first());
+        if (!startup.error.isEmpty()) {
+            printError(startup.error);
+            return EXIT_FAILURE;
+        }
     }
 
     qInstallMessageHandler(fileMessageHandler);
 
-    ldirstat::MainWindow window(nullptr, scanPath.isEmpty());
+    ldirstat::MainWindow window(nullptr, !startup.isDirectory); // a file that can't be opened leaves the welcome screen
     window.show();
-    if (!scanPath.isEmpty()) QTimer::singleShot(0, &window, [&window, scanPath]() { window.scanDirectory(scanPath); });
+    if (!startup.path.isEmpty()) QTimer::singleShot(0, &window, [&window, startup]() { window.openStartupPath(startup); });
 
     return QApplication::exec();
 }

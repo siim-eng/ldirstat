@@ -117,7 +117,7 @@ FileListWindow::FileListWindow(FileListHub *hub,
     rootLabel_->setTextFormat(Qt::PlainText);
     rootLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     rootLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    rootLabel_->setToolTip(QStringLiteral("<p style='white-space:pre'>%1</p>").arg(rootPath_.toHtmlEscaped()));
+    rootLabel_->setToolTip(plainToolTip(rootPath_));
     rootLabel_->installEventFilter(this);
     auto *pathLayout = new QHBoxLayout;
     pathLayout->addWidget(rootLabel_, 1);
@@ -157,7 +157,7 @@ FileListWindow::FileListWindow(FileListHub *hub,
     diagnosticLabel_->setVisible(false);
     layout->addWidget(diagnosticLabel_);
 
-    model_ = new FileListModel(hub_->entries(), hub_->names(), this);
+    model_ = new FileListModel(hub_->entries(), hub_->names(), hub_->scan(), this);
     table_ = new QTableView(this);
     table_->setModel(model_);
     auto *delegate = new FileListDelegate(model_, table_);
@@ -200,15 +200,19 @@ FileListWindow::FileListWindow(FileListHub *hub,
     fitFixedColumn(FileListModel::SizeColumn, 90, metrics.horizontalAdvance(QStringLiteral("999.9 GB")) + cellPad);
     fitFixedColumn(FileListModel::ModifiedColumn, 130, metrics.horizontalAdvance(QStringLiteral("2099-12-31 23:59")) + cellPad);
     fitFixedColumn(FileListModel::LinksColumn, 50, metrics.horizontalAdvance(QStringLiteral("9999")) + cellPad);
-    fitFixedColumn(FileListModel::OwnerColumn, 90, 0);
-    fitFixedColumn(FileListModel::GroupColumn, 90, 0);
-    fitFixedColumn(FileListModel::PermissionsColumn, 112, fixedMetrics.horizontalAdvance(QStringLiteral("rwxr-xr-x")) + cellPad);
+    if (model_->hasOwners()) {
+        fitFixedColumn(FileListModel::OwnerColumn, 90, 0);
+        fitFixedColumn(FileListModel::GroupColumn, 90, 0);
+    }
+    fitFixedColumn(model_->sectionOf(FileListModel::PermissionsColumn),
+                   112,
+                   fixedMetrics.horizontalAdvance(QStringLiteral("rwxr-xr-x")) + cellPad);
     table_->viewport()->installEventFilter(this);
     table_->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(table_, 1);
     // Wide enough to show every column at its initial width, but no wider than the screen.
     int columnsWidth = 0;
-    for (int column = 0; column < FileListModel::ColumnCount; ++column)
+    for (int column = 0; column < model_->columnCount(); ++column)
         columnsWidth += table_->columnWidth(column);
     const QMargins margins = layout->contentsMargins();
     const int width = columnsWidth + table_->verticalScrollBar()->sizeHint().width() + 2 * table_->frameWidth() + margins.left()
@@ -335,7 +339,7 @@ void FileListWindow::resizeNameAndFolderColumns() {
     if (viewportWidth <= 0) return;
 
     int fixedWidth = 0;
-    for (int column = 0; column < FileListModel::ColumnCount; ++column) {
+    for (int column = 0; column < model_->columnCount(); ++column) {
         if (column != FileListModel::NameColumn && column != FileListModel::FolderColumn)
             fixedWidth += table_->columnWidth(column);
     }
@@ -559,7 +563,7 @@ void FileListWindow::onIndexReady() {
 }
 
 void FileListWindow::onHeaderClicked(int section) {
-    const SortKey key = FileListModel::sortKeyFor(section);
+    const SortKey key = model_->sortKeyFor(section);
     if (key != SortKey::None) {
         sort_.descending = key == sort_.key ? !sort_.descending : defaultDescending(key);
         sort_.key = key;
@@ -572,7 +576,7 @@ void FileListWindow::onHeaderClicked(int section) {
 
 void FileListWindow::syncSortIndicator() {
     const SortSpec shown = model_->snapshot()->sort;
-    table_->horizontalHeader()->setSortIndicator(FileListModel::columnFor(shown.key),
+    table_->horizontalHeader()->setSortIndicator(model_->sectionFor(shown.key),
                                                  shown.descending ? Qt::DescendingOrder : Qt::AscendingOrder);
 }
 
@@ -702,7 +706,7 @@ void FileListWindow::buildModifiedMenu() {
 
 void FileListWindow::editModifiedRange() {
     if (!hub_) return;
-    auto *dialog = new ModifiedRangeDialog(modifiedTime_, this);
+    auto *dialog = new ModifiedRangeDialog(modifiedTime_, hub_->scan().hasCreationTimes(), this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     connect(this, &FileListWindow::detached, dialog, &QDialog::reject);
     connect(dialog, &QDialog::accepted, this, [this, dialog] { setModifiedFilter(ModifiedPreset::Custom, dialog->range()); });
@@ -896,7 +900,7 @@ void FileListWindow::updateSectionSpans() {
     const FileListRowMap &rows = model_->rowMap();
     if (!rows.hasSections()) return;
     for (const size_t row : {FileListRowMap::stripSectionRow(), rows.mainSectionRow()})
-        table_->setSpan(static_cast<int>(row), 0, 1, FileListModel::ColumnCount);
+        table_->setSpan(static_cast<int>(row), 0, 1, model_->columnCount());
 }
 
 void FileListWindow::startBusy(const QString &text) {

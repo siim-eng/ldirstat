@@ -197,8 +197,8 @@ void ScanErrorBar::showDetails() {
 
     auto *dialog = new QDialog;
     dialog_ = dialog;
-    hub_.trackWindow(dialog);
     dialog->setWindowTitle(tr("Scan Errors"));
+    hub_.trackWindow(dialog);
     dialog->resize(860, 430);
 
     auto *layout = new QVBoxLayout(dialog);

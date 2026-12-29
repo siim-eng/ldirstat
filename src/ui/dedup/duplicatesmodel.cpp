@@ -354,7 +354,7 @@ QVariant DuplicatesModel::fileData(const DuplicateGroup &group, uint32_t file, i
     const DuplicateFile &info = result_.files[file];
     if (role == Qt::CheckStateRole && column == NameColumn) return ticked_[file] ? Qt::Checked : Qt::Unchecked;
     if (role == Qt::ToolTipRole && (column == NameColumn || column == FolderColumn))
-        return QStringLiteral("<p style='white-space:pre'>%1</p>").arg(entryFullPath(entries_, names_, info.ref).toHtmlEscaped());
+        return plainToolTip(entryFullPath(entries_, names_, info.ref));
 
     if (column == CopiesColumn && (role == Qt::DisplayRole || role == Qt::ToolTipRole)) {
         // A group's files are sorted by copy.

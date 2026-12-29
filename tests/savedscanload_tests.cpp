@@ -26,6 +26,7 @@ using namespace ldirstat;
 using namespace ldirstat::test;
 
 struct Loaded {
+    std::unique_ptr<LoadProgress> progress = std::make_unique<LoadProgress>();
     std::unique_ptr<LoadedScan> scan = std::make_unique<LoadedScan>();
     SavedScanError error;
 
@@ -51,8 +52,7 @@ struct Loaded {
 
 Loaded loadFrom(int fd, int workers = 4, const std::stop_token &stop = {}) {
     Loaded result;
-    std::atomic<uint64_t> bytesRead{0};
-    result.error = loadScan(fd, *result.scan, workers, stop, bytesRead);
+    result.error = loadScan(fd, *result.scan, workers, stop, *result.progress);
     return result;
 }
 
@@ -168,7 +168,8 @@ std::unique_ptr<Parsed> parse(std::string_view text,
                               const std::function<size_t()> &chunkSize,
                               uint64_t memoryLimit = std::numeric_limits<uint64_t>::max()) {
     auto result = std::make_unique<Parsed>();
-    detail::TreeBuilder tree(result->scan, memoryLimit);
+    LoadProgress progress;
+    detail::TreeBuilder tree(result->scan, memoryLimit, progress);
     std::unique_ptr<char[]> buffer;
     detail::JsonReader reader([&](detail::TextChunk &chunk) -> SavedScanError {
         const size_t size = std::min(chunkSize(), text.size());
@@ -407,7 +408,8 @@ TEST_CASE("load: ncdu exports") {
         CHECK(scan.root().childCount == 12);
         CHECK(scan.root().hasIncompleteTotal());
         CHECK_FALSE(scan.root().hasDirectProblem());
-        CHECK(scan.root().uid == 0);
+        CHECK(scan.root().uid == DirEntry::kUnknownOwner);
+        CHECK(scan.root().gid == DirEntry::kUnknownOwner);
 
         CHECK(scan.at("mnt").type == EntryType::MountPoint);
         CHECK_FALSE(scan.at("mnt").hasIncompleteTotal());
@@ -1182,7 +1184,8 @@ TEST_CASE("load: limits for memory and entries") {
     CHECK(parse(links, whole, 5 << 19)->error.kind == Kind::TooLarge);
 
     LoadedScan scan{.entries = DirEntryStore(1), .names = {}, .root = {}, .problems = {}, .info = {}};
-    detail::TreeBuilder tree(scan, std::numeric_limits<uint64_t>::max());
+    LoadProgress progress;
+    detail::TreeBuilder tree(scan, std::numeric_limits<uint64_t>::max(), progress);
     REQUIRE(tree.add({.name = "/"}, true) == Kind::None);
     for (uint32_t i = 1; i < DirEntryStore::kEntriesPerPage; ++i)
         REQUIRE(tree.add({.name = "a"}, false) == Kind::None);
@@ -1199,6 +1202,19 @@ TEST_CASE("load: read errors") {
     ::close(directory);
     CHECK(notAFile.error.kind == Kind::Io);
     CHECK(notAFile.error.systemError == EISDIR);
+}
+
+TEST_CASE("load: progress reports the phase, all entries and the sorted directories") {
+    // The links without a count reduce the size of both directories, so both are sorted again.
+    const std::string text = document(R"(,[{"name":"d"},{"name":"a","dsize":4096,"hlnkc":true,"ino":1},)"
+                                      R"({"name":"b","dsize":4096,"hlnkc":true,"ino":1}],{"name":"c","dsize":8192})");
+    const Loaded loaded = loadValid(text);
+    const LoadProgress &progress = *loaded.progress;
+    CHECK(progress.bytesRead == text.size());
+    CHECK(progress.entries == 5);
+    CHECK(progress.phase == LoadProgress::Phase::Sorting);
+    CHECK(progress.total == 2);
+    CHECK(progress.done == 2);
 }
 
 TEST_CASE("load: a stop request ends the load") {
@@ -1230,12 +1246,16 @@ TEST_CASE("load: a stop request ends the load") {
     }
     SUBCASE("before hard links are resolved and directories sorted") {
         LoadedScan scan;
-        detail::TreeBuilder tree(scan, std::numeric_limits<uint64_t>::max());
+        LoadProgress progress;
+        detail::TreeBuilder tree(scan, std::numeric_limits<uint64_t>::max(), progress);
         REQUIRE(tree.add({.name = "/"}, true) == Kind::None);
         for (int i = 0; i < 2; ++i)
             REQUIRE(tree.add({.name = "a", .allocatedSize = 512, .inode = 1, .isHardLink = true}, false) == Kind::None);
         tree.closeDirectory();
         stop.request_stop();
         CHECK(tree.finish(4, stop.get_token()) == Kind::Cancelled);
+        CHECK(progress.phase == LoadProgress::Phase::Links);
+        CHECK(progress.entries == 3);
+        CHECK(progress.total == 2);
     }
 }

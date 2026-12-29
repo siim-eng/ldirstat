@@ -126,6 +126,10 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
     connect(otherBtn, &QPushButton::clicked, this, [this]() { emit openDirectoryRequested(); });
     actionRow->addWidget(otherBtn);
 
+    savedScanButton_ = makeButton(tr("Open Saved Scan…"), QStringLiteral("document-open-symbolic"), QStyle::SP_DialogOpenButton);
+    connect(savedScanButton_, &QPushButton::clicked, this, &WelcomeWidget::openSavedScanRequested);
+    actionRow->addWidget(savedScanButton_);
+
     layout->addLayout(actionRow);
 
     layout->addSpacing(24);
@@ -313,6 +317,12 @@ void WelcomeWidget::setBusy(bool busy, const QString &status) {
 
     for (auto *button : findChildren<QPushButton *>())
         button->setEnabled(!busy_);
+    if (!savedScanButton_->toolTip().isEmpty()) savedScanButton_->setEnabled(false);
+}
+
+void WelcomeWidget::setOpenSavedScanBlocked(const QString &reason) {
+    savedScanButton_->setToolTip(reason);
+    savedScanButton_->setEnabled(!busy_ && reason.isEmpty());
 }
 
 } // namespace ldirstat

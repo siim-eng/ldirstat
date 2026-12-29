@@ -66,6 +66,7 @@ struct DirEntry {
     static constexpr uint8_t kContinuedMountFlag = 0x40;    // Scanned as a directory, still a mount boundary.
     static constexpr uint8_t kScanProblemShift = 3;
     static constexpr uint8_t kScanProblemMask = 0x07u << kScanProblemShift; // 3-bit ScanProblem value.
+    static constexpr uint32_t kUnknownOwner = UINT32_MAX;                   // Never a real user or group.
 
     uint64_t allocatedSize = 0; // layout + sort key
     EntryRef firstChild;        // directories only; regular files keep half of inode() here, so check isDir() first
@@ -95,8 +96,8 @@ struct DirEntry {
     // Name (page_id + offset + length into NameStore).
     NameRef name;
 
-    uint32_t uid = 0; // stx_uid
-    uint32_t gid = 0; // stx_gid
+    uint32_t uid = 0; // stx_uid, kUnknownOwner in a loaded scan
+    uint32_t gid = 0; // stx_gid, like uid
 
     bool isDir() const { return type == EntryType::Directory || type == EntryType::MountPoint; }
     bool isMountPoint() const { return type == EntryType::MountPoint; }

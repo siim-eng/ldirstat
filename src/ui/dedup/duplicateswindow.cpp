@@ -171,11 +171,13 @@ DuplicatesWindow::~DuplicatesWindow() {
     // Child widgets are destroyed after this. A confirmation among them can still signal the hub.
     disconnect(&hub_, nullptr, this, nullptr);
     search_->abandon();
+    hub_.setDuplicateSearchRunning(this, false);
 }
 
 void DuplicatesWindow::closeEvent(QCloseEvent *event) {
     // The hub changes the stores right after closing this window.
     search_->abandon();
+    hub_.setDuplicateSearchRunning(this, false);
     QWidget::closeEvent(event);
 }
 
@@ -345,6 +347,7 @@ void DuplicatesWindow::updateStatus() {
 
 void DuplicatesWindow::updateActions() {
     const bool running = search_->running();
+    hub_.setDuplicateSearchRunning(this, running);
     startButton_->setText(running ? tr("Stop") : tr("Start"));
     startButton_->setEnabled(running ? !stopping_ : hub_.canModifyLiveFiles());
     model_->setTicksLocked(hub_.operationActive());

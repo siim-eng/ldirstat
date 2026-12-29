@@ -17,7 +17,7 @@ namespace {
 
 using Excluded = ScanItem::Excluded;
 
-constexpr uint32_t kMemoryCheckInterval = 4096; // entries
+constexpr uint32_t kCheckInterval = 4096; // entries
 constexpr int kMaxSortWorkers = 8;
 
 bool isValidName(std::string_view name, bool isRoot) {
@@ -47,9 +47,10 @@ ScanProblem problemOf(const ScanItem &item, const DirEntry &entry) {
 
 } // namespace
 
-TreeBuilder::TreeBuilder(LoadedScan &scan, uint64_t memoryLimit)
+TreeBuilder::TreeBuilder(LoadedScan &scan, uint64_t memoryLimit, LoadProgress &progress)
     : scan_(scan),
       memoryLimit_(memoryLimit),
+      progress_(progress),
       nameCursor_(scan.names.allocateAppendCursor()) {
     assert(scan.entries.pageCount() == 0);
 }
@@ -61,13 +62,17 @@ TreeBuilder::Kind TreeBuilder::add(const ScanItem &item, bool isDirectory) {
     if (isRoot ? item.excluded != Excluded::No : !open_.back().canHaveChildren) return Kind::Damaged;
     if (isDirectory ? open_.size() >= kMaxDepth : S_ISDIR(item.mode)) return Kind::Damaged;
 
-    if (++entryCount_ % kMemoryCheckInterval == 0 && exceedsMemoryLimit()) return Kind::TooLarge;
+    if (++entryCount_ % kCheckInterval == 0) {
+        progress_.entries.store(entryCount_, std::memory_order_relaxed);
+        if (exceedsMemoryLimit()) return Kind::TooLarge;
+    }
     const EntryRef ref = scan_.entries.add(entryCursor_);
     if (!ref.valid()) return Kind::TooLarge;
 
     DirEntry &entry = scan_.entries[ref];
     entry.type = typeOf(item, isDirectory);
     entry.mode = item.mode;
+    entry.uid = entry.gid = DirEntry::kUnknownOwner;
     // An excluded leaf is always EntryType::Other, also if its mode is that of a regular file.
     if ((item.excluded == Excluded::No || entry.isDir()) && !modeMatchesType(entry)) return Kind::Damaged;
     entry.name = scan_.names.add(nameCursor_, item.name);
@@ -168,6 +173,7 @@ bool TreeBuilder::exceedsMemoryLimit() const {
 // Divides the size of a file by the number of its links in the scan, for the links without a link count of their own.
 // Returns false after a stop request.
 bool TreeBuilder::shareUncountedLinks(const std::stop_token &stop) {
+    progress_.begin(LoadProgress::Phase::Links, countedLinks_.size() + uncountedLinks_.size());
     const auto fileOf = [](const UncountedLink &link) {
         return std::pair(link.device, link.inode);
     };
@@ -185,6 +191,7 @@ bool TreeBuilder::shareUncountedLinks(const std::stop_token &stop) {
             const std::pair file(device, scan_.entries[countedLinks_[i]].inode());
             const auto first = std::ranges::lower_bound(uncountedLinks_, file, {}, fileOf);
             if (first != uncountedLinks_.end() && fileOf(*first) == file) ++first->countedLinks;
+            progress_.done.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -199,6 +206,7 @@ bool TreeBuilder::shareUncountedLinks(const std::stop_token &stop) {
         while (end < uncountedLinks_.size() && fileOf(uncountedLinks_[end]) == fileOf(uncountedLinks_[first]))
             ++end;
         const uint32_t count = static_cast<uint32_t>(end - first) + uncountedLinks_[first].countedLinks;
+        progress_.done.fetch_add(end - first, std::memory_order_relaxed);
         if (count == 1) continue; // the other links are outside of the scan
         for (size_t i = first; i < end; ++i) {
             if (stop.stop_requested()) return false;
@@ -210,6 +218,7 @@ bool TreeBuilder::shareUncountedLinks(const std::stop_token &stop) {
             entry.hardLinks = count;
         }
     }
+    progress_.begin(LoadProgress::Phase::Totals, 0); // the number of directories is not known
     while (!excess.empty()) {
         if (stop.stop_requested()) return false;
         const auto [value, sizes] = *excess.begin();
@@ -229,6 +238,7 @@ bool TreeBuilder::shareUncountedLinks(const std::stop_token &stop) {
 
 TreeBuilder::Kind TreeBuilder::finish(int workers, const std::stop_token &stop) {
     assert(scan_.root.valid() && open_.empty());
+    progress_.entries = entryCount_;
     if (!uncountedLinks_.empty()) {
         if (!shareUncountedLinks(stop)) return Kind::Cancelled;
         // Two workers must not sort the same directory.
@@ -237,6 +247,7 @@ TreeBuilder::Kind TreeBuilder::finish(int workers, const std::stop_token &stop) 
         unsorted_.erase(duplicates.begin(), duplicates.end());
     }
 
+    progress_.begin(LoadProgress::Phase::Sorting, unsorted_.size());
     std::atomic<size_t> next{0};
     const size_t threads = std::min(static_cast<size_t>(std::clamp(workers, 1, kMaxSortWorkers)), unsorted_.size());
     runWorkers(static_cast<uint32_t>(threads), [&](uint32_t) {
@@ -245,6 +256,7 @@ TreeBuilder::Kind TreeBuilder::finish(int workers, const std::stop_token &stop) 
             const size_t i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= unsorted_.size()) return;
             sortDirectoryChildren(scan_.entries, unsorted_[i], scratch);
+            progress_.done.fetch_add(1, std::memory_order_relaxed);
         }
     });
     return stop.stop_requested() ? Kind::Cancelled : Kind::None;

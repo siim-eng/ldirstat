@@ -538,6 +538,7 @@ void configureDialogShell(ModifiedTimeHistogramDialog *dialog, const QString &di
 
 QLabel *createDialogPathLabel(const QString &directoryPath, QWidget *parent) {
     auto *pathLabel = new QLabel(directoryPath, parent);
+    pathLabel->setTextFormat(Qt::PlainText);
     pathLabel->setWordWrap(true);
     pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     return pathLabel;
@@ -549,10 +550,12 @@ QLabel *createDialogSummaryLabel(QWidget *parent) {
     return summaryLabel;
 }
 
-QLabel *createDialogTimestampRuleLabel(QWidget *parent) {
+QLabel *createDialogTimestampRuleLabel(bool hasCreationTimes, QWidget *parent) {
     auto *ruleLabel = new QLabel(
-        QObject::tr("The histogram uses modified time, except when a file's creation time is newer than its modified time. "
-                    "In that case, creation time is used instead."),
+        hasCreationTimes
+            ? QObject::tr("The histogram uses modified time, except when a file's creation time is newer than its modified time. "
+                          "In that case, creation time is used instead.")
+            : QObject::tr("The histogram uses modification time, as saved in the file."),
         parent);
     ruleLabel->setWordWrap(true);
     return ruleLabel;
@@ -562,7 +565,8 @@ HistogramDialogWidgets buildHistogramDialogWidgets(ModifiedTimeHistogramDialog *
                                                    const QString &directoryPath,
                                                    const ThemeColors &themeColors,
                                                    const HistogramDialogState &state,
-                                                   bool incomplete) {
+                                                   bool incomplete,
+                                                   bool hasCreationTimes) {
     HistogramDialogWidgets widgets;
 
     auto *layout = new QVBoxLayout(dialog);
@@ -570,7 +574,7 @@ HistogramDialogWidgets buildHistogramDialogWidgets(ModifiedTimeHistogramDialog *
     if (incomplete) layout->addWidget(new QLabel(coverageWarning(), dialog));
     widgets.summaryLabel = createDialogSummaryLabel(dialog);
     layout->addWidget(widgets.summaryLabel);
-    layout->addWidget(createDialogTimestampRuleLabel(dialog));
+    layout->addWidget(createDialogTimestampRuleLabel(hasCreationTimes, dialog));
 
     auto *controlsLayout = new QHBoxLayout;
     controlsLayout->addWidget(new QLabel(QObject::tr("Selected Range"), dialog));
@@ -727,13 +731,18 @@ ModifiedTimeHistogramDialog::ModifiedTimeHistogramDialog(const DirEntryStore &st
                                                          const NameStore &names,
                                                          EntryRef dirRef,
                                                          const ThemeColors &themeColors,
+                                                         bool hasCreationTimes,
                                                          QWidget *parent)
     : QDialog(parent, Qt::Window) {
     const auto state = createHistogramDialogState(store, dirRef);
     const QString directoryPath = QDir::toNativeSeparators(entryFullPath(store, names, dirRef));
     configureDialogShell(this, directoryPath);
-    const HistogramDialogWidgets widgets =
-        buildHistogramDialogWidgets(this, directoryPath, themeColors, *state, store[dirRef].hasIncompleteTotal());
+    const HistogramDialogWidgets widgets = buildHistogramDialogWidgets(this,
+                                                                       directoryPath,
+                                                                       themeColors,
+                                                                       *state,
+                                                                       store[dirRef].hasIncompleteTotal(),
+                                                                       hasCreationTimes);
     connectHistogramDialogSignals(this, state, dirRef, widgets, [this](ModifiedTimeRange range) {
         emit findFilesRequested(range);
     });

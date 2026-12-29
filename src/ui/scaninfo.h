@@ -27,6 +27,9 @@ struct ScanInfo {
     // Only a live scan matches files that LDirStat may open or change.
     bool readOnly() const { return origin != Origin::Live; }
 
+    // LDirStat records the creation time of a file if it is later than the modification time. Other programs do not.
+    bool hasCreationTimes() const { return origin != Origin::Saved || details.program == "ldirstat"; }
+
     // Describe another scan. Use this instead of an assignment, which would reset the generation.
     void replace(Origin newOrigin, SavedScanInfo newDetails = {}, QString newSourceFile = {}) {
         origin = newOrigin;

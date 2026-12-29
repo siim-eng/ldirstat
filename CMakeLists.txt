@@ -98,6 +98,7 @@ add_library(ldirstat_ui STATIC
     src/ui/scanerrors.cpp
     src/ui/scanfile.cpp
     src/ui/scanprogresswidget.cpp
+    src/ui/startuppath.cpp
     src/ui/welcomewidget.cpp
     src/ui/windowsettings.cpp
 )

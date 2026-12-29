@@ -11,6 +11,7 @@ class MainWindow;
 class MainWindowBuilder {
 public:
     static void build(MainWindow *window);
+    static void updateGraphControlsVisibility(MainWindow *window);
 
 private:
     struct GraphTypeActions {
@@ -29,7 +30,6 @@ private:
     static void connectCoreSignals(MainWindow *window);
     static void connectGraphTypeSignals(MainWindow *window, const GraphTypeActions &actions);
     static void connectVisibilitySignals(MainWindow *window);
-    static void updateGraphControlsVisibility(MainWindow *window);
     static void activateGraphWidget(MainWindow *window, GraphWidget *widget, const QString &label);
 };
 

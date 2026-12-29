@@ -258,11 +258,11 @@ SavedScanError saveScan(int fd,
     return error;
 }
 
-SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, std::atomic<uint64_t> &bytesRead) {
+SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, LoadProgress &progress) {
     if (stop.stop_requested()) return {Kind::Cancelled};
     try {
-        detail::TreeBuilder tree(out, loadMemoryLimit());
-        detail::GzipReader file(fd, bytesRead);
+        detail::TreeBuilder tree(out, loadMemoryLimit(), progress);
+        detail::GzipReader file(fd, progress.bytesRead);
         TextQueue queue;
         // Every way out of this function stops and joins the thread.
         const std::jthread fileReader([&](const std::stop_token &done) {

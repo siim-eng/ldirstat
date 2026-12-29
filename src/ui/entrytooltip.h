@@ -120,7 +120,13 @@ inline QString groupName(uint32_t gid) {
     return name;
 }
 
-inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, EntryRef ref) {
+// A tooltip that shows `text` as it is. Qt would treat a file name such as "<b>x</b>" as markup.
+inline QString plainToolTip(const QString &text) {
+    return text.isEmpty() ? text : QStringLiteral("<p style='white-space:pre'>%1</p>").arg(text.toHtmlEscaped());
+}
+
+// `note` is an optional last line.
+inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, EntryRef ref, const QString &note = {}) {
     const DirEntry &entry = store[ref];
     QString tip = entryFullPath(store, names, ref);
     if (entry.hasDirectProblem()) tip += '\n' + scanProblemLabel(entry) + QStringLiteral(" — ") + scanReason(entry);
@@ -145,7 +151,8 @@ inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, 
 
     if (entry.mode != 0) {
         tip += '\n' + QStringLiteral("Permissions: ") + formatPermissions(entry.mode);
-        tip += '\n' + QStringLiteral("Owner: ") + ownerName(entry.uid) + ':' + groupName(entry.gid);
+        if (entry.uid != DirEntry::kUnknownOwner)
+            tip += '\n' + QStringLiteral("Owner: ") + ownerName(entry.uid) + ':' + groupName(entry.gid);
     }
 
     if (entry.isFile()) {
@@ -161,7 +168,8 @@ inline QString entryTooltip(const DirEntryStore &store, const NameStore &names, 
                + (unknown ? QObject::tr("? dirs, ? files")
                           : QObject::tr("%1%2 dirs, %1%3 files").arg(prefix).arg(entry.dirCount).arg(entry.fileCount));
     }
-    return tip;
+    if (!note.isEmpty()) tip += '\n' + note;
+    return plainToolTip(tip);
 }
 
 } // namespace ldirstat

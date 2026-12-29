@@ -166,8 +166,8 @@ TEST_CASE("a loaded scan shows its saved reasons or says that they were not save
     REQUIRE(file.write(json.data(), static_cast<qint64>(json.size())) == static_cast<qint64>(json.size()));
     REQUIRE(file.seek(0));
     LoadedScan loaded;
-    std::atomic<uint64_t> bytesRead{0};
-    REQUIRE(loadScan(file.handle(), loaded, 1, std::stop_token{}, bytesRead).kind == SavedScanError::Kind::None);
+    LoadProgress progress;
+    REQUIRE(loadScan(file.handle(), loaded, 1, std::stop_token{}, progress).kind == SavedScanError::Kind::None);
 
     // The hub and the bar keep their references while the stores get the loaded tree.
     test::DialogTestTree tree("/old");

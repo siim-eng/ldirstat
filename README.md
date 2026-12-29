@@ -11,11 +11,11 @@ LDirStat helps you see what is taking up space on your disk.
 ## Usage
 
 ```bash
-LDirStat [directory]
+LDirStat [path]
 ```
 
 Start without arguments to pick a location from the welcome screen, or pass a
-directory to scan it right away. See [App Help](docs/HELP.md) for details.
+directory to scan it or a saved scan to open it right away. See [App Help](docs/HELP.md) for details.
 
 ## Performance
 

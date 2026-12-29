@@ -9,6 +9,7 @@ When you open LDirStat, the welcome screen gives you a few quick ways to begin:
 - **Open Home** scans your home folder
 - **Open Root** scans the main filesystem starting at `/`
 - **Open Other Directory...** lets you choose any folder
+- **Open Saved Scan…** opens a scan that was saved to a file
 
 **Recent Directories** shows the last 8 directories you scanned, newest first. Scanning a directory again moves it to the top, so each directory is listed once. A scan that you stop, or that fails, is not added. Your home folder and `/` are not listed, because **Open Home** and **Open Root** are always there.
 
@@ -29,12 +30,13 @@ Below that is a list of available filesystems and devices.
 ## Starting from the Command Line
 
 ```
-LDirStat [OPTION]... [directory]
+LDirStat [OPTION]... [path]
 ```
 
 - `LDirStat ~/Downloads` opens the window and starts scanning that directory right away
+- `LDirStat scan.json.gz` opens a saved scan
 - Relative paths and symlinks are resolved to the real absolute path before scanning
-- If the path does not exist or is not a directory, LDirStat prints an error and exits without opening a window
+- If the path does not exist, or is neither a directory nor a regular file, LDirStat prints an error and exits without opening a window
 - `--help` shows usage and `--version` shows the version
 
 File managers can also offer **Open With LDirStat** for folders, which starts a scan of the chosen folder.
@@ -83,6 +85,7 @@ The top bar helps you move around the scan without starting over.
 - **Back** returns from the welcome screen to your current results
 - **Actions > Rescan** starts the same scan again from the original starting location
 - **Actions > Save Scan…** saves the current results to a file
+- **Actions > Open Saved Scan…** shows a saved scan instead of the current results. Saved scans are read-only.
 - **Graph Type** switches between the available graph views
 - The help button opens Help, Report an Issue, and About
 

@@ -23,15 +23,14 @@ FileListSelection::FileListSelection(FileListModel &model, QTableView *table)
 
 void FileListSelection::selectAll() {
     if (files_.rowCount() == 0) return;
-    select(QItemSelection(files_.index(0, 0), files_.index(files_.rowCount() - 1, FileListModel::ColumnCount - 1)),
-           ClearAndSelect);
+    select(QItemSelection(files_.index(0, 0), files_.index(files_.rowCount() - 1, files_.columnCount() - 1)), ClearAndSelect);
 }
 
 void FileListSelection::invert() {
     QItemSelection gaps;
     int next = static_cast<int>(files_.rowMap().mainStart());
     const auto gapTo = [&](int end) {
-        if (next < end) gaps.select(files_.index(next, 0), files_.index(end - 1, FileListModel::ColumnCount - 1));
+        if (next < end) gaps.select(files_.index(next, 0), files_.index(end - 1, files_.columnCount() - 1));
     };
     for (const auto &range : mainSelection()) {
         gapTo(range.top());
@@ -55,7 +54,7 @@ void FileListSelection::select(const QItemSelection &ranges, SelectionFlags comm
     const int first = static_cast<int>(files_.rowMap().mainStart());
     QItemSelection rows;
     auto append = [&](int top, int bottom) {
-        rows.select(files_.index(top, 0), files_.index(bottom, FileListModel::ColumnCount - 1));
+        rows.select(files_.index(top, 0), files_.index(bottom, files_.columnCount() - 1));
     };
     for (const auto &range : ranges) {
         if (range.bottom() >= first) append(std::max(first, range.top()), range.bottom());
@@ -150,7 +149,7 @@ void FileListSelection::restore(const FileListViewState &state) {
             if (row < files_.rowCount() && state.selected.testBit((*snapshot.rows)[row - first] - state.firstFile)) {
                 if (start < 0) start = row;
             } else if (start >= 0) {
-                ranges.select(files_.index(start, 0), files_.index(row - 1, FileListModel::ColumnCount - 1));
+                ranges.select(files_.index(start, 0), files_.index(row - 1, files_.columnCount() - 1));
                 start = -1;
             }
         }

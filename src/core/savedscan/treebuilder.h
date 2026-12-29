@@ -47,7 +47,8 @@ public:
     static constexpr size_t kMaxNameSize = 4096;
 
     // `scan` must be new. `memoryLimit` applies to its stores. A small compressed file can hold billions of entries.
-    TreeBuilder(LoadedScan &scan, uint64_t memoryLimit);
+    // `progress` must outlive the builder.
+    TreeBuilder(LoadedScan &scan, uint64_t memoryLimit, LoadProgress &progress);
 
     // The first entry is the root and must be a directory. Children follow a directory until closeDirectory().
     // Returns Kind::None, Damaged or TooLarge. Can also throw std::bad_alloc.
@@ -93,6 +94,7 @@ private:
 
     LoadedScan &scan_;
     uint64_t memoryLimit_;
+    LoadProgress &progress_;
     DirEntryStore::AppendCursor entryCursor_;
     NameStore::AppendCursor nameCursor_;
     uint32_t entryCount_ = 0;

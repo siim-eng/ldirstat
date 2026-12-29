@@ -55,6 +55,7 @@ void FileListHub::showWindow(EntryRef scanRoot, EntryRef root) {
 
 void FileListHub::trackWindow(QWidget *window) {
     if (!window) return;
+    markSavedScan(window);
     window->setAttribute(Qt::WA_DeleteOnClose);
     // Closing the main window quits the application even while these windows are open.
     window->setAttribute(Qt::WA_QuitOnClose, false);
@@ -63,6 +64,10 @@ void FileListHub::trackWindow(QWidget *window) {
     created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
     auxWindows_.emplace_back(window);
     created_.emplace_back(window);
+}
+
+void FileListHub::markSavedScan(QWidget *window) const {
+    if (scan_.origin == ScanInfo::Origin::Saved) window->setWindowTitle(tr("%1 (saved scan)").arg(window->windowTitle()));
 }
 
 FileListWindow *FileListHub::createWindow(EntryRef scanRoot,
@@ -78,6 +83,7 @@ FileListWindow *FileListHub::createWindow(EntryRef scanRoot,
 
     created_.erase(std::remove(created_.begin(), created_.end(), nullptr), created_.end());
     auto *window = new FileListWindow(this, root, initialTypeFilter, initialModifiedTime);
+    markSavedScan(window);
     windows_.push_back({window, returnTo});
     created_.emplace_back(window);
     return window;
@@ -104,6 +110,15 @@ void FileListHub::ensureIndex() {
 void FileListHub::setOperationActive(bool active) {
     operationActive_ = active;
     emit operationActiveChanged();
+}
+
+void FileListHub::setDuplicateSearchRunning(const QWidget *window, bool running) {
+    const bool before = duplicateSearchRunning();
+    if (running)
+        duplicateSearches_.insert(window);
+    else
+        duplicateSearches_.erase(window);
+    if (duplicateSearchRunning() != before) emit duplicateSearchRunningChanged();
 }
 
 void FileListHub::reattach(FileListWindow *window, EntryRef scanRoot) {

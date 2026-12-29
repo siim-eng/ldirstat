@@ -1,13 +1,18 @@
 #pragma once
 
+#include "jobprogressdialog.h"
 #include "savedscan/savedscan.h"
 
 #include <QString>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <stop_token>
 
 namespace ldirstat {
+
+struct ScanInfo;
 
 // "ldirstat-<last part of the path>-<date of the scan>.json.gz"
 QString suggestedScanFileName(const QString &scanPath, int64_t scannedAt);
@@ -31,5 +36,26 @@ struct ScanFileTarget {
 QString writeScanFile(const ScanFileTarget &target,
                       const std::function<SavedScanError(int fd)> &write,
                       const std::function<bool()> &beginPublish);
+
+struct ScanFileProgress {
+    LoadProgress load;
+    std::atomic<uint64_t> fileSize{0}; // 0 until the file is open
+};
+
+JobProgress describeLoad(const ScanFileProgress &progress);
+
+// Loads the file at `path` as loadScan() does. Can run on any thread.
+SavedScanError readScanFile(const QString &path,
+                            LoadedScan &scan,
+                            int workers,
+                            const std::stop_token &stop,
+                            ScanFileProgress &progress);
+
+// The message for a failed load of `path`. Empty if there was no error, or for a stop by the user.
+QString loadErrorMessage(const QString &path, const SavedScanError &error);
+
+// Describe a loaded scan: one line for the banner, and rich text for its tooltip.
+QString savedScanSummary(const ScanInfo &scan);
+QString savedScanDetails(const ScanInfo &scan);
 
 } // namespace ldirstat

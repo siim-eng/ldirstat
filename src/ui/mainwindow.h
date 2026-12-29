@@ -22,6 +22,7 @@
 class QAction;
 class QCloseEvent;
 class QHBoxLayout;
+class QLabel;
 class QMenu;
 class QProcess;
 class QStackedWidget;
@@ -44,6 +45,7 @@ class MountSpaceBar;
 class PackedTreeMapWidget;
 class ScanProgressWidget;
 class ScanErrorBar;
+struct StartupPath;
 class WelcomeWidget;
 
 class MainWindow : public QMainWindow {
@@ -57,6 +59,9 @@ public:
     ~MainWindow() override;
 
     void scanDirectory(const QString &path);
+    // Shows the scan in a file of LDirStat, ncdu or gdu. If that fails, the current scan stays.
+    void openSavedScan(const QString &path);
+    void openStartupPath(const StartupPath &startup);
 
 protected:
     void changeEvent(QEvent *event) override;
@@ -67,6 +72,7 @@ private slots:
     void onOverview();
     void onRescan();
     void onSaveScan();
+    void onOpenSavedScan();
     void onDirSelected(EntryRef ref);
     void onEntrySelected(EntryRef ref);
     void onGraphEntrySelected(EntryRef ref);
@@ -120,6 +126,7 @@ private:
     // Whether an action may open, copy, remove or scan the files behind the entries. The entry handlers check
     // this themselves, because a disabled action does not cover every way to reach them.
     bool canModifyLiveFiles() const;
+    bool canOpenSavedScan() const;
 
     void onScanFinished(OperationTag tag, EntryRef root, MountInfo mount);
     void refreshWelcomeScreen();
@@ -163,7 +170,14 @@ private:
     // Asks where to save the scan. Returns an empty path if the user cancels.
     ScanFileTarget askForSaveTarget();
     void saveScanTo(const ScanFileTarget &target);
+    // Shows a loaded scan instead of the current one.
+    void replaceScan(const QString &path, LoadedScan &scan);
+    // Detaches every view from the stores and empties them.
     void clearScanData();
+    // Shows the tree in the stores. `scanInfo_` and `mountInfos_` must describe it already.
+    void showScan(EntryRef root);
+    // After every change of `scanInfo_.origin`: the window title, and the banner that replaces the free space bar.
+    void updateScanOrigin();
     void showTruncatedScanWarning();
     void startContinueScan(EntryRef ref);
     void addDirectoryActions(QMenu *menu, EntryRef ref);
@@ -208,13 +222,15 @@ private:
     QPointer<QWidget> removalOrigin_;
     std::jthread removalWorker_;
     std::jthread saveWorker_; // reads the stores
+    std::jthread loadWorker_;
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;
     QAction *overviewAction_ = nullptr;
-    QAction *actionsMenuAction_ = nullptr; // the toolbar button with the next two
+    QAction *actionsMenuAction_ = nullptr; // the toolbar button with the next three
     QAction *rescanAction_ = nullptr;
     QAction *saveScanAction_ = nullptr;
+    QAction *openScanAction_ = nullptr;
     QAction *openEntryAction_ = nullptr;
     QAction *showInFileManagerAction_ = nullptr;
     QAction *openEntryTerminalAction_ = nullptr;
@@ -238,6 +254,7 @@ private:
     PackedTreeMapWidget *packedTreeMapWidget_ = nullptr;
     GraphWidget *graphWidget_ = nullptr;
     MountSpaceBar *mountSpaceBar_ = nullptr;
+    QLabel *savedScanBanner_ = nullptr;
     ScanErrorBar *scanErrorBar_ = nullptr;
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;

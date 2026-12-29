@@ -43,6 +43,27 @@ struct SavedScanInfo {
     bool hasForeignEstimates = false;
 };
 
+// Written by loadScan(), for a progress display on another thread.
+struct LoadProgress {
+    enum class Phase : uint8_t {
+        Reading, // also adds up the totals
+        Links,   // finds the links of each file and shares its size between them, if the file has no link counts
+        Totals,  // corrects the totals of the directories with such links
+        Sorting,
+    };
+    std::atomic<Phase> phase{Phase::Reading};
+    std::atomic<uint64_t> bytesRead{0}; // of the file
+    std::atomic<uint64_t> entries{0};   // updated in steps while reading
+    std::atomic<uint64_t> done{0};      // links or directories of the phase, unused in the other phases
+    std::atomic<uint64_t> total{0};
+
+    void begin(Phase next, uint64_t count) {
+        done = 0;
+        total = count;
+        phase = next;
+    }
+};
+
 struct LoadedScan {
     DirEntryStore entries;
     NameStore names;
@@ -70,8 +91,7 @@ SavedScanError saveScan(int fd,
 // Loads a file of LDirStat, ncdu or gdu, compressed by gzip or plain, from the current position of `fd` to its end.
 // `out` must be new. It is only complete and valid if the result is Kind::None. Otherwise, discard it.
 // The sibling order, the file types and all totals are as after a live scan. Owners and groups are not loaded.
-// Uses one more thread to read the file and at most 8 workers to sort. `bytesRead` counts bytes of the file. When it
-// has reached the size of the file, the rest of the work is not measured.
-SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, std::atomic<uint64_t> &bytesRead);
+// Uses one more thread to read the file and at most 8 workers to sort. `progress` must be new.
+SavedScanError loadScan(int fd, LoadedScan &out, int workers, const std::stop_token &stop, LoadProgress &progress);
 
 } // namespace ldirstat

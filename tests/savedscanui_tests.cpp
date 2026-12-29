@@ -1,22 +1,30 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include "doctest/doctest.h"
 
+#include "appsettings.h"
 #include "dedup/duplicatesearch.h"
 #include "dedup/duplicateswindow.h"
 #include "dialogtesthelpers.h"
 #include "dirlistview.h"
+#include "entrytooltip.h"
 #include "filecategorystatsdialog.h"
 #include "filelist/filelisthub.h"
+#include "filelist/filelistmodel.h"
+#include "filelist/modifiedrangedialog.h"
 #include "fileremoval.h"
 #include "fileurlrecorder.h"
 #include "jobprogressdialog.h"
 #include "mainwindow.h"
 #include "modifiedtimehistogramdialog.h"
+#include "mountspacebar.h"
+#include "recentdirectories.h"
 #include "savedscan/savedscan.h"
 #include "scanfile.h"
 #include "scaninfo.h"
+#include "startuppath.h"
 #include "welcomewidget.h"
 
+#include <QAccessible>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -25,6 +33,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
+#include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -36,8 +45,10 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextDocument>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -275,6 +286,15 @@ struct ScopedEnv {
     ScopedEnv &operator=(const ScopedEnv &) = delete;
 };
 
+bool histogramMentions(const QString &text) {
+    for (const QWidget *widget : QApplication::topLevelWidgets()) {
+        if (!widget->isVisible() || !qobject_cast<const ModifiedTimeHistogramDialog *>(widget)) continue;
+        for (const auto *label : widget->findChildren<QLabel *>())
+            if (label->text().contains(text)) return true;
+    }
+    return false;
+}
+
 template<class T> int openWindows() {
     int count = 0;
     for (const QWidget *widget : QApplication::topLevelWidgets())
@@ -327,6 +347,7 @@ struct OperationTest {
         window.dirListView_->setRoot(window.entryStore_, window.nameStore_, window.currentRoot_);
         window.navigateToEntry(file);
         window.updateActions();
+        window.updateScanOrigin();
     }
 
     std::vector<QAction *> liveActions() const {
@@ -473,6 +494,10 @@ struct OperationTest {
     // Answers the dialogs of a save, one after another, until none is left to answer.
     // Returns the text of every message box, and the names that the file dialogs suggested.
     QStringList save(std::vector<std::function<void(QWidget &)>> answers) {
+        return answerDialogs(*window.saveScanAction_, std::move(answers));
+    }
+
+    QStringList answerDialogs(QAction &action, std::vector<std::function<void(QWidget &)>> answers) {
         QStringList texts;
         size_t next = 0;
         QPointer<QWidget> last;
@@ -486,15 +511,28 @@ struct OperationTest {
             answers[next++](*dialog);
         });
         timer.start(10);
-        window.saveScanAction_->trigger();
+        action.trigger();
         CHECK(next == answers.size());
         return texts;
     }
 
-    JobProgressDialog *saveProgress() const {
+    JobProgressDialog *jobProgress() const {
         for (auto *dialog : window.findChildren<QDialog *>())
             if (auto *job = dynamic_cast<JobProgressDialog *>(dialog)) return job;
         return nullptr;
+    }
+
+    void finishOperation() {
+        waitUntil([&] { return !window.operationActive(); });
+    }
+
+    // Saves the shown scan and returns the path of the file.
+    QString savedFile() {
+        const QString path = tools.filePath("scan.json.gz");
+        window.saveScanTo({.path = path});
+        finishOperation();
+        REQUIRE(QFile::exists(path));
+        return path;
     }
 
     // The test cases. They are members because MainWindow has only this struct as a friend.
@@ -521,6 +559,20 @@ struct OperationTest {
     void stoppedSave();
     void stopWhileSaveEnds();
     void closeDuringSave();
+    void openedScanReplacesLiveScan();
+    void openedForeignScan();
+    void openFromEmptyWindow();
+    void failedOpen();
+    void stoppedOpen();
+    void staleOpenResult();
+    void openExcludesOtherOperations();
+    void openIsRefusedDuringOtherOperations();
+    void openDialog();
+    void openClosesMenus();
+    void closeDuringOpen();
+    void startupPaths();
+    void openWaitsForDuplicateSearches();
+    void importedPathsArePlainText();
 };
 
 } // namespace ldirstat
@@ -678,6 +730,9 @@ void OperationTest::operationsExcludeEachOther() {
         CHECK(callLiveHandlers().isEmpty());
         window.scanDirectory(dir.path());
         window.mountAndScan("/dev/null");
+        window.onOpenSavedScan();
+        window.openSavedScan("/dev/null");
+        CHECK_FALSE(window.openScanAction_->isEnabled());
         window.openFileList(folder);
         window.openCategoryStats(folder);
         CHECK(window.activeOp_ == operation);
@@ -910,8 +965,8 @@ QStringList filesIn(const QTemporaryDir &dir) {
 SavedScanError load(const QString &path, LoadedScan &scan) {
     const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
     REQUIRE(fd >= 0);
-    std::atomic<uint64_t> bytesRead{0};
-    const SavedScanError error = loadScan(fd, scan, 1, {}, bytesRead);
+    LoadProgress progress;
+    const SavedScanError error = loadScan(fd, scan, 1, {}, progress);
     ::close(fd);
     return error;
 }
@@ -922,9 +977,10 @@ void OperationTest::actionsMenu() {
     const auto *button = qobject_cast<QToolButton *>(window.toolbar_->widgetForAction(window.actionsMenuAction_));
     REQUIRE(button);
     CHECK(button->text() == "Actions");
-    CHECK(button->menu()->actions() == QList<QAction *>{window.rescanAction_, window.saveScanAction_});
+    CHECK(button->menu()->actions() == QList<QAction *>{window.rescanAction_, window.saveScanAction_, window.openScanAction_});
     const auto checkVisible = [&](bool visible) {
-        for (const QAction *action : {window.actionsMenuAction_, window.rescanAction_, window.saveScanAction_})
+        for (const QAction *action :
+             {window.actionsMenuAction_, window.rescanAction_, window.saveScanAction_, window.openScanAction_})
             CHECK(action->isVisible() == visible);
     };
     checkVisible(true);
@@ -951,7 +1007,11 @@ void OperationTest::actionsMenu() {
 
     file = child("file");
     makeSaved();
-    checkVisible(false);
+    CHECK(window.actionsMenuAction_->isVisible());
+    CHECK(window.openScanAction_->isVisible());
+    CHECK(window.openScanAction_->isEnabled());
+    CHECK_FALSE(window.rescanAction_->isVisible());
+    CHECK_FALSE(window.saveScanAction_->isVisible());
 }
 
 void OperationTest::saveReplacesFile() {
@@ -1095,7 +1155,7 @@ void OperationTest::stoppedSave() {
     const QString path = tools.filePath("scan.json.gz");
     writeFile(path);
     window.saveScanTo({.path = path, .replace = true});
-    JobProgressDialog *progress = saveProgress();
+    JobProgressDialog *progress = jobProgress();
     REQUIRE(progress);
     CHECK(progress->findChild<QProgressBar *>()->maximum() == 0); // indeterminate
     CHECK(labelWith(*progress, "Saving scan…"));
@@ -1128,7 +1188,7 @@ void OperationTest::stopWhileSaveEnds() {
     const ScopedHooks scoped(pauses);
     window.saveScanTo({.path = path, .replace = true});
     const bool paused = reached.try_acquire_for(std::chrono::seconds(5));
-    auto *progress = saveProgress();
+    auto *progress = jobProgress();
     if (progress) {
         press(*progress, "Stop");
         CHECK(labelWith(*progress, saved ? "Finishing…" : "Stopping…"));
@@ -1153,6 +1213,640 @@ void OperationTest::closeDuringSave() {
     }
     CHECK(filesIn(tools) == QStringList{"scan.json.gz"});
     CHECK(readFile(path) == "data");
+}
+
+void OperationTest::openedScanReplacesLiveScan() {
+    const QString path = savedFile();
+    AppSettings settings;
+    clearRecentDirectories(settings);
+    findFiles();
+    window.openCategoryStats(folder);
+    CHECK(window.windowTitle() == "LDirStat");
+    CHECK(window.mountSpaceBar_->isVisible());
+    CHECK_FALSE(window.savedScanBanner_->isVisible());
+    const auto document = window.scanInfo_.documentGeneration;
+    const int64_t scannedAt = window.scanInfo_.details.scannedAt;
+    const uint64_t total = window.entryStore_[window.currentRoot_].allocatedSize;
+    bool fromOverview = false;
+    SUBCASE("from the analysis page") {}
+    SUBCASE("from the welcome screen") {
+        fromOverview = true;
+        window.overviewAction_->trigger();
+    }
+    CAPTURE(fromOverview);
+
+    window.openSavedScan(path);
+    CHECK(window.activeOp_ == Operation::Load);
+    finishOperation();
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(openWindows<FileListWindow>() == 0);
+    CHECK(openWindows<FileCategoryStatsDialog>() == 0);
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+    CHECK(window.scanInfo_.documentGeneration > document);
+    CHECK(window.scanInfo_.sourceFile == path);
+    CHECK(window.scanInfo_.details.scannedAt == scannedAt);
+    REQUIRE(window.currentRoot_.valid());
+    CHECK(window.entryStore_[window.currentRoot_].allocatedSize == total);
+    CHECK(window.pathForEntry(window.currentRoot_) == dir.path());
+    CHECK(window.isGraphPageVisible());
+    CHECK(window.toolbar_->isVisible());
+    CHECK(window.overviewAction_->text() == "Overview");
+    CHECK(window.mountInfos_.empty());
+
+    CHECK(window.windowTitle() == "scan.json.gz (saved scan) — LDirStat");
+    CHECK_FALSE(window.mountSpaceBar_->isVisible());
+    CHECK(window.savedScanBanner_->isVisible());
+    CHECK(window.savedScanBanner_->text() == savedScanSummary(window.scanInfo_));
+    CHECK(window.savedScanBanner_->toolTip().contains(path));
+    CHECK(recentDirectories(settings).isEmpty());
+
+    window.overviewAction_->trigger();
+    CHECK_FALSE(window.savedScanBanner_->isVisible());
+    window.overviewAction_->trigger(); // Back
+    CHECK(window.savedScanBanner_->isVisible());
+    CHECK_FALSE(window.mountSpaceBar_->isVisible());
+    CHECK_FALSE(window.rescanAction_->isVisible());
+
+    file = child("file");
+    folder = child("dir");
+    window.navigateToEntry(file);
+    checkLiveActions(false);
+    CHECK(callLiveHandlers().isEmpty());
+    const QString tip = entryTooltip(window.entryStore_, window.nameStore_, file);
+    CHECK(tip.contains("Permissions: "));
+    CHECK_FALSE(tip.contains("Owner"));
+    auto *files = findFiles();
+    CHECK(files->windowTitle() == "Find Files — " + dir.path() + " (saved scan)");
+    const auto *table = files->findChild<QTableView *>();
+    // Screen readers read the model through this interface, also cells that the view hides.
+    auto *accessible = QAccessible::queryAccessibleInterface(files->findChild<QTableView *>());
+    REQUIRE(accessible);
+    auto *cells = accessible->tableInterface();
+    REQUIRE(cells);
+    REQUIRE(cells->rowCount() > 0);
+    QStringList headers;
+    for (int column = 0; column < cells->columnCount(); ++column)
+        headers << cells->columnDescription(column);
+    CHECK(headers == QStringList{"Name", "Folder", "Size", "Modified", "Links", "Permissions"});
+    CHECK(cells->cellAt(0, 5)->text(QAccessible::Name).startsWith("rw"));
+    // Sorting by the last column uses permissions, not the owner that has this place in a live scan.
+    emit table->horizontalHeader()->sectionClicked(5);
+    const auto *model = files->findChild<FileListModel *>();
+    waitUntil([&] { return model->snapshot()->sort.key == SortKey::Permissions; });
+    CHECK(table->horizontalHeader()->sortIndicatorSection() == 5);
+    window.openModifiedTimeHistogram(folder);
+    CHECK(histogramMentions("creation time")); // LDirStat saves it
+    window.openCategoryStats(folder);
+    int marked = 0;
+    for (const auto *widget : QApplication::topLevelWidgets())
+        marked += widget != &window && widget->isVisible() && widget->windowTitle().endsWith(" (saved scan)") ? 1 : 0;
+    CHECK(marked == 3);
+
+    // A live scan takes over again.
+    window.scanDirectory(dir.path());
+    CHECK(window.windowTitle() == "LDirStat");
+    finishOperation();
+    CHECK(window.mountSpaceBar_->isVisible());
+    CHECK_FALSE(window.savedScanBanner_->isVisible());
+    CHECK(window.rescanAction_->isEnabled());
+    CHECK(entryTooltip(window.entryStore_, window.nameStore_, child("file")).contains("Owner"));
+    CHECK(findFiles()->findChild<QTableView *>()->model()->columnCount() == FileListModel::ColumnCount);
+}
+
+void OperationTest::openedForeignScan() {
+    const QString path = tools.filePath("export");
+    writeFile(path, R"([1,2,{"progname":"ncdu","progver":"1.22","timestamp":1798360596},
+[{"name":"/other","asize":10,"dsize":4096},{"name":"a.txt","asize":5,"dsize":4096,"mtime":1798360596},
+[{"name":"locked","read_error":true}]]])");
+    window.openSavedScan(path);
+    finishOperation();
+    REQUIRE(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+    CHECK(window.savedScanBanner_->text().startsWith("Saved scan (exported "));
+    CHECK(window.savedScanBanner_->toolTip().contains("Saved by: ncdu 1.22"));
+    CHECK(window.scanner_.problems().refs.size() == 1);
+    CHECK(window.pathForEntry(child("a.txt")) == "/other/a.txt");
+    const auto *model = findFiles()->findChild<FileListModel *>();
+    REQUIRE(model);
+    CHECK_FALSE(
+        model->headerData(FileListModel::ModifiedColumn, Qt::Horizontal, Qt::ToolTipRole).toString().contains("creation"));
+    window.openModifiedTimeHistogram(window.currentRoot_);
+    CHECK(histogramMentions("The histogram uses modification time, as saved in the file."));
+    CHECK_FALSE(histogramMentions("creation time"));
+}
+
+void OperationTest::startupPaths() {
+    const QString scan = savedFile();
+    const QString link = tools.filePath("link");
+    REQUIRE(QFile::link(dir.path(), link));
+    const QString pipe = tools.filePath("pipe");
+    REQUIRE(::mkfifo(QFile::encodeName(pipe).constData(), 0600) == 0);
+
+    const StartupPath missing = checkStartupPath(tools.filePath("missing"));
+    CHECK(missing.path.isEmpty());
+    CHECK(missing.error == tools.filePath("missing") + ": no such file or directory");
+    for (const QString &special : {pipe, QStringLiteral("/dev/null")}) {
+        const StartupPath refused = checkStartupPath(special);
+        CHECK(refused.path.isEmpty());
+        CHECK(refused.error == special + ": not a directory or a saved scan");
+    }
+
+    const StartupPath directory = checkStartupPath(link);
+    CHECK(directory.error.isEmpty());
+    CHECK(directory.path == QFileInfo(dir.path()).canonicalFilePath());
+    window.openStartupPath(directory);
+    CHECK(window.activeOp_ == Operation::Scan);
+    finishOperation();
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Live);
+
+    const StartupPath saved = checkStartupPath(QDir::current().relativeFilePath(scan));
+    CHECK(saved.error.isEmpty());
+    CHECK(saved.path == QFileInfo(scan).canonicalFilePath());
+    // ".." belongs to the target of the link before it, not to the directory that holds the link.
+    REQUIRE(QDir(tools.path()).mkpath("a/b"));
+    REQUIRE(QFile::link(tools.filePath("a/b"), tools.filePath("deep")));
+    writeFile(tools.filePath("a/example.json"));
+    REQUIRE(QDir(tools.path()).mkdir("example.json"));
+    const StartupPath behindLink = checkStartupPath(tools.path() + "/deep/../example.json");
+    CHECK_FALSE(behindLink.isDirectory);
+    CHECK(behindLink.path == QFileInfo(tools.filePath("a/example.json")).canonicalFilePath());
+
+    window.openStartupPath(saved);
+    CHECK(window.activeOp_ == Operation::Load);
+    finishOperation();
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+}
+
+void OperationTest::openFromEmptyWindow() {
+    const QString path = savedFile();
+    MainWindow empty(nullptr, false);
+    empty.show();
+    bool valid = false;
+    SUBCASE("a scan") {
+        valid = true;
+        empty.openSavedScan(path);
+    }
+    SUBCASE("something else") {
+        empty.openSavedScan(dir.filePath("file"));
+    }
+    waitUntil([&] { return !empty.operationActive(); });
+    CHECK(empty.toolbar_->isVisible() == valid);
+    CHECK(empty.isGraphPageVisible() == valid);
+    CHECK(empty.currentRoot_.valid() == valid);
+    CHECK((empty.findChild<QMessageBox *>() == nullptr) == valid);
+}
+
+void OperationTest::failedOpen() {
+    QString path = savedFile();
+    QString message;
+    SUBCASE("missing file") {
+        path = tools.filePath("missing");
+        message = "Could not open “" + path + "”. No such file or directory";
+    }
+    SUBCASE("cut off") {
+        const QByteArray contents = readFile(path);
+        writeFile(path, contents.first(contents.size() - 4));
+        message = "“" + path + "” is incomplete. The file may have been cut off while it was saved or copied.";
+    }
+    SUBCASE("a directory") {
+        path = dir.path();
+        message = "“" + path + "” is not a saved scan. LDirStat opens scans saved by LDirStat, ncdu and gdu.";
+    }
+    SUBCASE("a pipe without a writer") {
+        path = tools.filePath("pipe");
+        REQUIRE(::mkfifo(QFile::encodeName(path).constData(), 0600) == 0);
+        message = "“" + path + "” is not a saved scan. LDirStat opens scans saved by LDirStat, ncdu and gdu.";
+    }
+    const QPointer<FileListWindow> files = findFiles();
+    const EntryRef root = window.currentRoot_;
+    const auto document = window.scanInfo_.documentGeneration;
+    window.openSavedScan(path);
+    finishOperation();
+    const auto *box = window.findChild<QMessageBox *>();
+    REQUIRE(box);
+    CHECK(box->text() == message);
+    CHECK(box->textFormat() == Qt::PlainText);
+    REQUIRE(files);
+    CHECK(files->isVisible());
+    CHECK(files->findChild<QTableView *>()->selectionModel()->hasSelection());
+    CHECK(window.currentRoot_ == root);
+    CHECK(window.currentEntry_ == file);
+    CHECK(window.scanInfo_.documentGeneration == document);
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Live);
+    CHECK(window.windowTitle() == "LDirStat");
+    checkLiveActions(true);
+}
+
+void OperationTest::stoppedOpen() {
+    bool complete = false;
+    SUBCASE("while the file is read") {
+        addManyFiles();
+    }
+    SUBCASE("after the file was read, before the scan is shown") {
+        complete = true;
+    }
+    const QString path = savedFile();
+    const EntryRef root = window.currentRoot_;
+    const auto document = window.scanInfo_.documentGeneration;
+    window.openSavedScan(path);
+    auto *progress = jobProgress();
+    REQUIRE(progress);
+    if (complete) window.loadWorker_.join();
+    press(*progress, "Stop");
+    finishOperation();
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(window.currentRoot_ == root);
+    CHECK(window.currentEntry_ == file);
+    CHECK(window.scanInfo_.documentGeneration == document);
+    checkLiveActions(true);
+
+    // The next one is not affected by the stop.
+    window.openSavedScan(tools.filePath("missing"));
+    finishOperation();
+    CHECK(window.findChild<QMessageBox *>());
+}
+
+void OperationTest::staleOpenResult() {
+    const QString path = savedFile();
+    const EntryRef root = window.currentRoot_;
+    window.openSavedScan(path);
+    const QPointer<JobProgressDialog> progress = jobProgress();
+    REQUIRE(progress);
+    window.scanInfo_.replace(ScanInfo::Origin::Live);
+    waitUntil([&] { return progress.isNull(); });
+    CHECK(window.currentRoot_ == root);
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Live);
+}
+
+void OperationTest::openExcludesOtherOperations() {
+    const QString path = savedFile();
+    window.openSavedScan(path);
+    const auto generation = window.opGeneration_;
+    const auto *progress = jobProgress();
+    REQUIRE(progress);
+    CHECK_FALSE(progress->isVisible()); // so the windows still take input
+    checkLiveActions(false);
+    window.scanDirectory(dir.path());
+    window.mountAndScan("/dev/null");
+    window.onRescan();
+    window.saveScanTo({.path = tools.filePath("refused.json.gz")});
+    window.beginRemoval(nullptr, kNoEntry, {file}, true, false);
+    window.entryStore_[folder].type = EntryType::MountPoint;
+    window.startContinueScan(folder);
+    window.openSavedScan(path);
+    CHECK(window.activeOp_ == Operation::Load);
+    CHECK(window.opGeneration_ == generation);
+    CHECK(window.scanThread_ == nullptr);
+    CHECK(window.mountProcess_ == nullptr);
+    CHECK(window.removal_ == nullptr);
+    finishOperation();
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+    CHECK(QFile::exists(dir.filePath("file")));
+}
+
+void OperationTest::openIsRefusedDuringOtherOperations() {
+    const QString path = savedFile();
+    const auto document = window.scanInfo_.documentGeneration;
+    SUBCASE("removal confirmation") {
+        auto *dialog = confirmRemoval();
+        window.openSavedScan(path);
+        CHECK(window.activeOp_ == Operation::Removal);
+        CHECK_FALSE(window.loadWorker_.joinable());
+        dialog->reject();
+        finishOperation();
+    }
+    SUBCASE("pending mount") {
+        writeScript(tools.filePath("udisksctl"), "sleep 0.2; exit 1");
+        const ScopedEnv environment("PATH", QFile::encodeName(tools.path()) + ':' + qgetenv("PATH"));
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &window, [] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) box->close();
+        });
+        timer.start(10);
+        window.mountAndScan("/dev/no-such-device");
+        window.openSavedScan(path);
+        CHECK(window.activeOp_ == Operation::Mount);
+        CHECK_FALSE(window.loadWorker_.joinable());
+        finishOperation();
+    }
+    CHECK(window.scanInfo_.documentGeneration == document);
+    CHECK(QFile::exists(dir.filePath("file")));
+}
+
+void OperationTest::openDialog() {
+    const QString path = savedFile();
+    const auto operation = window.opGeneration_;
+    SUBCASE("a chosen file is opened, starting at the home directory") {
+        QString directory;
+        const auto choose = choosing(path);
+        answerDialogs(*window.openScanAction_, {[&](QWidget &files) {
+            directory = qobject_cast<QFileDialog *>(&files)->directory().path();
+            choose(files);
+        }});
+        CHECK(directory == QDir::homePath());
+        CHECK(window.activeOp_ == Operation::Load);
+        finishOperation();
+        CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+        return;
+    }
+    SUBCASE("cancelled") {
+        answerDialogs(*window.openScanAction_, {[](QWidget &files) { qobject_cast<QFileDialog *>(&files)->reject(); }});
+    }
+    SUBCASE("the scan changes during the dialog") {
+        const auto choose = choosing(path);
+        answerDialogs(*window.openScanAction_, {[&](QWidget &files) {
+            window.scanInfo_.replace(ScanInfo::Origin::Live);
+            choose(files);
+        }});
+    }
+    CHECK(window.opGeneration_ == operation);
+}
+
+void OperationTest::openClosesMenus() {
+    const QString path = savedFile();
+    auto *clipboard = QGuiApplication::clipboard();
+    clipboard->setText("sentinel");
+    bool closed = false;
+    contextMenu(file, [&](QMenu &menu) {
+        window.openSavedScan(path);
+        finishOperation();
+        closed = !menu.isVisible();
+        for (QAction *action : menu.actions())
+            if (action->text() == "Copy Path") action->trigger();
+    });
+    CHECK(closed);
+    CHECK(clipboard->text() == "sentinel");
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+}
+
+void OperationTest::closeDuringOpen() {
+    addManyFiles();
+    const QString path = savedFile();
+    auto closing = std::make_unique<MainWindow>(nullptr, false);
+    closing->show();
+    closing->openSavedScan(path);
+    CHECK(closing->activeOp_ == Operation::Load);
+    QElapsedTimer timer;
+    timer.start();
+    closing.reset();
+    CHECK(timer.elapsed() < 5000);
+}
+
+TEST_CASE("the banner tells when a saved scan was made and that it is read-only") {
+    const int64_t scanned = QDateTime(QDate(2026, 12, 23), QTime(14, 5)).toSecsSinceEpoch();
+    const auto summary = [](SavedScanInfo details) {
+        ScanInfo scan;
+        scan.replace(ScanInfo::Origin::Saved, std::move(details), "/data/a<b>.json.gz");
+        return savedScanSummary(scan);
+    };
+    CHECK(summary({.scannedAt = scanned, .exportedAt = 5}) == "Saved scan from 23 December 2026, 14:05 · Read-only");
+    CHECK(summary({.scannedAt = scanned, .modifiedAfterScan = true})
+          == "Saved scan from 23 December 2026, 14:05 · Read-only · Modified after scan");
+    CHECK(summary({.exportedAt = scanned}) == "Saved scan (exported 23 December 2026, 14:05) · Read-only");
+    CHECK(summary({}) == "Saved scan, date unknown · Read-only");
+    CHECK(summary({.scannedAt = INT64_MAX, .exportedAt = int64_t{1} << 50}) == "Saved scan, date unknown · Read-only");
+}
+
+TEST_CASE("the details of a saved scan show the text in the file as plain text") {
+    ScanInfo scan;
+    scan.replace(ScanInfo::Origin::Saved,
+                 {.program = "<img src=x>\n", .version = std::string(500, '1'), .hasForeignEstimates = true},
+                 "/data/a<b>.json.gz");
+    const QString details = savedScanDetails(scan);
+    CHECK(details.contains("/data/a&lt;b&gt;.json.gz"));
+    CHECK(details.contains("Saved by: &lt;img src=x&gt; 1111"));
+    CHECK_FALSE(details.contains("<img"));
+    CHECK(details.size() < 400);
+    CHECK(details.contains("totals can differ"));
+
+    scan.replace(ScanInfo::Origin::Saved);
+    CHECK(savedScanDetails(scan).contains("unknown program"));
+    CHECK_FALSE(savedScanDetails(scan).contains("totals can differ"));
+}
+
+TEST_CASE("every failed load has its own message") {
+    using Kind = SavedScanError::Kind;
+    const QString path = "/data/%2.json.gz";
+    CHECK(loadErrorMessage(path, {}).isEmpty());
+    CHECK(loadErrorMessage(path, {.kind = Kind::Cancelled}).isEmpty());
+    CHECK(loadErrorMessage(path, {.kind = Kind::Io, .systemError = EACCES})
+          == "Could not open “/data/%2.json.gz”. Permission denied");
+    CHECK(loadErrorMessage(path, {.kind = Kind::Damaged, .offset = 5'000'000'000})
+          == "“/data/%2.json.gz” is damaged or contains invalid data near byte 5000000000.");
+    CHECK(loadErrorMessage(path, {.kind = Kind::Truncated}).contains("is incomplete"));
+    CHECK(loadErrorMessage(path, {.kind = Kind::NotAScan}).contains("is not a saved scan"));
+    CHECK(loadErrorMessage(path, {.kind = Kind::OtherVersion})
+          == "“/data/%2.json.gz” uses a format that this version of LDirStat can't read.");
+    CHECK(loadErrorMessage(path, {.kind = Kind::TooLarge}) == "“/data/%2.json.gz” is too large to open.");
+}
+
+TEST_CASE("the welcome screen offers to open a saved scan") {
+    WelcomeWidget welcome;
+    int requests = 0;
+    QObject::connect(&welcome, &WelcomeWidget::openSavedScanRequested, &welcome, [&] { ++requests; });
+    press(welcome, "Open Saved Scan…");
+    CHECK(requests == 1);
+}
+
+TEST_CASE("an opened scan replaces the live scan and is read-only until the next live scan") {
+    OperationTest().openedScanReplacesLiveScan();
+}
+
+TEST_CASE("a file of another program is opened with what it contains") {
+    OperationTest().openedForeignScan();
+}
+
+TEST_CASE("the first scan of a window can come from a file") {
+    OperationTest().openFromEmptyWindow();
+}
+
+TEST_CASE("a failed load reports the reason and keeps the scan, its windows and the selection") {
+    OperationTest().failedOpen();
+}
+
+TEST_CASE("a stopped load reports nothing and keeps the scan") {
+    OperationTest().stoppedOpen();
+}
+
+TEST_CASE("a stale load result is dropped") {
+    OperationTest().staleOpenResult();
+}
+
+TEST_CASE("nothing else can start during a load, also before its progress is visible") {
+    OperationTest().openExcludesOtherOperations();
+}
+
+TEST_CASE("a load is refused during a removal and a mount") {
+    OperationTest().openIsRefusedDuringOtherOperations();
+}
+
+TEST_CASE("the open dialog starts at home and opens only for the same scan") {
+    OperationTest().openDialog();
+}
+
+TEST_CASE("an opened scan closes the menus of the previous one") {
+    OperationTest().openClosesMenus();
+}
+
+void OperationTest::openWaitsForDuplicateSearches() {
+    const QString path = savedFile();
+    const auto operation = window.opGeneration_;
+    const auto searchWindow = [&] {
+        window.openDuplicates(folder);
+        DuplicatesWindow *newest = nullptr;
+        for (QWidget *widget : QApplication::topLevelWidgets())
+            if (auto *found = qobject_cast<DuplicatesWindow *>(widget);
+                found && found->isVisible() && !found->findChild<DuplicateSearch *>()->running())
+                newest = found;
+        REQUIRE(newest);
+        press(*newest, "Start");
+        REQUIRE(newest->findChild<DuplicateSearch *>()->running());
+        return QPointer(newest);
+    };
+    const auto welcomeButton = [&] {
+        for (const auto *button : window.welcomeWidget_->findChildren<QPushButton *>())
+            if (button->text() == "Open Saved Scan…") return button;
+        FAIL("Missing button");
+        return static_cast<const QPushButton *>(nullptr);
+    };
+
+    // The searches count as running until their results are delivered by the event loop.
+    const auto first = searchWindow();
+    const auto second = searchWindow();
+    CHECK_FALSE(window.openScanAction_->isEnabled());
+    CHECK_FALSE(window.openScanAction_->toolTip().isEmpty());
+    CHECK_FALSE(welcomeButton()->isEnabled());
+    window.welcomeWidget_->refreshRecentDirectories(); // enables the buttons again
+    CHECK_FALSE(welcomeButton()->isEnabled());
+    window.onOpenSavedScan();
+    window.openSavedScan(path);
+    CHECK(window.opGeneration_ == operation);
+    CHECK(first->isVisible());
+
+    first->close(); // abandons the search
+    CHECK_FALSE(window.openScanAction_->isEnabled());
+    window.openSavedScan(path);
+    CHECK(window.opGeneration_ == operation);
+    SUBCASE("until the last one has finished") {
+        waitUntil([&] { return !second->findChild<DuplicateSearch *>()->running(); });
+    }
+    SUBCASE("until the last one was abandoned") {
+        second->close();
+    }
+    CHECK(window.openScanAction_->isEnabled());
+    CHECK(welcomeButton()->isEnabled());
+    CHECK(welcomeButton()->toolTip().isEmpty());
+
+    // And no search can start during a load.
+    window.openDuplicates(folder);
+    DuplicatesWindow *idle = nullptr;
+    for (QWidget *widget : QApplication::topLevelWidgets())
+        if (auto *found = qobject_cast<DuplicatesWindow *>(widget); found && found->isVisible()) idle = found;
+    REQUIRE(idle);
+    window.openSavedScan(path);
+    CHECK(window.activeOp_ == Operation::Load);
+    for (auto *button : idle->findChildren<QPushButton *>()) {
+        if (button->text() != "Start") continue;
+        CHECK_FALSE(button->isEnabled());
+        button->setEnabled(true);
+        button->click();
+    }
+    CHECK_FALSE(idle->findChild<DuplicateSearch *>()->running());
+    finishOperation();
+    CHECK(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+}
+
+void OperationTest::importedPathsArePlainText() {
+    const QString path = tools.filePath("export");
+    writeFile(path, R"([1,2,{"progname":"ncdu"},[{"name":"/x/<b>photos</b>"},{"name":"<i>a  b\nc","dsize":4096}]])");
+    window.openSavedScan(path);
+    finishOperation();
+    REQUIRE(window.scanInfo_.origin == ScanInfo::Origin::Saved);
+    const QString root = "/x/<b>photos</b>";
+    const auto shown = [](const QString &tip) {
+        REQUIRE(Qt::mightBeRichText(tip));
+        QTextDocument text;
+        text.setHtml(tip);
+        return text.toPlainText();
+    };
+
+    window.openCategoryStats(window.currentRoot_);
+    window.openModifiedTimeHistogram(window.currentRoot_);
+    int labels = 0;
+    for (const QWidget *widget : QApplication::topLevelWidgets()) {
+        if (!widget->isVisible() || widget == &window) continue;
+        for (const auto *label : widget->findChildren<QLabel *>()) {
+            if (label->text() != root) continue;
+            CHECK(label->textFormat() == Qt::PlainText);
+            ++labels;
+        }
+    }
+    CHECK(labels == 2);
+    CHECK(shown(window.breadcrumbPathWidget_->toolTip()) == root);
+    const EntryRef entry = window.entryStore_[window.currentRoot_].firstChild;
+    const QString tip = shown(entryTooltip(window.entryStore_, window.nameStore_, entry, "note <1>"));
+    CHECK(tip.startsWith(root + "/<i>a  b\nc\nSize on disk: 4.0 KB\n"));
+    CHECK(tip.endsWith("\nnote <1>"));
+}
+
+TEST_CASE("a scan can be opened only when no duplicate search is running, and the other way round") {
+    OperationTest().openWaitsForDuplicateSearches();
+}
+
+TEST_CASE("paths from a file are never shown as markup") {
+    OperationTest().importedPathsArePlainText();
+}
+
+TEST_CASE("the date filter explains the times that the scan has") {
+    const auto mentionsCreation = [](bool hasCreationTimes) {
+        const ModifiedRangeDialog dialog(std::nullopt, hasCreationTimes, nullptr);
+        for (const auto *label : dialog.findChildren<QLabel *>())
+            if (label->text().contains("creation")) return true;
+        return false;
+    };
+    CHECK(mentionsCreation(true));
+    CHECK_FALSE(mentionsCreation(false));
+}
+
+TEST_CASE("load progress names each phase and counts entries") {
+    using Phase = LoadProgress::Phase;
+    ScanFileProgress progress;
+    progress.fileSize = 4096;
+    progress.load.bytesRead = 1024;
+    progress.load.entries = 12;
+    JobProgress shown = describeLoad(progress);
+    CHECK(shown.status == "Reading file…");
+    CHECK(shown.details == "Read: 1.0 KB of 4.0 KB · Entries: 12");
+    CHECK(shown.done == 1024);
+    CHECK(shown.total == 4096);
+
+    progress.load.begin(Phase::Links, 8);
+    progress.load.done = 2;
+    shown = describeLoad(progress);
+    CHECK(shown.status == "Resolving hard links…");
+    CHECK(shown.details == "Entries: 12 · Links: 2 of 8");
+    CHECK(shown.done == 2);
+    CHECK(shown.total == 8);
+
+    progress.load.begin(Phase::Totals, 0);
+    shown = describeLoad(progress);
+    CHECK(shown.status == "Updating totals…");
+    CHECK(shown.details == "Entries: 12");
+    CHECK(shown.total == 0);
+
+    progress.load.begin(Phase::Sorting, 3);
+    progress.load.done = 3;
+    shown = describeLoad(progress);
+    CHECK(shown.status == "Sorting…");
+    CHECK(shown.details == "Entries: 12 · Directories: 3 of 3");
+    CHECK(shown.done == shown.total);
+}
+
+TEST_CASE("the command line accepts a directory to scan or a saved scan to open") {
+    OperationTest().startupPaths();
+}
+
+TEST_CASE("closing the window during a load stops it") {
+    OperationTest().closeDuringOpen();
 }
 
 TEST_CASE("a saved file gets a name from the scan and always the same suffix") {

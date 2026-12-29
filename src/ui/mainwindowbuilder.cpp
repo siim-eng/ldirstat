@@ -19,6 +19,7 @@
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QLabel>
 #include <QMenu>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -111,6 +112,7 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
     actionsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     actionsButton->setFocusPolicy(Qt::NoFocus);
     auto *actionsMenu = new QMenu(actionsButton);
+    actionsMenu->setToolTipsVisible(true); // the reason why Open Saved Scan is disabled
     actionsButton->setMenu(actionsMenu);
     w->actionsMenuAction_ = w->toolbar_->addWidget(actionsButton);
 
@@ -139,6 +141,12 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
                         MainWindow::tr("Save Scan…"),
                         QKeySequence(Qt::CTRL | Qt::Key_S),
                         &MainWindow::onSaveScan);
+    configureScanAction(w->openScanAction_,
+                        QStringLiteral("document-open-symbolic"),
+                        QStyle::SP_DialogOpenButton,
+                        MainWindow::tr("Open Saved Scan…"),
+                        {},
+                        &MainWindow::onOpenSavedScan);
 
     auto configureEntryAction = [w](QAction *&action,
                                     const QString &iconName,
@@ -255,6 +263,11 @@ void MainWindowBuilder::buildCentralView(MainWindow *w) {
     layout->addWidget(mainSplitter, 1);
     w->mountSpaceBar_ = new MountSpaceBar(analysis);
     layout->addWidget(w->mountSpaceBar_);
+    w->savedScanBanner_ = new QLabel(analysis);
+    w->savedScanBanner_->setTextFormat(Qt::PlainText);
+    w->savedScanBanner_->setWordWrap(true);
+    w->savedScanBanner_->setMargin(6);
+    layout->addWidget(w->savedScanBanner_);
 
     w->welcomeWidget_ = new WelcomeWidget(w);
     w->viewStack_ = new QStackedWidget(w);
@@ -332,6 +345,7 @@ void MainWindowBuilder::connectCoreSignals(MainWindow *w) {
         QString dir = QFileDialog::getExistingDirectory(w, MainWindow::tr("Select Directory"), QDir::homePath());
         if (!dir.isEmpty()) w->startScan(dir);
     });
+    QObject::connect(w->welcomeWidget_, &WelcomeWidget::openSavedScanRequested, w, &MainWindow::onOpenSavedScan);
     QObject::connect(w->scanProgress_, &ScanProgressWidget::stopRequested, w, &MainWindow::onStopScan);
 }
 
@@ -371,7 +385,9 @@ void MainWindowBuilder::connectVisibilitySignals(MainWindow *w) {
 void MainWindowBuilder::updateGraphControlsVisibility(MainWindow *w) {
     const bool graphVisible = w->isGraphPageVisible();
     w->graphTypeAction_->setVisible(graphVisible);
-    w->mountSpaceBar_->setVisible(graphVisible);
+    const bool saved = w->scanInfo_.origin == ScanInfo::Origin::Saved;
+    w->mountSpaceBar_->setVisible(graphVisible && !saved);
+    w->savedScanBanner_->setVisible(graphVisible && saved);
 }
 
 void MainWindowBuilder::activateGraphWidget(MainWindow *w, GraphWidget *widget, const QString &label) {
