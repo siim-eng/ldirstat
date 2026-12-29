@@ -22,6 +22,24 @@ MountInfo lookup(const std::string &records, const std::string &fd = "pos:\t0\nm
     return mountdetail::findMount(fdInfo, mounts);
 }
 
+struct Lsblk {
+    bool ok = false;
+    std::vector<VolumeInfo> volumes;
+    std::vector<DriveInfo> drives;
+
+    explicit Lsblk(const std::string &rows, const std::vector<MountInfo> &mounts = {}) {
+        std::istringstream output(rows);
+        ok = mountdetail::appendLsblkVolumes(output, mounts, volumes, drives);
+    }
+
+    const VolumeInfo &volume(const std::string &path) const {
+        for (const auto &volume : volumes)
+            if (volume.devicePath == path) return volume;
+        FAIL("Missing volume " << path);
+        return volumes.front();
+    }
+};
+
 } // namespace
 
 TEST_CASE("mount lookup matches descriptor ID even for stacked mounts and decodes proc fields") {
@@ -219,6 +237,121 @@ TEST_CASE("mounted ZFS datasets become volumes without their automounted snapsho
         mountdetail::appendMountedVolumes(mounts, volumes, false);
         CHECK(paths() == std::vector<std::string>{"/", "/tank", "/srv", "/restore"});
     }
+}
+
+TEST_CASE("filesystems on a disk and its partitions are linked to that drive") {
+    const std::string disk =
+        "PATH=\"/dev/nvme0n1\" KNAME=\"nvme0n1\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:nvme:pci\" FSTYPE=\"\" LABEL=\"\" "
+        "UUID=\"\" MOUNTPOINTS=\"\" "
+        "SIZE=\"1000204886016\" RM=\"0\" HOTPLUG=\"0\" RO=\"0\" MODEL=\"Samsung\\x20SSD 980 PRO   \"\n"; // lsblk pads a name from sysfs
+    const std::string partitions =
+        "PATH=\"/dev/nvme0n1p1\" KNAME=\"nvme0n1p1\" PKNAME=\"nvme0n1\" TYPE=\"part\" FSTYPE=\"ext4\" LABEL=\"System\" "
+        "UUID=\"a\" MOUNTPOINTS=\"/\" SIZE=\"1000\" RM=\"0\" HOTPLUG=\"0\" RO=\"0\" MODEL=\"\"\n"
+        "PATH=\"/dev/nvme0n1p2\" KNAME=\"nvme0n1p2\" PKNAME=\"nvme0n1\" TYPE=\"part\" FSTYPE=\"xfs\" LABEL=\"\" "
+        "UUID=\"b\" MOUNTPOINTS=\"/srv/home\\x0a/home\" SIZE=\"2000\" RM=\"0\" HOTPLUG=\"0\" RO=\"0\" MODEL=\"\"\n"
+        "PATH=\"/dev/nvme0n1p3\" KNAME=\"nvme0n1p3\" PKNAME=\"nvme0n1\" TYPE=\"part\" FSTYPE=\"swap\" "
+        "MOUNTPOINTS=\"[SWAP]\" SIZE=\"3000\"\n";
+    std::string rows;
+    SUBCASE("the disk comes first") {
+        rows = disk + partitions;
+    }
+    SUBCASE("the disk comes last") {
+        rows = partitions + disk;
+    }
+    auto root = lookup("42 1 259:1 / / rw - ext4 /dev/nvme0n1p1 rw");
+    root.totalBytes = 900;
+    root.availBytes = 300;
+
+    const Lsblk result(rows, {root});
+    CHECK(result.ok);
+    REQUIRE(result.drives.size() == 1);
+    CHECK(result.drives[0].devicePath == "/dev/nvme0n1");
+    CHECK(result.drives[0].model == "Samsung SSD 980 PRO");
+    CHECK(result.drives[0].sizeBytes == 1000204886016);
+
+    REQUIRE(result.volumes.size() == 2);
+    const auto &system = result.volume("/dev/nvme0n1p1");
+    CHECK(system.drivePath == "/dev/nvme0n1");
+    CHECK(system.mounted);
+    CHECK(system.mountPoint == "/");
+    CHECK(system.fsType == "ext4");
+    CHECK(system.label == "System");
+    CHECK(system.sizeBytes == 1000);
+    CHECK(system.totalBytes == 900);
+    CHECK(system.availBytes == 300);
+    const auto &home = result.volume("/dev/nvme0n1p2");
+    CHECK(home.drivePath == "/dev/nvme0n1");
+    CHECK(home.mountPoint == "/home");
+    CHECK(home.sizeBytes == 2000);
+}
+
+TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
+    const Lsblk result(
+        "PATH=\"/dev/sda\" KNAME=\"sda\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"exfat\" SIZE=\"64\" "
+        "MODEL=\"   \"\n"
+        "PATH=\"/dev/sdb\" KNAME=\"sdb\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"\" SIZE=\"\" "
+        "MODEL=\"B\"\n"
+        "PATH=\"/dev/sdc\" KNAME=\"sdc\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"\" SIZE=\"64\" "
+        "MODEL=\"C\"\n"
+        "PATH=\"/dev/sdb1\" KNAME=\"sdb1\" PKNAME=\"sdb\" TYPE=\"part\" FSTYPE=\"crypto_LUKS\"\n"
+        "PATH=\"/dev/mapper/luks\" KNAME=\"dm-0\" PKNAME=\"sdb1\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/vg-lv\" KNAME=\"dm-1\" PKNAME=\"sdb\" TYPE=\"lvm\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/md0\" KNAME=\"md0\" PKNAME=\"sdb\" TYPE=\"raid1\" FSTYPE=\"xfs\"\n"
+        "PATH=\"/dev/md0\" KNAME=\"md0\" PKNAME=\"sdc\" TYPE=\"raid1\" FSTYPE=\"xfs\"\n"
+        "PATH=\"/dev/md1p1\" KNAME=\"md1p1\" PKNAME=\"md1\" TYPE=\"part\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/loop0\" KNAME=\"loop0\" PKNAME=\"\" TYPE=\"loop\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/orphan1\" KNAME=\"orphan1\" PKNAME=\"\" TYPE=\"part\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/shared1\" KNAME=\"shared1\" PKNAME=\"sdb\" TYPE=\"part\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/shared1\" KNAME=\"shared1\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/sdb2\" KNAME=\"sdb2\" PKNAME=\"sdb\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
+        "PATH=\"/dev/sdc2\" KNAME=\"sdc2\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
+        "PATH=\"/dev/sdc3\" KNAME=\"sdc3\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"single\"\n"
+        "PATH=\"/dev/sdc4\" KNAME=\"sdc4\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"\"\n");
+    CHECK(result.ok);
+    REQUIRE(result.drives.size() == 3);
+    CHECK(result.drives[0].model.empty());
+    CHECK(result.drives[1].sizeBytes == 0);
+
+    CHECK(result.volume("/dev/sda").drivePath == "/dev/sda");
+    CHECK(result.volume("/dev/sdc3").drivePath == "/dev/sdc");
+    const std::vector<std::string> unlinked = {"/dev/mapper/luks",
+                                               "/dev/mapper/vg-lv",
+                                               "/dev/md0",
+                                               "/dev/md1p1",
+                                               "/dev/loop0",
+                                               "/dev/orphan1",
+                                               "/dev/shared1",
+                                               "/dev/sdb2",
+                                               "/dev/sdc2",
+                                               "/dev/sdc4"};
+    for (const auto &path : unlinked) {
+        CAPTURE(path);
+        CHECK(result.volume(path).drivePath.empty());
+    }
+    CHECK(result.volumes.size() == unlinked.size() + 2);
+
+    CHECK_FALSE(Lsblk("PATH=\"/dev/sda\" TYPE=\"disk").ok);
+}
+
+TEST_CASE("virtual disks are not drives but keep their filesystems") {
+    const Lsblk result(
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"ext4\"\n"
+        // An NVMe drive with native multipath is below /sys/devices/virtual too.
+        "PATH=\"/dev/nvme0n1\" KNAME=\"nvme0n1\" TYPE=\"disk\" SUBSYSTEMS=\"block:nvme-subsystem\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/zram0\" KNAME=\"zram0\" TYPE=\"disk\" SUBSYSTEMS=\"block\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/ram\"\n"
+        "PATH=\"/dev/zd0\" KNAME=\"zd0\" TYPE=\"disk\" SUBSYSTEMS=\"block\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/nbd0\" KNAME=\"nbd0\" TYPE=\"disk\" SUBSYSTEMS=\"block\" FSTYPE=\"\"\n"
+        "PATH=\"/dev/nbd0p1\" KNAME=\"nbd0p1\" PKNAME=\"nbd0\" TYPE=\"part\" SUBSYSTEMS=\"block\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/unknown\" KNAME=\"unknown\" TYPE=\"disk\" SUBSYSTEMS=\"\" FSTYPE=\"ext4\"\n");
+    CHECK(result.ok);
+    REQUIRE(result.drives.size() == 2);
+    CHECK(result.volume("/dev/sda").drivePath == "/dev/sda");
+    CHECK(result.volume("/dev/nvme0n1").drivePath == "/dev/nvme0n1");
+    for (const std::string &path : std::vector<std::string>{"/dev/zram0", "/dev/zd0", "/dev/nbd0p1", "/dev/unknown"}) {
+        CAPTURE(path);
+        CHECK(result.volume(path).drivePath.empty());
+    }
+    CHECK(result.volume("/dev/zram0").mountPoint == "/ram");
 }
 
 TEST_CASE("rotational lookup uses the disk's queue for partitions and reports unknown devices") {

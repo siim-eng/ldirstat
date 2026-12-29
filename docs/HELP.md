@@ -19,7 +19,7 @@ When you open LDirStat, the welcome screen gives you a few quick ways to begin:
 
 The list is saved in `~/.config/LDirStat/LDirStat.conf`.
 
-Below that is a list of available filesystems and devices.
+Below that is a list of available filesystems and devices. Filesystems on ordinary disks and partitions appear under their drive, with its model and capacity when known. The rest are under **Other File Systems** or **Network Locations**. If no drive can be matched, the list has no headings. Headings only describe the storage and never start a scan.
 
 - Click a mounted filesystem to scan it
 - Click an unmounted device to mount it and then start scanning

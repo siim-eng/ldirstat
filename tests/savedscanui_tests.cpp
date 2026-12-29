@@ -545,6 +545,7 @@ struct OperationTest {
     void operationTags();
     void staleScanResult();
     void staleMountResult();
+    void fileSystemsBelowTheirDrive();
     void failedMount();
     void removalOfReplacedScan();
     void staleRemovalResult();
@@ -1637,6 +1638,147 @@ TEST_CASE("every failed load has its own message") {
     CHECK(loadErrorMessage(path, {.kind = Kind::OtherVersion})
           == "“/data/%2.json.gz” uses a format that this version of LDirStat can't read.");
     CHECK(loadErrorMessage(path, {.kind = Kind::TooLarge}) == "“/data/%2.json.gz” is too large to open.");
+}
+
+namespace {
+
+QPushButton *fileSystemButton(const QWidget &parent, const QString &device) {
+    for (auto *button : parent.findChildren<QPushButton *>())
+        if (button->text().split('\n').contains(device)) return button;
+    return nullptr;
+}
+
+// Only searches the section below the heading.
+QPushButton *buttonIn(const QLabel *heading, const QString &device) {
+    return heading ? fileSystemButton(*heading->parentWidget(), device) : nullptr;
+}
+
+} // namespace
+
+TEST_CASE("the welcome screen groups filesystems even if details are missing, and lists them alone without drives") {
+    const auto volume = [](const char *device, const char *drive, FileSystemType kind = FileSystemType::Real) {
+        VolumeInfo info;
+        info.devicePath = device;
+        info.mountPoint = "/mnt";
+        info.fsType = "test";
+        info.kind = kind;
+        info.mounted = true;
+        info.drivePath = drive;
+        return info;
+    };
+    std::vector<VolumeInfo> volumes = {volume("server:/share", "", FileSystemType::Network),
+                                       volume("/dev/sda1", "/dev/sda"),
+                                       volume("/dev/sdb1", "/dev/sdb"),
+                                       volume("tank/data", "")};
+    const std::vector<DriveInfo> drives = {
+        {.devicePath = "/dev/sda", .model = "", .sizeBytes = 1024},
+        {.devicePath = "/dev/sdb", .model = "No size", .sizeBytes = 0},
+        {.devicePath = "/dev/sdc", .model = "No filesystem", .sizeBytes = 1024},
+    };
+    WelcomeWidget welcome;
+    welcome.populate(volumes, drives);
+    CHECK(buttonIn(labelWith(welcome, "/dev/sda · 1.0 KB"), "/dev/sda1"));
+    CHECK(buttonIn(labelWith(welcome, "No size"), "/dev/sdb1"));
+    CHECK(buttonIn(labelWith(welcome, "Other File Systems"), "tank/data"));
+    CHECK(buttonIn(labelWith(welcome, "Network Locations"), "server:/share"));
+    CHECK_FALSE(buttonIn(labelWith(welcome, "Other File Systems"), "server:/share"));
+    CHECK_FALSE(labelWith(welcome, "No filesystem · 1.0 KB"));
+
+    for (auto &info : volumes)
+        info.drivePath.clear();
+    welcome.populate(volumes, {});
+    for (const auto &info : volumes) {
+        CAPTURE(info.devicePath);
+        CHECK(fileSystemButton(welcome, QString::fromStdString(info.devicePath)));
+    }
+    for (const char *heading : {"/dev/sda · 1.0 KB", "No size", "Other File Systems", "Network Locations"})
+        CHECK_FALSE(labelWith(welcome, heading));
+}
+
+void OperationTest::fileSystemsBelowTheirDrive() {
+    const QString mounted = tools.filePath("mounted");
+    writeScript(tools.filePath("udisksctl"), "touch '" + QFile::encodeName(mounted) + "'");
+    for (const char *name : {"first", "second", "moved"})
+        REQUIRE(QDir(dir.path()).mkdir(name));
+    // A drive with two mounted partitions and a formatted zram device. `end` is the last command.
+    const auto writeLsblk = [this](const QByteArray &model, const char *secondMount, const QByteArray &end = {}) {
+        const auto partition = [this](const QByteArray &name, const char *mount) {
+            return "PATH=\"/dev/" + name + "\" KNAME=\"" + name
+                   + "\" PKNAME=\"fake\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"" + QFile::encodeName(dir.filePath(mount))
+                   + "\"\n";
+        };
+        writeScript(tools.filePath("lsblk"),
+                    "cat <<'END'\n"
+                    "PATH=\"/dev/fake\" KNAME=\"fake\" TYPE=\"disk\" SUBSYSTEMS=\"block:nvme:pci\" SIZE=\"1000204886016\" MODEL=\""
+                        + model + "\"\n" + partition("fake1", "first") + partition("fake2", secondMount)
+                        + "PATH=\"/dev/zram9\" KNAME=\"zram9\" TYPE=\"disk\" SUBSYSTEMS=\"block\" FSTYPE=\"ext4\" SIZE=\"1024\"\n"
+                          "END\n" + end);
+    };
+    writeLsblk("R&D <b>SSD</b>", "second");
+    const ScopedEnv path("PATH", QFile::encodeName(tools.path()) + ':' + qgetenv("PATH"));
+
+    MainWindow opened;
+    opened.show();
+    const WelcomeWidget &welcome = *opened.welcomeWidget_;
+    const auto checkDrive = [&](const QString &title) {
+        auto *heading = labelWith(welcome, title);
+        REQUIRE(heading);
+        CHECK(heading->textFormat() == Qt::PlainText);
+        CHECK(heading->focusPolicy() == Qt::NoFocus);
+        CHECK(buttonIn(heading, "/dev/fake1"));
+        CHECK(buttonIn(heading, "/dev/fake2"));
+        CHECK_FALSE(buttonIn(heading, "/dev/zram9"));
+        CHECK(buttonIn(labelWith(welcome, "Other File Systems"), "/dev/zram9"));
+        CHECK_FALSE(labelWith(welcome, "/dev/zram9 · 1.0 KB"));
+        QTest::mouseClick(heading, Qt::LeftButton);
+        CHECK_FALSE(opened.operationActive());
+    };
+    const auto checkScan = [&](const QString &device, const QString &directory) {
+        auto *button = fileSystemButton(welcome, device);
+        REQUIRE(button);
+        button->click();
+        CHECK(opened.lastScanPath_ == dir.filePath(directory));
+        waitUntil([&] { return !opened.operationActive(); });
+        CHECK(opened.currentRoot_.valid());
+    };
+    checkDrive("R&D <b>SSD</b> · 931.5 GB");
+    checkScan("/dev/fake1", "first");
+
+    // Overview reads the drives and mount points again.
+    writeLsblk("Replaced", "moved");
+    opened.onOverview();
+    checkDrive("Replaced · 931.5 GB");
+    CHECK_FALSE(labelWith(welcome, "R&D <b>SSD</b> · 931.5 GB"));
+    checkScan("/dev/fake2", "moved");
+    CHECK_FALSE(QFile::exists(mounted));
+
+    // Without hardware information the mounted filesystems are listed alone and keep their scan targets.
+    writeLsblk("Replaced", "moved", "exit 1");
+    opened.onOverview();
+    CHECK_FALSE(labelWith(welcome, "Replaced · 931.5 GB"));
+    CHECK_FALSE(labelWith(welcome, "Other File Systems"));
+    CHECK_FALSE(QApplication::activeModalWidget());
+    QObject::disconnect(&welcome, &WelcomeWidget::scanRequested, &opened, nullptr); // these are real, large filesystems
+    QString requested;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, &welcome, [&](const QString &target) { requested = target; });
+    for (const auto &mount : opened.fileSystems_.mounts()) {
+        if (mount.kind != FileSystemType::Real || mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
+        CAPTURE(mount.device);
+        // A device with several mounts is listed once, with its shortest mount point.
+        std::string target = mount.mountPoint;
+        for (const auto &other : opened.fileSystems_.mounts())
+            if (other.device == mount.device && other.mountPoint.size() < target.size()) target = other.mountPoint;
+        auto *button = fileSystemButton(welcome, QString::fromStdString(mount.device));
+        REQUIRE(button);
+        CHECK(button->isEnabled());
+        button->click();
+        CHECK(requested.size() == QString::fromStdString(target).size());
+        CHECK(button->text().split('\n').contains(requested));
+    }
+}
+
+TEST_CASE("the welcome screen lists filesystems below their drive and scans the selected one") {
+    OperationTest().fileSystemsBelowTheirDrive();
 }
 
 TEST_CASE("the welcome screen offers to open a saved scan") {

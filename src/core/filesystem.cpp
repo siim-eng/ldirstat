@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -102,6 +103,13 @@ std::optional<uint64_t> parseNumber(std::string_view text) {
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (error != std::errc{} || end != text.data() + text.size()) return std::nullopt;
     return value;
+}
+
+std::string trimmed(const std::string &text) {
+    constexpr auto kSpace = " \t\n\r\f\v";
+    const auto start = text.find_first_not_of(kSpace);
+    if (start == std::string::npos) return {};
+    return text.substr(start, text.find_last_not_of(kSpace) - start + 1);
 }
 
 std::vector<std::string> splitMountPoints(std::string_view mountPoints) {
@@ -275,85 +283,21 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
     dst.removable = dst.removable || src.removable;
     dst.hotplug = dst.hotplug || src.hotplug;
     dst.readOnly = dst.readOnly || src.readOnly;
+    if (dst.drivePath != src.drivePath) dst.drivePath.clear(); // listed below several parents
 }
 
-bool appendLsblkVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes) {
+// Empty when lsblk is missing or fails.
+std::string runLsblk() {
     // NOLINTNEXTLINE(bugprone-command-processor): fixed command string, no user input.
-    FILE *pipe = popen("lsblk -P -b -o PATH,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO", "r");
-    if (!pipe) return false;
+    FILE *pipe = popen("lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL", "r");
+    if (!pipe) return {};
 
-    std::unordered_map<std::string, std::string> fields;
-    std::unordered_map<std::string, size_t> byDevice;
+    std::string output;
     std::array<char, 4096> chunk{};
-    std::string pendingLine;
-    bool parseSucceeded = true;
-
-    auto processLine = [&](const std::string &line) {
-        if (line.empty()) return;
-
-        if (!parseLsblkLine(line, fields)) {
-            parseSucceeded = false;
-            return;
-        }
-
-        const auto pathIt = fields.find("PATH");
-        const auto fsTypeIt = fields.find("FSTYPE");
-        if (pathIt == fields.end() || fsTypeIt == fields.end()) return;
-
-        const std::string &devicePath = pathIt->second;
-        const std::string &fsType = fsTypeIt->second;
-        if (devicePath.empty() || fsType.empty()) return;
-
-        const FileSystemType kind = FileSystems::classifyFileSystem(fsType);
-        if (kind != FileSystemType::Real) return;
-
-        VolumeInfo volume;
-        volume.devicePath = devicePath;
-        volume.fsType = fsType;
-        volume.kind = kind;
-        volume.sizeBytes = parseNumber(fields["SIZE"]).value_or(0);
-        volume.label = fields["LABEL"];
-        volume.uuid = fields["UUID"];
-        volume.removable = fields["RM"] == "1";
-        volume.hotplug = fields["HOTPLUG"] == "1";
-        volume.readOnly = fields["RO"] == "1";
-
-        for (const std::string &mountPoint : splitMountPoints(fields["MOUNTPOINTS"])) {
-            volume.mounted = true;
-            if (betterMountPoint(mountPoint, volume.mountPoint)) volume.mountPoint = mountPoint;
-        }
-
-        if (const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath)) {
-            volume.mounted = true;
-            if (betterMountPoint(mountedInfo->mountPoint, volume.mountPoint)) volume.mountPoint = mountedInfo->mountPoint;
-            volume.totalBytes = mountedInfo->totalBytes;
-            volume.availBytes = mountedInfo->availBytes;
-        }
-
-        auto it = byDevice.find(devicePath);
-        if (it == byDevice.end()) {
-            const size_t index = volumes.size();
-            byDevice.emplace(devicePath, index);
-            volumes.push_back(std::move(volume));
-            return;
-        }
-
-        mergeLocalVolume(volumes[it->second], volume);
-    };
-
-    while (fgets(chunk.data(), static_cast<int>(chunk.size()), pipe)) {
-        pendingLine += chunk.data();
-        if (!pendingLine.empty() && pendingLine.back() == '\n') {
-            pendingLine.pop_back();
-            processLine(pendingLine);
-            pendingLine.clear();
-        }
-    }
-
-    if (!pendingLine.empty()) processLine(pendingLine);
-
-    const int status = pclose(pipe);
-    return parseSucceeded && status == 0;
+    while (const size_t size = fread(chunk.data(), 1, chunk.size(), pipe))
+        output.append(chunk.data(), size);
+    if (pclose(pipe) != 0) return {};
+    return output;
 }
 
 } // namespace
@@ -373,6 +317,81 @@ MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
         break;
     }
     return {};
+}
+
+bool mountdetail::appendLsblkVolumes(std::istream &output,
+                                     const std::vector<MountInfo> &mounts,
+                                     std::vector<VolumeInfo> &volumes,
+                                     std::vector<DriveInfo> &drives) {
+    const size_t firstVolume = volumes.size();
+    std::unordered_map<std::string, std::string> fields;
+    std::unordered_map<std::string, size_t> byDevice;
+    std::unordered_map<std::string, std::string> diskPaths; // by kernel name
+
+    std::string line;
+    while (std::getline(output, line)) {
+        if (line.empty()) continue;
+        if (!parseLsblkLine(line, fields)) return false;
+
+        const std::string &devicePath = fields["PATH"];
+        const std::string &fsType = fields["FSTYPE"];
+        const std::string &type = fields["TYPE"];
+        const std::string &kernelName = fields["KNAME"];
+        if (devicePath.empty()) continue;
+
+        const uint64_t sizeBytes = parseNumber(fields["SIZE"]).value_or(0);
+        if (type == "disk" && !kernelName.empty() && diskPaths.emplace(kernelName, devicePath).second)
+            drives.push_back({devicePath, trimmed(fields["MODEL"]), sizeBytes}); // sysfs pads model names
+
+        const FileSystemType kind = FileSystems::classifyFileSystem(fsType);
+        if (kind != FileSystemType::Real) continue;
+
+        VolumeInfo volume;
+        volume.devicePath = devicePath;
+        volume.fsType = fsType;
+        volume.kind = kind;
+        volume.sizeBytes = sizeBytes;
+        volume.label = fields["LABEL"];
+        volume.uuid = fields["UUID"];
+        volume.removable = fields["RM"] == "1";
+        volume.hotplug = fields["HOTPLUG"] == "1";
+        volume.readOnly = fields["RO"] == "1";
+        // The kernel name for now. It becomes a path below, when every disk is known.
+        if (type == "disk") volume.drivePath = kernelName;
+        if (type == "part") volume.drivePath = fields["PKNAME"];
+
+        for (const std::string &mountPoint : splitMountPoints(fields["MOUNTPOINTS"])) {
+            volume.mounted = true;
+            if (betterMountPoint(mountPoint, volume.mountPoint)) volume.mountPoint = mountPoint;
+        }
+
+        if (const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath)) {
+            volume.mounted = true;
+            if (betterMountPoint(mountedInfo->mountPoint, volume.mountPoint)) volume.mountPoint = mountedInfo->mountPoint;
+            volume.totalBytes = mountedInfo->totalBytes;
+            volume.availBytes = mountedInfo->availBytes;
+        }
+
+        const auto [it, added] = byDevice.emplace(devicePath, volumes.size());
+        if (added)
+            volumes.push_back(std::move(volume));
+        else
+            mergeLocalVolume(volumes[it->second], volume);
+    }
+
+    // Devices that share a UUID are members of one Btrfs filesystem, which no single drive holds.
+    std::unordered_map<std::string, int> btrfsMembers;
+    for (size_t i = firstVolume; i < volumes.size(); ++i)
+        if (volumes[i].fsType == "btrfs") ++btrfsMembers[volumes[i].uuid];
+
+    for (size_t i = firstVolume; i < volumes.size(); ++i) {
+        VolumeInfo &volume = volumes[i];
+        const auto disk = diskPaths.find(volume.drivePath);
+        // Without a UUID there may be other members.
+        const bool maybeShared = volume.fsType == "btrfs" && (volume.uuid.empty() || btrfsMembers[volume.uuid] > 1);
+        volume.drivePath = disk == diskPaths.end() || maybeShared ? std::string{} : disk->second;
+    }
+    return true;
 }
 
 void mountdetail::appendMountedVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes, bool zfsOnly) {
@@ -482,9 +501,12 @@ void FileSystems::refresh() {
     }
 
     const size_t localVolumeStart = volumes_.size();
-    const bool lsblkOk = appendLsblkVolumes(mounts_, volumes_);
-
-    if (!lsblkOk) volumes_.resize(localVolumeStart);
+    drives_.clear();
+    std::istringstream lsblk(runLsblk());
+    if (!mountdetail::appendLsblkVolumes(lsblk, mounts_, volumes_, drives_)) {
+        volumes_.resize(localVolumeStart);
+        drives_.clear();
+    }
 
     // lsblk lists ZFS pool members without their mounted datasets, so add those from the mount table.
     const bool haveLsblkVolumes = volumes_.size() > localVolumeStart;

@@ -744,7 +744,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
 
 void MainWindow::refreshWelcomeScreen() {
     fileSystems_.refresh();
-    welcomeWidget_->populate(fileSystems_);
+    welcomeWidget_->populate(fileSystems_.volumes(), fileSystems_.drives());
     welcomeWidget_->refreshRecentDirectories();
 }
 

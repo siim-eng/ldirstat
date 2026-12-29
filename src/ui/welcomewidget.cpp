@@ -19,6 +19,9 @@
 #include <QStyle>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <memory>
+
 namespace ldirstat {
 
 namespace {
@@ -26,7 +29,7 @@ namespace {
 constexpr int kRecentColumnCount = 4;
 constexpr int kRecentPathWidth = 200; // longer paths are elided in the middle; the tooltip has the full path
 
-void clearGridLayout(QGridLayout *layout) {
+void clearLayout(QLayout *layout) {
     while (auto *item = layout->takeAt(0)) {
         delete item->widget();
         delete item;
@@ -53,6 +56,11 @@ QString volumeTitle(const VolumeInfo &volume) {
     const QString fsType = QString::fromStdString(volume.fsType);
     if (!label.isEmpty()) return QString("%1 (%2)").arg(label, fsType);
     return fsType;
+}
+
+QString driveTitle(const DriveInfo &drive) {
+    const QString name = QString::fromStdString(drive.model.empty() ? drive.devicePath : drive.model);
+    return drive.sizeBytes > 0 ? QStringLiteral("%1 · %2").arg(name, formatCapacity(drive.sizeBytes)) : name;
 }
 
 QIcon volumeIcon(const QWidget *widget, const VolumeInfo &volume) {
@@ -158,8 +166,8 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 
     layout->addSpacing(8);
 
-    fsLayout_ = new QGridLayout();
-    fsLayout_->setAlignment(Qt::AlignCenter);
+    fsLayout_ = new QVBoxLayout();
+    fsLayout_->setSpacing(16);
     layout->addLayout(fsLayout_);
 
     layout->addStretch();
@@ -168,8 +176,49 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
     outerLayout->addWidget(scrollArea);
 }
 
-void WelcomeWidget::populate(const FileSystems &fileSystems) {
-    clearGridLayout(fsLayout_);
+void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::vector<DriveInfo> &drives) {
+    clearLayout(fsLayout_);
+
+    const bool grouped =
+        std::any_of(volumes.begin(), volumes.end(), [](const VolumeInfo &volume) { return !volume.drivePath.empty(); });
+    if (grouped) {
+        for (const auto &drive : drives) {
+            addFileSystemSection(driveTitle(drive), volumes, [&drive](const VolumeInfo &volume) {
+                return volume.drivePath == drive.devicePath;
+            });
+        }
+        addFileSystemSection(tr("Other File Systems"), volumes, [](const VolumeInfo &volume) {
+            return volume.drivePath.empty() && volume.kind != FileSystemType::Network;
+        });
+        addFileSystemSection(tr("Network Locations"), volumes, [](const VolumeInfo &volume) {
+            return volume.kind == FileSystemType::Network;
+        });
+    } else {
+        addFileSystemSection({}, volumes, [](const VolumeInfo &) { return true; });
+    }
+
+    setBusy(busy_, busyStatus_);
+}
+
+void WelcomeWidget::addFileSystemSection(const QString &title,
+                                         const std::vector<VolumeInfo> &volumes,
+                                         const std::function<bool(const VolumeInfo &)> &belongs) {
+    auto section = std::make_unique<QWidget>();
+    section->setAccessibleName(title);
+    auto *sectionLayout = new QVBoxLayout(section.get());
+    sectionLayout->setContentsMargins(0, 0, 0, 0);
+    if (!title.isEmpty()) {
+        auto *heading = new QLabel(title);
+        heading->setTextFormat(Qt::PlainText); // a drive reports its own model name
+        heading->setAlignment(Qt::AlignCenter);
+        QFont headingFont = heading->font();
+        headingFont.setPointSize(11);
+        heading->setFont(headingFont);
+        sectionLayout->addWidget(heading);
+    }
+    auto *grid = new QGridLayout();
+    grid->setAlignment(Qt::AlignCenter);
+    sectionLayout->addLayout(grid);
 
     constexpr int kColumnCount = 3;
     int idx = 0;
@@ -178,10 +227,11 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
     fsFont.setPointSize(10);
     const QSize fsIconSize(32, 32);
 
-    for (const auto &volume : fileSystems.volumes()) {
+    for (const auto &volume : volumes) {
         if (volume.kind != FileSystemType::Real && volume.kind != FileSystemType::Network) {
             continue;
         }
+        if (!belongs(volume)) continue;
 
         QString text;
         if (volume.mounted) {
@@ -221,15 +271,15 @@ void WelcomeWidget::populate(const FileSystems &fileSystems) {
             connect(btn, &QPushButton::clicked, this, [this, devicePath]() { emit mountAndScanRequested(devicePath); });
         }
 
-        fsLayout_->addWidget(btn, idx / kColumnCount, idx % kColumnCount);
+        grid->addWidget(btn, idx / kColumnCount, idx % kColumnCount);
         ++idx;
     }
 
-    setBusy(busy_, busyStatus_);
+    if (idx > 0) fsLayout_->addWidget(section.release());
 }
 
 void WelcomeWidget::refreshRecentDirectories() {
-    clearGridLayout(recentLayout_);
+    clearLayout(recentLayout_);
 
     AppSettings settings;
     const QStringList paths = recentDirectories(settings);

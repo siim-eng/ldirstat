@@ -56,6 +56,13 @@ struct VolumeInfo {
     bool removable = false;
     bool hotplug = false;
     bool readOnly = false;
+    std::string drivePath; // the DriveInfo it is stored on; empty when unknown or not a single drive
+};
+
+struct DriveInfo {
+    std::string devicePath;
+    std::string model;      // empty when unknown
+    uint64_t sizeBytes = 0; // 0 when unknown
 };
 
 // Reads mounted filesystems and a unified welcome-screen volume list.
@@ -71,12 +78,15 @@ public:
 
     const std::vector<MountInfo> &mounts() const { return mounts_; }
     const std::vector<VolumeInfo> &volumes() const { return volumes_; }
+    // Every disk that lsblk lists, in its order. Empty when lsblk fails.
+    const std::vector<DriveInfo> &drives() const { return drives_; }
 
     static FileSystemType classifyFileSystem(std::string_view fsType);
 
 private:
     std::vector<MountInfo> mounts_;
     std::vector<VolumeInfo> volumes_;
+    std::vector<DriveInfo> drives_;
 };
 
 } // namespace ldirstat
