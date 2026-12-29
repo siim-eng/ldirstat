@@ -48,17 +48,18 @@ int workerCount(const std::vector<std::string> &devices) {
 
 } // namespace
 
-DuplicateSearch::DuplicateSearch(const DirEntryStore &entries, const NameStore &names, QObject *parent)
+DuplicateSearch::DuplicateSearch(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent)
     : QObject(parent),
       entries_(entries),
-      names_(names) {}
+      names_(names),
+      scan_(scan) {}
 
 DuplicateSearch::~DuplicateSearch() {
     abandon();
 }
 
 void DuplicateSearch::start(Request request) {
-    if (state_) return;
+    if (state_ || scan_.readOnly()) return;
     const auto state = std::make_shared<State>();
     state->receiver = this;
     state_ = state;

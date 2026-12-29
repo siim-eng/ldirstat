@@ -105,6 +105,7 @@ FileCategoryStatsDialog::FileCategoryStatsDialog(const DirEntryStore &store,
     auto *layout = new QVBoxLayout(this);
 
     auto *pathLabel = new QLabel(directoryPath, this);
+    pathLabel->setTextFormat(Qt::PlainText);
     pathLabel->setWordWrap(true);
     pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(pathLabel);

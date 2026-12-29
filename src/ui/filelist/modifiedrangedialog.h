@@ -19,8 +19,8 @@ class ModifiedRangeDialog : public QDialog {
     Q_OBJECT
 
 public:
-    // Starts from `current`, or from the last 30 days without one.
-    ModifiedRangeDialog(const std::optional<ModifiedTimeRange> &current, QWidget *parent);
+    // Starts from `current`, or from the last 30 days without one. `hasCreationTimes` is ScanInfo::hasCreationTimes().
+    ModifiedRangeDialog(const std::optional<ModifiedTimeRange> &current, bool hasCreationTimes, QWidget *parent);
 
     // The accepted range; an unchecked end is open (kOpenStartMinutes / kOpenEndMinutes).
     ModifiedTimeRange range() const;

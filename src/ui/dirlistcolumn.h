@@ -7,6 +7,7 @@
 #include "direntry.h"
 #include "direntrystore.h"
 #include "namestore.h"
+#include "rowscroll.h"
 #include "themecolors.h"
 
 class QLineEdit;
@@ -83,19 +84,22 @@ private:
         GB
     };
 
+    // A directory can have millions of children, so only painted rows are formatted. This is a copy because the list is
+    // also painted while a continued scan writes to the entries.
     struct ChildEntry {
+        uint64_t allocatedSize = 0;
+        NameRef name;
         EntryRef ref;
-        QString sizeStr;
-        QString pctStr;
-        QString name;
         bool isDir = false;
         bool isMountPoint = false;
         bool problem = false;
         bool denied = false;
-        SizeTier sizeTier = SizeTier::Bytes;
+        bool unknownSize = false;
+        bool incomplete = false;
     };
 
     static SizeTier sizeTierFor(uint64_t bytes);
+    QString sizeText(const ChildEntry &child) const;
 
     void buildChildList();
     void rebuildVisibleRows();
@@ -112,6 +116,7 @@ private:
     void emitFocusChanged();
     QRect listRect() const;
     QRect footerRect() const;
+    RowScroll rowScroll() const;
     void updateScrollBar();
     void paintRows(QPainter &painter, const QRect &rowsRect);
     void paintFooter(QPainter &painter, const QRect &footerRect);
@@ -138,6 +143,7 @@ private:
     int selectedCount_ = 0;
     bool keyboardActive_ = false;
     QScrollBar *scrollBar_;
+    int wheelRest_ = 0; // for RowScroll::valueAfterWheel()
     QLineEdit *filterEdit_;
     QToolButton *directoryMenuButton_;
     QMenu *directoryMenu_;

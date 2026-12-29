@@ -1,0 +1,9 @@
+section	metric	median	launches	check
+5m	save ms	444.265	8	file size 100006211
+5m	save extra MiB	29.995	8	-
+5m	load ms	635.52	8	disk usage 818442867112
+5m	load extra MiB	2.46	8	-
+usr	save ms	19.96	10	234779 files, 33447 dirs
+usr	save extra MiB	17.52	10	-
+usr	load ms	35.9	10	234779 files, 33447 dirs
+usr	load extra MiB	1.71	10	-

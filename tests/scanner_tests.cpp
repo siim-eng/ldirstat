@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "scanio.h"
 #include "scanner.h"
 
 namespace {
@@ -108,7 +110,8 @@ void collectDescendantSnapshot(const ldirstat::DirEntryStore &entries,
         const std::string name(names.get(entry.name));
         const std::string path = prefix.empty() ? name : prefix + "/" + name;
         snapshot.push_back(path + "|" + std::to_string(static_cast<int>(entry.type)) + "|" + std::to_string(entry.allocatedSize)
-                           + "|" + std::to_string(entry.apparentSize) + "|" + std::to_string(entry.childCount));
+                           + "|" + std::to_string(entry.apparentSize) + "|"
+                           + std::to_string(entry.isFile() ? entry.inode() : entry.childCount));
         if (entry.isDir()) collectDescendantSnapshot(entries, names, child, path, snapshot);
     }
 }
@@ -378,11 +381,14 @@ TEST_CASE("scan fails for a root that can't be listed and succeeds for an empty 
     const ldirstat::EntryRef emptyRef = scanner.scan(emptyPath.string(), 2);
     REQUIRE(emptyRef.valid());
     CHECK(entryStore[emptyRef].childCount == 0);
+    CHECK(scanner.startedAt() != 0);
 
     const fs::path filePath = tempDir.path / "file.txt";
     writeFile(filePath, "not a directory");
     CHECK_FALSE(scanner.scan(filePath.string(), 2).valid());
     CHECK(scanner.rootError() == ENOTDIR);
+    CHECK(scanner.startedAt() == 0);
+    CHECK(scanner.devices().empty());
     CHECK_FALSE(scanner.scan((tempDir.path / "missing").string(), 2).valid());
     CHECK(scanner.rootError() == ENOENT);
 
@@ -498,9 +504,22 @@ TEST_CASE("continueScan counts the continued subtree once and commit adds it to 
     ContinueScanFixture fixture;
     buildSizeAccountingTree(fixture.mountPath());
     const uint64_t expected = referenceAllocatedBytes(fixture.mountPath());
+    struct stat pair{};
+    REQUIRE(::lstat((fixture.mountPath() / "pair-a.bin").c_str(), &pair) == 0);
+    const auto checkPairInodes = [&] {
+        const auto sub = findChild(fixture.entryStore, fixture.nameStore, fixture.mountRef, "sub");
+        REQUIRE(sub.valid());
+        const auto a = findChild(fixture.entryStore, fixture.nameStore, fixture.mountRef, "pair-a.bin");
+        const auto b = findChild(fixture.entryStore, fixture.nameStore, sub, "pair-b.bin");
+        REQUIRE(a.valid());
+        REQUIRE(b.valid());
+        CHECK(fixture.entryStore[a].inode() == pair.st_ino);
+        CHECK(fixture.entryStore[b].inode() == pair.st_ino);
+    };
 
     REQUIRE(fixture.scanner.continueScan(fixture.mountRef, 2));
     CHECK(fixture.entryStore[fixture.mountRef].allocatedSize == expected);
+    checkPairInodes();
 
     fixture.scanner.revertContinueScan(fixture.mountRef);
     CHECK(fixture.entryStore[fixture.mountRef].allocatedSize == 0);
@@ -508,6 +527,7 @@ TEST_CASE("continueScan counts the continued subtree once and commit adds it to 
 
     REQUIRE(fixture.scanner.continueScan(fixture.mountRef, 2));
     fixture.scanner.commitContinueScan(fixture.mountRef);
+    checkPairInodes();
     CHECK(fixture.entryStore[fixture.mountRef].allocatedSize == expected);
     CHECK(fixture.entryStore[fixture.rootRef].allocatedSize == expected);
 }
@@ -587,6 +607,62 @@ TEST_CASE("scan stores apparent totals, mode, owner and unclamped hard links") {
     CHECK(own.at(rootRef.value).allocated == static_cast<uint64_t>(rootSt.st_blocks) * 512);
     CHECK(own.at(rootRef.value).apparent == static_cast<uint64_t>(rootSt.st_size));
     checkTreeInvariants(entryStore, rootRef, own);
+}
+
+TEST_CASE("scan stores each regular file's inode number, shared by its hard links") {
+    TempDir tempDir;
+    buildSizeAccountingTree(tempDir.path);
+
+    ldirstat::DirEntryStore entryStore;
+    ldirstat::NameStore nameStore;
+    ldirstat::Scanner scanner(entryStore, nameStore);
+    CHECK(scanner.startedAt() == 0);
+    const auto before = static_cast<int64_t>(::time(nullptr));
+    const ldirstat::EntryRef rootRef = scanner.scan(tempDir.path.string(), 2);
+    REQUIRE(rootRef.valid());
+    scanner.propagate(rootRef);
+    scanner.sortBySize(2);
+
+    // time() can lag the precise clock by a tick, so allow one second at the end.
+    CHECK(scanner.startedAt() >= before);
+    CHECK(scanner.startedAt() <= static_cast<int64_t>(::time(nullptr)) + 1);
+
+    const ldirstat::EntryRef subRef = findChild(entryStore, nameStore, rootRef, "sub");
+    REQUIRE(subRef.valid());
+    const ldirstat::EntryRef pairA = findChild(entryStore, nameStore, rootRef, "pair-a.bin");
+    const ldirstat::EntryRef pairB = findChild(entryStore, nameStore, subRef, "pair-b.bin");
+    const ldirstat::EntryRef medium = findChild(entryStore, nameStore, subRef, "medium.bin");
+    REQUIRE(pairA.valid());
+    REQUIRE(pairB.valid());
+    REQUIRE(medium.valid());
+
+    struct stat st{};
+    REQUIRE(::lstat((tempDir.path / "pair-a.bin").c_str(), &st) == 0);
+    CHECK(entryStore[pairA].inode() == st.st_ino);
+    CHECK(entryStore[pairB].inode() == st.st_ino);
+    REQUIRE(::lstat((tempDir.path / "sub" / "medium.bin").c_str(), &st) == 0);
+    CHECK(entryStore[medium].inode() == st.st_ino);
+
+    const ldirstat::EntryRef link = findChild(entryStore, nameStore, subRef, "link");
+    REQUIRE(link.valid());
+    CHECK_FALSE(entryStore[link].firstChild.valid());
+    CHECK(entryStore[link].childCount == 0);
+}
+
+TEST_CASE("both stat paths report the inode number") {
+    TempDir tempDir;
+    writeFile(tempDir.path / "file", "x");
+    struct stat st{};
+    REQUIRE(::lstat((tempDir.path / "file").c_str(), &st) == 0);
+    const int dirFd = ::open(tempDir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    REQUIRE(dirFd >= 0);
+    // The scanner falls back to fstatat() where statx() is blocked.
+    ldirstat::scanio::EntryStat fallback;
+    CHECK(ldirstat::scanio::statEntry(dirFd, "file", fallback, true) == 0);
+    CHECK(fallback.ino == st.st_ino);
+    ldirstat::scanio::EntryStat primary;
+    if (ldirstat::scanio::statEntry(dirFd, "file", primary, false) == 0) CHECK(primary.ino == st.st_ino);
+    CHECK(::close(dirFd) == 0);
 }
 
 TEST_CASE("remove() of a hard-linked file, a symlink and a directory keeps every invariant") {

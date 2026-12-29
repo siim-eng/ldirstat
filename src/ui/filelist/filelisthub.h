@@ -10,12 +10,14 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "direntrystore.h"
 #include "filelist/fileindex.h"
 #include "filelist/filequery.h"
 #include "namestore.h"
+#include "scaninfo.h"
 
 namespace ldirstat {
 
@@ -33,7 +35,8 @@ class FileListHub : public QObject {
     Q_OBJECT
 
 public:
-    FileListHub(const DirEntryStore &entries, const NameStore &names, QObject *parent);
+    // `scan` describes the scan in the stores. It must stay current, and outlive the windows.
+    FileListHub(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent);
     ~FileListHub() override;
 
     // Opens a new File List window listing the files under `root`, a directory inside the scan at scanRoot.
@@ -48,13 +51,21 @@ public:
 
     // Takes ownership of a parentless scan-bound window (statistics, histogram): configures delete/quit
     // attributes, closes it in closeAll(), and deletes it in ~FileListHub() if still alive at exit.
+    // Set its title first: for a saved scan, the hub adds a note to it.
     void trackWindow(QWidget *window);
 
     // Show in Main Window: emits showEntryRequested(ref) for a file of a window's result.
     void requestShowEntry(EntryRef ref) { emit showEntryRequested(ref); }
 
-    bool removalBusy() const { return removalBusy_; }
-    void setRemovalBusy(bool busy);
+    // Whether MainWindow scans, mounts, removes, saves or loads.
+    bool operationActive() const { return operationActive_; }
+    void setOperationActive(bool active);
+    // Whether a window may open, copy, read or remove the files behind the entries.
+    bool canModifyLiveFiles() const { return !scan_.readOnly() && !operationActive_; }
+
+    // Duplicate searches of all windows. A search counts until it has finished or was abandoned.
+    void setDuplicateSearchRunning(const QWidget *window, bool running);
+    bool duplicateSearchRunning() const { return !duplicateSearches_.empty(); }
 
     // Cancel and join all jobs before mutation. Only a file-only removal can keep its
     // initiating window. A File List window is detached until the store update is complete. A tracked
@@ -71,6 +82,7 @@ public:
 
     const DirEntryStore &entries() const { return entries_; }
     const NameStore &names() const { return names_; }
+    const ScanInfo &scan() const { return scan_; }
     int threadCount() const { return threadCount_; }
 
     // Runs `work` on a new worker thread, then `done` on the GUI thread, also when `work` throws, so
@@ -85,7 +97,8 @@ public:
 
 signals:
     void indexReady();
-    void removalBusyChanged();
+    void operationActiveChanged();
+    void duplicateSearchRunningChanged();
     void removalRequested(FileListWindow *origin, std::vector<EntryRef> refs, bool permanent, bool all);
     void showEntryRequested(EntryRef ref);
 
@@ -106,10 +119,12 @@ private:
                                  TypeFilter initialTypeFilter = TypeFilter::none(),
                                  std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
                                  QWidget *returnTo = nullptr);
+    void markSavedScan(QWidget *window) const;
     void finishJob(uint64_t id, const std::function<void()> &done);
 
     const DirEntryStore &entries_;
     const NameStore &names_;
+    const ScanInfo &scan_;
     int threadCount_ = 1;
 
     std::vector<Job> jobs_;
@@ -122,7 +137,8 @@ private:
 
     EntryRef scanRoot_ = kNoEntry;
     std::shared_ptr<const FileIndex> index_;
-    bool removalBusy_ = false;
+    std::unordered_set<const QWidget *> duplicateSearches_; // windows with a running search
+    bool operationActive_ = false;
     bool indexBuilding_ = false;
     bool indexFailed_ = false;
     std::atomic<uint64_t> indexCancel_{0};

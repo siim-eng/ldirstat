@@ -10,14 +10,30 @@
 
 namespace ldirstat {
 
-FileListModel::FileListModel(const DirEntryStore &entries, const NameStore &names, QObject *parent)
+namespace {
+
+constexpr int kOwnerColumns = 2; // Owner and Group
+
+} // namespace
+
+FileListModel::FileListModel(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent)
     : QAbstractTableModel(parent),
       entries_(entries),
       names_(names),
+      scan_(scan),
+      hasOwners_(scan.origin != ScanInfo::Origin::Saved),
       snapshot_(FileListSnapshot::empty()) {}
 
-SortKey FileListModel::sortKeyFor(int column) {
-    switch (column) {
+int FileListModel::sectionOf(Column column) const {
+    return hasOwners_ || column < OwnerColumn ? column : column - kOwnerColumns;
+}
+
+int FileListModel::columnAt(int section) const {
+    return hasOwners_ || section < OwnerColumn ? section : section + kOwnerColumns;
+}
+
+SortKey FileListModel::sortKeyFor(int section) const {
+    switch (columnAt(section)) {
     case NameColumn: return SortKey::Name;
     case FolderColumn: return SortKey::Folder;
     case SizeColumn: return SortKey::Size;
@@ -30,7 +46,7 @@ SortKey FileListModel::sortKeyFor(int column) {
     }
 }
 
-int FileListModel::columnFor(SortKey key) {
+int FileListModel::sectionFor(SortKey key) const {
     switch (key) {
     case SortKey::Name: return NameColumn;
     case SortKey::Folder: return FolderColumn;
@@ -38,7 +54,7 @@ int FileListModel::columnFor(SortKey key) {
     case SortKey::Links: return LinksColumn;
     case SortKey::Owner: return OwnerColumn;
     case SortKey::Group: return GroupColumn;
-    case SortKey::Permissions: return PermissionsColumn;
+    case SortKey::Permissions: return sectionOf(PermissionsColumn);
     default: return SizeColumn;
     }
 }
@@ -73,7 +89,7 @@ int FileListModel::rowCount(const QModelIndex &parent) const {
 }
 
 int FileListModel::columnCount(const QModelIndex &parent) const {
-    return parent.isValid() ? 0 : ColumnCount;
+    return parent.isValid() ? 0 : sectionOf(ColumnCount);
 }
 
 std::optional<uint32_t> FileListModel::fileRowAt(int viewRow) const {
@@ -114,7 +130,7 @@ QVariant FileListModel::data(const QModelIndex &index, int role) const {
     if (!index.isValid() || !index_ || index.row() < 0 || static_cast<size_t>(index.row()) >= rowMap_.size()) return {};
     const std::optional<uint32_t> fileRow = fileRowAt(index.row());
     if (!fileRow) return sectionData(rowMap_.at(static_cast<size_t>(index.row())).kind, index.column(), role);
-    return fileData(*fileRow, index.column(), role);
+    return fileData(*fileRow, columnAt(index.column()), role);
 }
 
 QVariant FileListModel::fileData(uint32_t fileRow, int column, int role) const {
@@ -138,8 +154,8 @@ QVariant FileListModel::fileData(uint32_t fileRow, int column, int role) const {
             if (!entry.isFile() || entry.hasDirectProblem()) return {};
             return QString::number(entry.hardLinks);
         // mode 0: the entry could not be stat'ed, so uid and gid are not known either.
-        case OwnerColumn: return entry.mode == 0 ? QVariant() : ownerName(entry.uid);
-        case GroupColumn: return entry.mode == 0 ? QVariant() : groupName(entry.gid);
+        case OwnerColumn: return entry.mode == 0 || entry.uid == DirEntry::kUnknownOwner ? QVariant() : ownerName(entry.uid);
+        case GroupColumn: return entry.mode == 0 || entry.gid == DirEntry::kUnknownOwner ? QVariant() : groupName(entry.gid);
         case PermissionsColumn: return entry.mode == 0 ? QVariant() : formatPermissions(entry.mode);
         default: return {};
         }
@@ -166,7 +182,7 @@ QVariant FileListModel::sectionData(FileListRowMap::Kind kind, int column, int r
     if (kind == FileListRowMap::Kind::StripSection) return tr("Best name matches");
 
     const SortSpec sort = snapshot_->sort;
-    const QString order = headerData(columnFor(sort.key), Qt::Horizontal, Qt::DisplayRole).toString()
+    const QString order = headerData(sectionFor(sort.key), Qt::Horizontal, Qt::DisplayRole).toString()
                           + (sort.descending ? QStringLiteral(" ↓") : QStringLiteral(" ↑"));
     return tr("All %1 matches · %2").arg(QLocale().toString(static_cast<qulonglong>(snapshot_->rows->size())), order);
 }
@@ -182,8 +198,9 @@ Qt::ItemFlags FileListModel::flags(const QModelIndex &index) const {
 QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int role) const {
     if (orientation != Qt::Horizontal) return {};
 
+    const int column = columnAt(section);
     if (role == Qt::DisplayRole) {
-        switch (section) {
+        switch (column) {
         case NameColumn: return tr("Name");
         case FolderColumn: return tr("Folder");
         case SizeColumn: return tr("Size");
@@ -196,10 +213,12 @@ QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int
         }
     }
     if (role == Qt::ToolTipRole) {
-        switch (section) {
+        switch (column) {
         case FolderColumn: return tr("Parent folder relative to the listed folder; sorts in folder tree order, then by name");
         case SizeColumn: return tr("Size on disk");
-        case ModifiedColumn: return tr("Later of modification and creation time");
+        case ModifiedColumn:
+            return scan_.hasCreationTimes() ? tr("Later of modification and creation time")
+                                            : tr("Modification time, as saved in the file");
         case LinksColumn: return tr("Hard links");
         case OwnerColumn: return tr("Owning user; sorts by user ID");
         case GroupColumn: return tr("Owning group; sorts by group ID");
@@ -207,7 +226,7 @@ QVariant FileListModel::headerData(int section, Qt::Orientation orientation, int
         default: return {};
         }
     }
-    if (role == Qt::TextAlignmentRole && (section == SizeColumn || section == LinksColumn))
+    if (role == Qt::TextAlignmentRole && (column == SizeColumn || column == LinksColumn))
         return QVariant::fromValue(Qt::AlignRight | Qt::AlignVCenter);
     return {};
 }

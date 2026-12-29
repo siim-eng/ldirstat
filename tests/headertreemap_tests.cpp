@@ -397,3 +397,29 @@ TEST_CASE("header treemap: a focus file or empty input yields a sensible layout"
     map.build(store, emptyDir, makeOptions(50.0f, 50.0f));
     CHECK(map.nodes().empty());
 }
+
+TEST_CASE("header treemap: a file's inode number is never read as a child") {
+    DirEntryStore store;
+    auto cursor = store.allocateAppendCursor();
+    const EntryRef root = addTestEntry(store, cursor, EntryType::Directory, 100);
+    const EntryRef file = addTestEntry(store, cursor, EntryType::File, 60);
+    const EntryRef other = addTestEntry(store, cursor, EntryType::File, 40);
+    linkChildren(store, root, {file, other});
+    // Stored in the child fields, this names a real entry and a huge child count.
+    store[file].setInode(~uint64_t{other.value});
+    REQUIRE(store[file].firstChild == other);
+
+    HeaderTreeMap map;
+    map.build(store, root, makeOptions(400.0f, 400.0f));
+    REQUIRE(map.nodes().size() == 3);
+    for (const auto &node : map.nodes())
+        CHECK_FALSE(node.childrenCulled);
+
+    // As a focus, a child of size 0 would make the whole map empty.
+    const EntryRef empty = addTestEntry(store, cursor, EntryType::File, 0);
+    store[file].setInode(~uint64_t{empty.value});
+    map.build(store, file, makeOptions(50.0f, 50.0f));
+    REQUIRE(map.nodes().size() == 1);
+    CHECK_FALSE(map.nodes()[0].childrenCulled);
+    CHECK(map.lookup(10.0f, 10.0f) == file);
+}

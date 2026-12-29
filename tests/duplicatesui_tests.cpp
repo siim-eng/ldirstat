@@ -96,7 +96,15 @@ struct Disk {
                 .identity = fileIdentity(st)};
     }
     RemovalBatch batch(std::vector<EntryRef> targets, std::vector<DuplicateCheck> checks, bool permanent = true) const {
-        return {tree.entries, tree.names, tree.root, tree.root, permanent, false, std::move(targets), std::move(checks)};
+        return {tree.entries,
+                tree.names,
+                tree.scan,
+                tree.root,
+                tree.root,
+                permanent,
+                false,
+                std::move(targets),
+                std::move(checks)};
     }
 };
 
@@ -364,7 +372,7 @@ TEST_CASE("sorting moves whole groups and keeps ticks, open groups and the curre
     addGroup(20, 300, {"alpha", "z3"});            // files 5-6
     addGroup(30, 90, {"Gamma", "z4", "z5", "z6"}); // files 7-10
 
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     DuplicatesWindow window(hub, tree.root, {});
     window.show();
     auto *model = window.findChild<DuplicatesModel *>();
@@ -622,7 +630,7 @@ TEST_CASE("a search reports once, can restart and releases the stores when aband
     for (const auto *name : {"a", "b"})
         tree.file(tree.root, name, 400'000);
 
-    DuplicateSearch search(tree.entries, tree.names);
+    DuplicateSearch search(tree.entries, tree.names, tree.scan);
     int finished = 0;
     std::shared_ptr<DedupResult> last;
     QObject::connect(&search, &DuplicateSearch::finished, [&](const std::shared_ptr<DedupResult> &result, const QString &error) {
@@ -651,7 +659,7 @@ TEST_CASE("a search reports once, can restart and releases the stores when aband
     QCoreApplication::processEvents();
     CHECK(finished == 3);
     {
-        DuplicateSearch destroyed(tree.entries, tree.names);
+        DuplicateSearch destroyed(tree.entries, tree.names, tree.scan);
         destroyed.start({.root = tree.root, .minSize = 1, .verifyBytes = false, .devices = {}});
     }
     QCoreApplication::processEvents();
@@ -716,7 +724,7 @@ TEST_CASE("the window finds duplicates, removes ticked files and stays open with
     }
     remove->click();
     confirmDelete(window);
-    waitUntil([&] { return !hub->removalBusy(); });
+    waitUntil([&] { return !hub->operationActive(); });
     REQUIRE(window);
     CHECK(window->isVisible());
     CHECK_FALSE((other && other->isVisible()));
@@ -743,7 +751,7 @@ TEST_CASE("the window finds duplicates, removes ticked files and stays open with
     model->tickAllBut(DuplicatesModel::Keep::Newest);
     remove->click();
     confirmDelete(window);
-    waitUntil([&] { return !hub->removalBusy(); });
+    waitUntil([&] { return !hub->operationActive(); });
     CHECK_FALSE(QFile::exists(dir.filePath("keep/link1")));
     CHECK(QFile::exists(dir.filePath("keep/big3")));
     CHECK(model->rowCount() == 0);
@@ -765,20 +773,20 @@ TEST_CASE("ticks cannot change while a removal is busy") {
             {.ref = tree.file(tree.root, name, 10), .copy = copy, .linkCount = 1, .allocatedBytes = 10, .identity = {}});
     }
     result.groups = {{.size = 10, .reclaimableBytes = 20, .firstFile = 0, .fileCount = 3, .copyCount = 3}};
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     DuplicatesWindow window(hub, tree.root, {});
     auto *model = window.findChild<DuplicatesModel *>();
     model->setResult(result);
     REQUIRE(setTicked(*model, 0, 0, true));
 
-    hub.setRemovalBusy(true);
+    hub.setOperationActive(true);
     CHECK_FALSE(setTicked(*model, 0, 0, false));
     CHECK_FALSE(setTicked(*model, 0, 1, true));
     CHECK(model->tickedFiles() == std::vector{result.files[0].ref});
     window.applyRemoval(std::vector{result.files[0].ref}, {});
     CHECK(model->rowCount(model->index(0, 0)) == 2);
     CHECK(model->tickedCount() == 0);
-    hub.setRemovalBusy(false);
+    hub.setOperationActive(false);
     CHECK(setTicked(*model, 0, 1, true));
 }
 
@@ -797,7 +805,7 @@ TEST_CASE("Stop keeps finished groups, and a failed search shows its error") {
     settings.setValue(settingskeys::kDuplicatesVerifyBytes, false);
     settings.sync();
 
-    FileListHub hub(disk.tree.entries, disk.tree.names, nullptr);
+    FileListHub hub(disk.tree.entries, disk.tree.names, disk.tree.scan, nullptr);
     DuplicatesWindow window(hub, disk.tree.root, {});
     auto *search = window.findChild<DuplicateSearch *>();
     const auto *model = window.findChild<DuplicatesModel *>();
@@ -817,7 +825,7 @@ TEST_CASE("Stop keeps finished groups, and a failed search shows its error") {
     CHECK(stopping());
     // A removal that starts and ends in another window, and progress that was already on its way.
     for (const bool busy : {true, false}) {
-        hub.setRemovalBusy(busy);
+        hub.setOperationActive(busy);
         emit search->progress({.stage = DedupStage::Hash});
         CHECK(stopping());
     }
@@ -844,11 +852,38 @@ TEST_CASE("Stop keeps finished groups, and a failed search shows its error") {
     CHECK(button->isEnabled());
 }
 
+TEST_CASE("a refused Show in File Manager does not complain about the path") {
+    test::DialogTestTree tree("/tree");
+    DedupResult result;
+    for (const auto *name : {"a\xff", "b\xff"}) {
+        const auto copy = static_cast<uint32_t>(result.files.size());
+        result.files.push_back(
+            {.ref = tree.file(tree.root, name, 10), .copy = copy, .linkCount = 1, .allocatedBytes = 10, .identity = {}});
+    }
+    result.groups = {{.size = 10, .reclaimableBytes = 10, .firstFile = 0, .fileCount = 2, .copyCount = 2}};
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
+    DuplicatesWindow window(hub, tree.root, {});
+    auto *model = window.findChild<DuplicatesModel *>();
+    model->setResult(result);
+    window.findChild<QTreeView *>()->setCurrentIndex(model->index(0, 0, model->index(0, 0)));
+    auto *show = control<QAction>(&window, "Show in File Manager");
+    REQUIRE(show->isEnabled());
+
+    hub.setOperationActive(true);
+    CHECK_FALSE(show->isEnabled());
+    show->setEnabled(true);
+    show->trigger();
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    hub.setOperationActive(false);
+    show->trigger();
+    CHECK(window.findChild<QMessageBox *>());
+}
+
 TEST_CASE("ticking a folder rejects paths outside the search") {
     test::DialogTestTree tree("/tree");
     const EntryRef sub = tree.dir(tree.root, "sub");
     tree.dir(sub, "deep");
-    FileListHub hub(tree.entries, tree.names, nullptr);
+    FileListHub hub(tree.entries, tree.names, tree.scan, nullptr);
     DuplicatesWindow window(hub, sub, {});
     for (const auto *path : {"/tree", "/tree/subway", "/tree/sub/missing", "/other"}) {
         window.tickFolder(path);

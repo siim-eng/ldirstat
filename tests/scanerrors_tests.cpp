@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace ldirstat;
@@ -35,6 +37,7 @@ struct Fixture {
     struct stat rootStat{};
     std::function<int(std::string_view)> open;
     std::function<int(std::string_view, bool)> lookup;
+    std::function<mode_t(std::string_view)> mode;
     std::function<long(char *)> read;
     std::function<int(struct stat &)> statOpened;
     dev_t childDevice = 0;
@@ -96,6 +99,7 @@ long readDirectory(int, char *buffer, size_t) {
 int statEntry(int, const char *name, EntryStat &out, bool fallback) {
     if (fixture->lookup && fixture->lookup(name, fallback) < 0) return -1;
     out.dev = fixture->childDevice;
+    if (fixture->mode) out.mode = fixture->mode(name);
     out.blocks = 1;
     out.size = 9;
     return 0;
@@ -141,6 +145,44 @@ TEST_CASE("failed metadata and reads have distinct local and inherited states") 
     CHECK(f.scanner.problems().refs == std::vector{root});
 }
 
+TEST_CASE("an entry replaced after the directory was listed gets the type of its mode") {
+    Fixture f;
+    f.read = [](char *b) -> long {
+        if (batch > 1) return 0;
+        if (directory == "/tmp/newdir") return item(b, "inside");
+        if (directory != "/tmp") return fail(EIO);
+        auto n = item(b, "newdir", DT_REG);
+        n += item(b + n, "newfile", DT_DIR);
+        n += item(b + n, "newlink", DT_REG);
+        n += item(b + n, "newfifo", DT_LNK);
+        n += item(b + n, "failed", DT_LNK);
+        return n + item(b + n, "nohint", DT_UNKNOWN);
+    };
+    f.lookup = [](std::string_view name, bool) {
+        return name == "failed" ? fail(EACCES) : 0;
+    };
+    f.mode = [](std::string_view name) -> mode_t {
+        if (name == "newdir") return S_IFDIR | 0755;
+        if (name == "newlink") return S_IFLNK | 0777;
+        if (name == "newfifo") return S_IFIFO | 0600;
+        return S_IFREG | 0644;
+    };
+    const auto root = f.run();
+    std::vector<std::pair<std::string_view, EntryType>> children;
+    for (EntryRef ref = f.entries[root].firstChild; ref.valid(); ref = f.entries[ref].nextSibling)
+        children.emplace_back(f.names.get(f.entries[ref].name), f.entries[ref].type);
+    CHECK(children
+          == std::vector<std::pair<std::string_view, EntryType>>{{"newdir", EntryType::Directory},
+                                                                 {"newfile", EntryType::File},
+                                                                 {"newlink", EntryType::Symlink},
+                                                                 {"newfifo", EntryType::Other},
+                                                                 {"failed", EntryType::Symlink},
+                                                                 {"nohint", EntryType::File}});
+    CHECK(f.entries[root].dirCount == 1);
+    CHECK(f.entries[root].fileCount == 3); // with the file inside the new directory
+    CHECK(f.scanner.problems().refs.size() == 1);
+}
+
 TEST_CASE("a failed file alone marks its ancestors until removed") {
     Fixture f;
     f.read = [](char *b) -> long {
@@ -170,6 +212,49 @@ TEST_CASE("a failed file alone marks its ancestors until removed") {
     CHECK(f.entries[sub].flags == DirEntry::kCacheSubtreeFlag);
     CHECK_FALSE(f.entries[root].hasIncompleteTotal());
     CHECK(f.scanner.problems().refs.empty());
+}
+
+TEST_CASE("problems of a loaded tree replace those of the last scan until the next one") {
+    Fixture f;
+    f.read = [](char *b) {
+        return batch > 1 ? 0L : item(b, "unknown");
+    };
+    f.lookup = [](std::string_view, bool) {
+        return fail(EIO);
+    };
+    const ScanProblems &shown = f.scanner.problems();
+    f.run();
+    REQUIRE(shown.refs.size() == 1);
+    REQUIRE(f.scanner.devices().size() == 1);
+    REQUIRE(f.scanner.startedAt() != 0);
+
+    DirEntryStore entries;
+    auto cursor = entries.allocateAppendCursor();
+    const EntryRef root = entries.add(cursor);
+    const EntryRef child = entries.add(cursor);
+    entries[root].type = EntryType::Directory;
+    entries[root].firstChild = child;
+    entries[root].childCount = 1;
+    entries[child].parent = root;
+    ScanProblems loaded;
+    loaded.record(entries[child], child, ScanProblem::ImportedError);
+    loaded.record(entries[root], root, ScanProblem::ReadFailed);
+
+    f.entries.swap(entries);
+    f.scanner.adoptProblems(std::move(loaded));
+    CHECK(shown.refs == std::vector{child, root});
+    // These described the last scan, so they must not be saved with the loaded tree.
+    CHECK(f.scanner.devices().empty());
+    CHECK(f.scanner.startedAt() == 0);
+
+    f.scanner.clearResults();
+    f.entries.clear();
+    f.names.clear();
+    CHECK(shown.refs.empty());
+    f.scanner.adoptProblems({{root}});
+    f.lookup = {};
+    f.run();
+    CHECK(shown.refs.empty());
 }
 
 TEST_CASE("vanished children leave no holes in the sibling chain or totals") {
@@ -236,14 +321,73 @@ TEST_CASE("a directory that automounts when opened becomes a mount point") {
     CHECK(f.entries[root].allocatedSize == f.rootStat.st_blocks * 512);
     CHECK(f.scanner.problems().refs.empty());
 
+    using Devices = std::vector<std::pair<EntryRef, uint64_t>>;
+    const Devices rootOnly{{root, f.rootStat.st_dev}};
+    CHECK(f.scanner.devices() == rootOnly);
+    const int64_t startedAt = f.scanner.startedAt();
+
     // Continuing uses the device behind the opened mount, so its own directories are scanned.
     f.childDevice = mountedDevice;
     REQUIRE(f.scanner.continueScan(snap, 1));
+    CHECK(f.scanner.devices() == rootOnly);
+    f.scanner.revertContinueScan(snap);
+    CHECK(f.scanner.devices() == rootOnly);
+
+    REQUIRE(f.scanner.continueScan(snap, 1));
     f.scanner.commitContinueScan(snap);
+    CHECK(f.scanner.devices() == Devices{{root, f.rootStat.st_dev}, {snap, mountedDevice}});
+    CHECK(f.scanner.startedAt() == startedAt);
     CHECK(f.entries[snap].fileCount == 2);
     CHECK(f.entries[snap].dirCount == 1);
     CHECK(f.entries[root].fileCount == 2);
     CHECK(f.entries[root].dirCount == 2);
+
+    // The refs would name unrelated entries once the stores are reused.
+    f.scanner.clearResults();
+    CHECK(f.scanner.devices().empty());
+    CHECK(f.scanner.startedAt() == 0);
+}
+
+TEST_CASE("a root whose device changes before it is reopened is not read") {
+    Fixture f;
+    const dev_t mountedDevice = f.rootStat.st_dev + 1;
+    std::string changing = "/tmp";
+    int opens = 0;
+    f.statOpened = [&](struct stat &st) {
+        if (directory.starts_with("/tmp/snap")) st.st_dev = mountedDevice;
+        if (directory == changing && ++opens == 2) st.st_dev = mountedDevice + 1;
+        return 0;
+    };
+    int reads = 0;
+    f.read = [&](char *b) -> long {
+        ++reads;
+        return batch == 1 ? item(b, "snap", DT_DIR) : 0;
+    };
+    SUBCASE("full scan") {
+        CHECK_FALSE(f.scanner.scan("/tmp", 1).valid());
+        CHECK(f.scanner.rootError() == ESTALE);
+        CHECK(f.scanner.devices().empty());
+        CHECK(reads == 0);
+    }
+    SUBCASE("mount continuation") {
+        changing = "/tmp/snap";
+        opens = -1; // the full scan opens the mount point once
+        const auto root = f.run();
+        const auto snap = f.entries[root].firstChild;
+        REQUIRE(snap.valid());
+        REQUIRE(f.entries[snap].isMountPoint());
+        const auto devices = f.scanner.devices();
+        reads = 0;
+        CHECK_FALSE(f.scanner.continueScan(snap, 1));
+        CHECK(f.scanner.rootError() == ESTALE);
+        CHECK_FALSE(f.scanner.stopped());
+        CHECK(reads == 0);
+        f.scanner.revertContinueScan(snap);
+        CHECK(f.entries[snap].isMountPoint());
+        CHECK_FALSE(f.entries[snap].hasDirectProblem());
+        CHECK(f.scanner.devices() == devices);
+        CHECK(f.scanner.problems().refs.empty());
+    }
 }
 
 TEST_CASE("an opened directory without a verified device is not read") {
@@ -338,6 +482,8 @@ TEST_CASE("entry limit marks active workers and drains unstarted and late work")
     CHECK(f.scanner.stopped() == cancel);
     if (cancel) {
         CHECK(f.scanner.problems().refs.empty());
+        CHECK(f.scanner.devices().empty());
+        CHECK(f.scanner.startedAt() == 0);
         return;
     }
     CHECK(f.entries[root].flags == DirEntry::kIncompleteSubtreeFlag);

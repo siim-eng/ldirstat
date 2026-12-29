@@ -26,7 +26,7 @@ QDateTimeEdit *makeEdit(QWidget *parent) {
 
 } // namespace
 
-ModifiedRangeDialog::ModifiedRangeDialog(const std::optional<ModifiedTimeRange> &current, QWidget *parent)
+ModifiedRangeDialog::ModifiedRangeDialog(const std::optional<ModifiedTimeRange> &current, bool hasCreationTimes, QWidget *parent)
     : QDialog(parent) {
     setWindowTitle(tr("Modified Time Range"));
 
@@ -43,9 +43,9 @@ ModifiedRangeDialog::ModifiedRangeDialog(const std::optional<ModifiedTimeRange> 
     grid->setColumnStretch(1, 1);
     layout->addLayout(grid);
 
-    auto *note = new QLabel(tr("Both minutes are included. An unchecked end is open.\n"
-                               "Modified is the later of the modification and creation time."),
-                            this);
+    const QString rule = hasCreationTimes ? tr("Modified is the later of the modification and creation time.")
+                                          : tr("Modified is the modification time, as saved in the file.");
+    auto *note = new QLabel(tr("Both minutes are included. An unchecked end is open.") + '\n' + rule, this);
     layout->addWidget(note);
 
     errorLabel_ = new QLabel(this);

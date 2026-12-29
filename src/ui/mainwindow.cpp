@@ -2,6 +2,7 @@
 #include "appsettings.h"
 #include "mainwindowbuilder.h"
 
+#include "capacityformat.h"
 #include "clipboardutil.h"
 #include "dedup/duplicateswindow.h"
 #include "dirlistview.h"
@@ -12,11 +13,14 @@
 #include "filemanager.h"
 #include "fileremoval.h"
 #include "graphwidget.h"
+#include "jobprogressdialog.h"
 #include "modifiedtimehistogramdialog.h"
 #include "mountspacebar.h"
 #include "recentdirectories.h"
 #include "scanerrors.h"
+#include "scanfile.h"
 #include "scanprogresswidget.h"
+#include "startuppath.h"
 #include "welcomewidget.h"
 #include "windowsettings.h"
 
@@ -24,6 +28,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -36,10 +41,10 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
-#include <QProgressBar>
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStandardPaths>
@@ -52,13 +57,26 @@
 #include <QWindow>
 
 #include <algorithm>
+#include <atomic>
 
 namespace ldirstat {
+namespace {
+
+// Does not wait for the user. The text can contain file names, so it is never formatted.
+void showWarning(QWidget *parent, const QString &title, const QString &text) {
+    auto *box = new QMessageBox(QMessageBox::Warning, title, {}, QMessageBox::Ok, parent);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setTextFormat(Qt::PlainText);
+    box->setText(text);
+    box->open();
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
     : QMainWindow(parent),
       scanner_(entryStore_, nameStore_) {
-    fileListHub_ = new FileListHub(entryStore_, nameStore_, this);
+    fileListHub_ = new FileListHub(entryStore_, nameStore_, scanInfo_, this);
     MainWindowBuilder::build(this);
     if (isMaximized() || isFullScreen()) pendingNormalGeometry_ = normalGeometry();
     qApp->installEventFilter(this);
@@ -74,6 +92,7 @@ MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
 
     connect(fileListHub_, &FileListHub::showEntryRequested, this, &MainWindow::showFileListEntry);
 
+    connect(fileListHub_, &FileListHub::duplicateSearchRunningChanged, this, &MainWindow::updateActions);
     connect(fileListHub_,
             &FileListHub::removalRequested,
             this,
@@ -82,10 +101,8 @@ MainWindow::MainWindow(QWidget *parent, bool loadWelcome)
     });
 
     if (loadWelcome) refreshWelcomeScreen();
+    updateActions();
     updateBreadcrumbPath();
-
-    qRegisterMetaType<MountInfo>();
-    connect(this, &MainWindow::scanComplete, this, &MainWindow::onScanFinished, Qt::QueuedConnection);
 }
 
 MainWindow::~MainWindow() {
@@ -94,11 +111,16 @@ MainWindow::~MainWindow() {
     // Request Stop and join before the stores or the origin are torn down.
     removalWorker_ = {};
     removal_.reset();
+    saveWorker_ = {};
+    loadWorker_ = {};
 
     // File List jobs read the stores: join them before anything else is torn down.
     fileListHub_->closeAll();
 
     if (mountProcess_) {
+        // waitForFinished() reports the end of the process, which must not reach a window that is being destroyed.
+        activeOp_ = Operation::None;
+        setMountInProgress(false); // the busy cursor belongs to the application
         mountProcess_->kill();
         mountProcess_->waitForFinished();
         delete mountProcess_;
@@ -150,6 +172,30 @@ void MainWindow::clampFrameIfNeeded() {
     pendingFrameClamp_ = undecorated && geometry() != before;
 }
 
+void MainWindow::beginOperation(Operation operation) {
+    Q_ASSERT(!operationActive() && operation != Operation::None);
+    activeOp_ = operation;
+    ++opGeneration_;
+    welcomeWidget_->setBusy(true);
+    fileListHub_->setOperationActive(true);
+    updateActions();
+}
+
+void MainWindow::endOperation() {
+    activeOp_ = Operation::None;
+    welcomeWidget_->setBusy(false);
+    fileListHub_->setOperationActive(false);
+    updateActions();
+}
+
+bool MainWindow::isCurrent(OperationTag tag) const {
+    return operationActive() && tag.operation == opGeneration_ && tag.document == scanInfo_.documentGeneration;
+}
+
+bool MainWindow::canModifyLiveFiles() const {
+    return currentRoot_.valid() && fileListHub_->canModifyLiveFiles();
+}
+
 bool MainWindow::isGraphPageVisible() const {
     return viewStack_ && flameStack_ && graphTypeStack_ && viewStack_->currentWidget() != welcomeWidget_
            && flameStack_->currentWidget() == graphTypeStack_;
@@ -178,11 +224,11 @@ bool MainWindow::isEntryInSubtree(EntryRef ref, EntryRef ancestor) const {
 
 void MainWindow::setCurrentEntry(EntryRef ref) {
     currentEntry_ = ref;
-    updateEntryActions();
+    updateActions();
 }
 
 void MainWindow::openEntry(EntryRef ref) {
-    if (!ref.valid() || !isGraphPageVisible()) return;
+    if (!canModifyLiveFiles() || !ref.valid() || !isGraphPageVisible()) return;
 
     const QString path = pathForEntry(ref);
     if (path.isEmpty()) return;
@@ -203,7 +249,7 @@ QStringList terminalArguments(const QString &program, const QString &dir) {
 } // namespace
 
 void MainWindow::openEntryTerminal(EntryRef ref) {
-    if (!ref.valid() || !isGraphPageVisible()) return;
+    if (!canModifyLiveFiles() || !ref.valid() || !isGraphPageVisible()) return;
 
     const DirEntry &entry = entryStore_[ref];
     const QString path = pathForEntry(ref);
@@ -229,8 +275,14 @@ void MainWindow::openEntryTerminal(EntryRef ref) {
                              .arg(dir));
 }
 
+void MainWindow::showEntriesInFileManager(const std::vector<EntryRef> &refs) {
+    if (!canModifyLiveFiles() || !isGraphPageVisible()) return;
+    showInFileManager(this, scanInfo_, pathsForEntries(refs));
+}
+
 void MainWindow::copyEntries(const std::vector<EntryRef> &refs) {
-    if (!isGraphPageVisible()) return;
+    // Pasting would copy the live files.
+    if (!canModifyLiveFiles() || !isGraphPageVisible()) return;
     copyFilesToClipboard(pathsForEntries(refs));
 }
 
@@ -254,16 +306,27 @@ void MainWindow::syncGraphSelection() {
     updateBreadcrumbPath();
 }
 
-void MainWindow::updateEntryActions() {
-    const bool enabled = isGraphPageVisible() && currentEntry_.valid();
-    if (openEntryAction_) openEntryAction_->setEnabled(enabled);
-    if (showInFileManagerAction_) showInFileManagerAction_->setEnabled(enabled);
-    if (openEntryTerminalAction_) openEntryTerminalAction_->setEnabled(enabled);
-    if (copyEntryAction_) copyEntryAction_->setEnabled(enabled);
-    if (copyEntryPathAction_) copyEntryPathAction_->setEnabled(enabled);
-    if (trashEntryAction_) trashEntryAction_->setEnabled(enabled && !removal_ && currentEntry_ != currentRoot_);
-    if (deleteEntryPermanentlyAction_)
-        deleteEntryPermanentlyAction_->setEnabled(enabled && !removal_ && currentEntry_ != currentRoot_);
+void MainWindow::updateActions() {
+    const bool live = canModifyLiveFiles();
+    const bool selected = isGraphPageVisible() && currentEntry_.valid();
+    copyEntryPathAction_->setEnabled(selected);
+    for (QAction *action : {openEntryAction_, showInFileManagerAction_, openEntryTerminalAction_, copyEntryAction_})
+        action->setEnabled(selected && live);
+    for (QAction *action : {trashEntryAction_, deleteEntryPermanentlyAction_})
+        action->setEnabled(selected && live && currentEntry_ != currentRoot_);
+
+    const bool scanShown = viewStack_->currentWidget() != welcomeWidget_;
+    actionsMenuAction_->setVisible(scanShown);
+    openScanAction_->setVisible(scanShown);
+    openScanAction_->setEnabled(canOpenSavedScan());
+    const QString blocked =
+        fileListHub_->duplicateSearchRunning() ? tr("Not available while a duplicate search is running") : QString();
+    openScanAction_->setToolTip(blocked);
+    welcomeWidget_->setOpenSavedScanBlocked(blocked);
+    for (QAction *action : {rescanAction_, saveScanAction_}) {
+        action->setVisible(scanShown && scanInfo_.origin != ScanInfo::Origin::Saved);
+        action->setEnabled(live);
+    }
 }
 
 bool MainWindow::dirListSelectionIsActive() const {
@@ -323,6 +386,7 @@ std::vector<EntryRef> MainWindow::collapseNestedTargets(const std::vector<EntryR
 void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs) {
     if (!currentRoot_.valid()) return;
 
+    scanInfo_.details.modifiedAfterScan = true;
     const bool filesOnly = removal_->fileRoot.valid();
     bool currentEntryRemoved = false;
     bool graphFocusRemoved = false;
@@ -379,11 +443,9 @@ void MainWindow::applyPostRemovalState(const std::vector<EntryRef> &removedRefs)
 }
 
 void MainWindow::startContinueScan(EntryRef ref) {
-    if (removal_) return;
-    if (!ref.valid() || !currentRoot_.valid()) return;
-    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
-    if (!entryStore_[ref].isMountPoint()) return;
+    if (!canModifyLiveFiles() || !ref.valid() || !entryStore_[ref].isMountPoint()) return;
 
+    beginOperation(Operation::ContinueScan);
     toolbar_->setVisible(true);
     viewStack_->setCurrentIndex(1);
     flameStack_->setCurrentIndex(0);
@@ -392,22 +454,21 @@ void MainWindow::startContinueScan(EntryRef ref) {
     dirListView_->setEnabled(false);
     scanErrorBar_->reset();
     overviewAction_->setEnabled(false);
-    rescanAction_->setEnabled(false);
-
-    delete scanThread_;
-    scanThread_ = nullptr;
 
     // continueScan() writes into the stores on the scan thread.
     fileListHub_->closeAll();
 
-    activeScanMode_ = ScanMode::ContinueMountPoint;
     pendingContinueMount_ = ref;
 
     const int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
     const auto path = entryPathBytes(entryStore_, nameStore_, ref).toStdString();
-    scanThread_ = QThread::create([this, ref, workers, path]() {
+    scanThread_ = QThread::create([this, ref, workers, path, tag = operationTag()]() {
         const bool success = scanner_.continueScan(ref, workers);
-        emit scanComplete(success ? ref : kNoEntry, success && !scanner_.stopped() ? queryMountInfo(path) : MountInfo{});
+        const EntryRef root = success ? ref : kNoEntry;
+        MountInfo mount = success && !scanner_.stopped() ? queryMountInfo(path) : MountInfo{};
+        QMetaObject::invokeMethod(this, [this, tag, root, mount = std::move(mount)]() mutable {
+            onScanFinished(tag, root, std::move(mount));
+        }, Qt::QueuedConnection);
     });
     scanThread_->start();
 }
@@ -416,10 +477,25 @@ void MainWindow::addDirectoryActions(QMenu *menu, EntryRef ref) {
     if (entryStore_[ref].type != EntryType::Directory) return;
 
     menu->addSeparator();
-    menu->addAction(tr("Find Files…"), this, [this, ref]() { openFileList(ref); });
-    menu->addAction(tr("Find Duplicate Files…"), this, [this, ref]() { openDuplicates(ref); });
-    menu->addAction(tr("File Category Statistics…"), this, [this, ref]() { openCategoryStats(ref); });
-    menu->addAction(tr("Modified Time Histogram…"), this, [this, ref]() { openModifiedTimeHistogram(ref); });
+    const uint64_t document = scanInfo_.documentGeneration;
+    const auto addAction = [&](const QString &text, void (MainWindow::*open)(EntryRef)) {
+        return menu->addAction(text, this, [this, ref, open, document]() {
+            if (document == scanInfo_.documentGeneration) (this->*open)(ref);
+        });
+    };
+    QAction *files = addAction(tr("Find Files…"), &MainWindow::findFilesIn);
+    QAction *duplicates = addAction(tr("Find Duplicate Files…"), &MainWindow::openDuplicates);
+    QAction *categories = addAction(tr("File Category Statistics…"), &MainWindow::openCategoryStats);
+    QAction *histogram = addAction(tr("Modified Time Histogram…"), &MainWindow::openModifiedTimeHistogram);
+    // A directory list keeps this menu while operations come and go.
+    const auto update = [this, document, files, duplicates, categories, histogram] {
+        const bool available = document == scanInfo_.documentGeneration && !operationActive();
+        for (QAction *action : {files, categories, histogram})
+            action->setEnabled(available);
+        duplicates->setEnabled(available && canModifyLiveFiles());
+    };
+    update();
+    connect(menu, &QMenu::aboutToShow, this, update);
 }
 
 void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList) {
@@ -434,21 +510,29 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
     const std::vector<EntryRef> targets = fromDirList ? selectedEntriesOr(ref) : std::vector<EntryRef>{ref};
 
     QMenu menu(this);
-    auto addActionCopy = [&menu, this](const QAction *templateAction, auto slot) {
-        QAction *action = menu.addAction(templateAction->icon(), templateAction->text(), this, std::move(slot));
+    const bool live = canModifyLiveFiles();
+    // The menu runs an event loop, in which another scan can replace the one that the entries belong to.
+    const auto whileCurrent = [this, document = scanInfo_.documentGeneration](auto slot) {
+        return [this, document, slot = std::move(slot)] {
+            if (document == scanInfo_.documentGeneration) slot();
+        };
+    };
+    const auto addActionCopy = [&](const QAction *templateAction, bool enabled, auto slot) {
+        QAction *action = menu.addAction(templateAction->icon(), templateAction->text(), this, whileCurrent(std::move(slot)));
         action->setShortcut(templateAction->shortcut());
         action->setShortcutContext(Qt::WidgetShortcut);
+        action->setEnabled(enabled);
     };
-    addActionCopy(openEntryAction_, [this, ref]() { openEntry(ref); });
-    addActionCopy(showInFileManagerAction_, [this, targets]() {
-        if (isGraphPageVisible()) showInFileManager(this, pathsForEntries(targets));
-    });
-    addActionCopy(openEntryTerminalAction_, [this, ref]() { openEntryTerminal(ref); });
-    addActionCopy(copyEntryAction_, [this, targets]() { copyEntries(targets); });
-    addActionCopy(copyEntryPathAction_, [this, targets]() { copyEntryPaths(targets); });
+    addActionCopy(openEntryAction_, live, [this, ref]() { openEntry(ref); });
+    addActionCopy(showInFileManagerAction_, live, [this, targets]() { showEntriesInFileManager(targets); });
+    addActionCopy(openEntryTerminalAction_, live, [this, ref]() { openEntryTerminal(ref); });
+    addActionCopy(copyEntryAction_, live, [this, targets]() { copyEntries(targets); });
+    addActionCopy(copyEntryPathAction_, true, [this, targets]() { copyEntryPaths(targets); });
     addDirectoryActions(&menu, ref);
-    if (entryStore_[ref].isMountPoint()) {
-        menu.addAction(tr("Continue Scanning at Mount Point"), this, [this, ref]() { startContinueScan(ref); });
+    if (entryStore_[ref].isMountPoint() && !scanInfo_.readOnly()) {
+        menu.addAction(tr("Continue Scanning at Mount Point"), this, whileCurrent([this, ref]() {
+            startContinueScan(ref);
+        }))->setEnabled(live);
     }
     menu.addSeparator();
     menu.addAction(trashEntryAction_);
@@ -459,9 +543,12 @@ void MainWindow::showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bo
 }
 
 bool MainWindow::canListFiles(EntryRef dir) const {
-    if (!dir.valid() || !currentRoot_.valid()) return false;
-    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return false;
+    if (!dir.valid() || !currentRoot_.valid() || operationActive()) return false;
     return entryStore_[dir].type == EntryType::Directory;
+}
+
+void MainWindow::findFilesIn(EntryRef ref) {
+    openFileList(ref);
 }
 
 void MainWindow::openFileList(EntryRef ref,
@@ -483,7 +570,7 @@ void MainWindow::openCategoryStats(EntryRef ref) {
 
 void MainWindow::openModifiedTimeHistogram(EntryRef ref) {
     if (!canListFiles(ref)) return;
-    auto *dialog = new ModifiedTimeHistogramDialog(entryStore_, nameStore_, ref, themeColors_);
+    auto *dialog = new ModifiedTimeHistogramDialog(entryStore_, nameStore_, ref, themeColors_, scanInfo_.hasCreationTimes());
     fileListHub_->trackWindow(dialog);
     connect(dialog, &ModifiedTimeHistogramDialog::findFilesRequested, this, [this, ref, dialog](ModifiedTimeRange range) {
         openFileList(ref, TypeFilter::none(), range, dialog);
@@ -492,7 +579,7 @@ void MainWindow::openModifiedTimeHistogram(EntryRef ref) {
 }
 
 void MainWindow::openDuplicates(EntryRef ref) {
-    if (!canListFiles(ref)) return;
+    if (!canModifyLiveFiles() || !canListFiles(ref)) return;
     std::vector<std::string> devices;
     devices.reserve(mountInfos_.size());
     for (const auto &[root, info] : mountInfos_)
@@ -513,8 +600,7 @@ void MainWindow::findFiles() {
 }
 
 void MainWindow::showFileListEntry(EntryRef ref) {
-    if (!ref.valid() || !currentRoot_.valid()) return;
-    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
+    if (!ref.valid() || !currentRoot_.valid() || operationActive()) return;
 
     if (viewStack_->currentIndex() != 1) onOverview(); // back from the Overview page
     navigateToEntry(ref);
@@ -582,7 +668,7 @@ void MainWindow::updateBreadcrumbPath() {
     const QString path = pathForEntry(focusDir);
     const QString rootPath = pathForEntry(currentRoot_);
 
-    breadcrumbPathWidget_->setToolTip(path);
+    breadcrumbPathWidget_->setToolTip(plainToolTip(path));
     breadcrumbCopyButton_->setEnabled(!path.isEmpty());
     breadcrumbClearButton_->setEnabled(currentRoot_.valid() && focusDir.valid() && focusDir != currentRoot_);
 
@@ -693,7 +779,7 @@ bool MainWindow::shouldForwardDirListKey(QObject *watched, QEvent *event) const 
 }
 
 void MainWindow::onOverview() {
-    if (mountProcess_) return;
+    if (activeOp_ == Operation::Mount) return;
 
     if (viewStack_->currentIndex() == 1) {
         if (currentRoot_.valid()) graphFocusDir_ = currentRoot_;
@@ -702,31 +788,215 @@ void MainWindow::onOverview() {
         refreshWelcomeScreen();
         viewStack_->setCurrentIndex(0);
         overviewAction_->setText(tr("Back"));
-        rescanAction_->setVisible(false);
     } else if (currentRoot_.valid()) {
         viewStack_->setCurrentIndex(1);
         overviewAction_->setText(tr("Overview"));
-        rescanAction_->setVisible(true);
     }
 }
 
 void MainWindow::onRescan() {
-    if (!lastScanPath_.isEmpty()) startScan(lastScanPath_);
+    if (canModifyLiveFiles() && !lastScanPath_.isEmpty()) startScan(lastScanPath_);
+}
+
+void MainWindow::onSaveScan() {
+    if (!canModifyLiveFiles()) return;
+
+    const uint64_t document = scanInfo_.documentGeneration;
+    const ScanFileTarget target = askForSaveTarget();
+    // The dialogs run an event loop, in which the scan can change.
+    if (!target.path.isEmpty() && document == scanInfo_.documentGeneration) saveScanTo(target);
+}
+
+ScanFileTarget MainWindow::askForSaveTarget() {
+    if (scanner_.truncated() || !scanner_.problems().refs.empty()) {
+        QMessageBox warning(QMessageBox::Warning,
+                            tr("Save Scan"),
+                            tr("This scan is incomplete. The missing entries will also be missing from the saved file."),
+                            QMessageBox::Cancel,
+                            this);
+        QPushButton *saveButton = warning.addButton(tr("Save Anyway…"), QMessageBox::AcceptRole);
+        warning.setDefaultButton(saveButton);
+        warning.exec();
+        if (warning.clickedButton() != saveButton) return {};
+    }
+
+    QString path = QDir::home().filePath(suggestedScanFileName(pathForEntry(currentRoot_), scanInfo_.details.scannedAt));
+    while (true) {
+        // The file dialog would ask about the name without the suffix.
+        path = QFileDialog::getSaveFileName(this,
+                                            tr("Save Scan"),
+                                            path,
+                                            tr("Saved scans (*.json.gz)"),
+                                            nullptr,
+                                            QFileDialog::DontConfirmOverwrite);
+        if (path.isEmpty()) return {};
+        path = withScanFileSuffix(path);
+        const QFileInfo existing(path);
+        if (!existing.exists() && !existing.isSymbolicLink()) return {.path = path};
+
+        QMessageBox replaceBox(QMessageBox::Warning,
+                               tr("Save Scan"),
+                               tr("“%1” already exists. Do you want to replace it?").arg(path),
+                               QMessageBox::Yes | QMessageBox::No,
+                               this);
+        replaceBox.setTextFormat(Qt::PlainText);
+        replaceBox.setDefaultButton(QMessageBox::No);
+        if (replaceBox.exec() == QMessageBox::Yes) return {.path = path, .replace = true};
+    }
+}
+
+void MainWindow::saveScanTo(const ScanFileTarget &target) {
+    if (!canModifyLiveFiles()) return;
+    beginOperation(Operation::Save);
+
+    enum class Phase : uint8_t {
+        Writing,
+        Stopping,
+        Finishing
+    };
+    struct State {
+        std::atomic<uint64_t> entries{0};
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<Phase> phase{Phase::Writing};
+
+        // Either Stop or the worker ends the writing, never both. So a file is not replaced after "Stopping…".
+        bool endWriting(Phase next) {
+            Phase expected = Phase::Writing;
+            return phase.compare_exchange_strong(expected, next);
+        }
+    };
+    const auto state = std::make_shared<State>();
+    const auto poll = [state]() -> JobProgress {
+        const bool finishing = state->phase == Phase::Finishing;
+        return {.status = finishing ? tr("Finishing…") : tr("Saving scan…"),
+                .details = tr("Entries: %1 · Written: %2")
+                               .arg(QLocale().toString(static_cast<qulonglong>(state->entries.load())),
+                                    formatCapacity(state->bytes.load())),
+                .canStop = !finishing};
+    };
+    const auto requestStop = [this, state] {
+        if (state->endWriting(Phase::Stopping)) saveWorker_.request_stop();
+    };
+    QPointer<QDialog> progress = new JobProgressDialog(this, tr("Save Scan"), poll, requestStop);
+
+    const auto done = [this, progress, tag = operationTag()](const QString &error) {
+        delete progress.data(); // it blocks every window, so even a stale result must take it down
+        if (!isCurrent(tag)) return;
+        if (saveWorker_.joinable()) saveWorker_.join();
+        endOperation();
+        if (!error.isEmpty()) showWarning(this, tr("Save Failed"), error);
+    };
+
+    SavedScanInfo info = scanInfo_.details;
+    info.version = QApplication::applicationVersion().toStdString();
+    info.exportedAt = QDateTime::currentSecsSinceEpoch();
+    const int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
+    try {
+        saveWorker_ = std::jthread(
+            [this, target, root = currentRoot_, info = std::move(info), workers, state, done](const std::stop_token &stop) {
+            const auto write = [&](int fd) {
+                return saveScan(fd,
+                                entryStore_,
+                                nameStore_,
+                                root,
+                                scanner_.devices(),
+                                info,
+                                workers,
+                                stop,
+                                state->entries,
+                                state->bytes);
+            };
+            const auto beginPublish = [&] {
+                return !stop.stop_requested() && state->endWriting(Phase::Finishing);
+            };
+            const QString error = writeScanFile(target, write, beginPublish);
+            QMetaObject::invokeMethod(this, [done, error] { done(error); }, Qt::QueuedConnection);
+        });
+    } catch (const std::system_error &e) {
+        done(saveErrorMessage(target.path, {.kind = SavedScanError::Kind::Io, .systemError = e.code().value()}));
+    }
+}
+
+bool MainWindow::canOpenSavedScan() const {
+    // Opening a scan closes every window, which would discard the search.
+    return !operationActive() && !fileListHub_->duplicateSearchRunning();
+}
+
+void MainWindow::onOpenSavedScan() {
+    if (!canOpenSavedScan()) return;
+
+    const uint64_t document = scanInfo_.documentGeneration;
+    const QString path = QFileDialog::getOpenFileName(this,
+                                                      tr("Open Saved Scan"),
+                                                      QDir::homePath(),
+                                                      tr("Saved scans (*.json.gz *.json);;All files (*)"));
+    // The dialog runs an event loop, in which the scan can change.
+    if (!path.isEmpty() && document == scanInfo_.documentGeneration) openSavedScan(path);
+}
+
+void MainWindow::openSavedScan(const QString &path) {
+    if (!canOpenSavedScan()) return;
+    beginOperation(Operation::Load);
+
+    const auto state = std::make_shared<ScanFileProgress>();
+    const auto poll = [state] {
+        return describeLoad(*state);
+    };
+    QPointer<QDialog> progress = new JobProgressDialog(this, tr("Open Saved Scan"), poll, [this] { loadWorker_.request_stop(); });
+
+    const auto loaded = std::make_shared<LoadedScan>();
+    const auto done = [this, progress, path, loaded, tag = operationTag()](const SavedScanError &error) {
+        delete progress.data(); // it blocks every window, so even a stale result must take it down
+        if (!isCurrent(tag)) return;
+        const bool stopped = loadWorker_.get_stop_token().stop_requested(); // also after the file was complete
+        loadWorker_ = {};
+        const bool success = error.kind == SavedScanError::Kind::None && !stopped;
+        if (success) replaceScan(path, *loaded);
+        endOperation();
+        if (!success && !stopped) showWarning(this, tr("Open Failed"), loadErrorMessage(path, error));
+    };
+
+    const int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
+    try {
+        loadWorker_ = std::jthread([this, path, loaded, workers, state, done](const std::stop_token &stop) {
+            const SavedScanError error = readScanFile(path, *loaded, workers, stop, *state);
+            QMetaObject::invokeMethod(this, [done, error] { done(error); }, Qt::QueuedConnection);
+        });
+    } catch (const std::system_error &e) {
+        done({.kind = SavedScanError::Kind::Io, .systemError = e.code().value()});
+    }
+}
+
+void MainWindow::replaceScan(const QString &path, LoadedScan &scan) {
+    // Menus belong to entries of the previous scan.
+    while (QWidget *popup = QApplication::activePopupWidget()) {
+        popup->close();
+        if (QApplication::activePopupWidget() == popup) break;
+    }
+
+    clearScanData();
+    entryStore_.swap(scan.entries);
+    nameStore_.swap(scan.names);
+    scanner_.adoptProblems(std::move(scan.problems));
+    scanInfo_.replace(ScanInfo::Origin::Saved, std::move(scan.info), path);
+    updateScanOrigin();
+
+    toolbar_->setVisible(true);
+    overviewAction_->setText(tr("Overview"));
+    viewStack_->setCurrentIndex(1);
+    flameStack_->setCurrentIndex(1);
+    showScan(scan.root);
 }
 
 void MainWindow::startScan(const QString &path) {
-    if (removal_) return;
-    if (mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
+    if (operationActive()) return;
 
-    activeScanMode_ = ScanMode::FullRootScan;
-    pendingContinueMount_ = kNoEntry;
+    beginOperation(Operation::Scan);
     lastScanPath_ = path;
 
     toolbar_->setVisible(true);
     overviewAction_->setText(tr("Overview"));
-    rescanAction_->setVisible(true);
     overviewAction_->setEnabled(true);
-    rescanAction_->setEnabled(false);
 
     viewStack_->setCurrentIndex(1);
     flameStack_->setCurrentIndex(0);
@@ -734,17 +1004,38 @@ void MainWindow::startScan(const QString &path) {
     scanPollTimer_->start();
     dirListView_->setEnabled(false);
     scanErrorBar_->reset();
+    clearScanData();
 
-    delete scanThread_;
-    scanThread_ = nullptr;
+    auto scanPath = path.toStdString();
+    int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
 
+    scanThread_ = QThread::create([this, scanPath, workers, tag = operationTag()]() {
+        EntryRef root = scanner_.scan(scanPath, workers);
+        // A stopped full scan is discarded by onScanFinished(), so skip the tree walks.
+        if (root.valid() && !scanner_.stopped()) {
+            scanner_.propagate(root);
+            scanner_.sortBySize(workers);
+        }
+        MountInfo mount = root.valid() && !scanner_.stopped() ? queryMountInfo(scanPath) : MountInfo{};
+        QMetaObject::invokeMethod(this, [this, tag, root, mount = std::move(mount)]() mutable {
+            onScanFinished(tag, root, std::move(mount));
+        }, Qt::QueuedConnection);
+    });
+    scanThread_->start();
+}
+
+void MainWindow::clearScanData() {
     currentRoot_ = kNoEntry;
     currentEntry_ = kNoEntry;
     graphFocusDir_ = kNoEntry;
-    updateEntryActions();
+    mountInfos_.clear();
+    scanInfo_.replace(ScanInfo::Origin::None);
+    updateActions();
     updateBreadcrumbPath();
+    updateScanOrigin();
 
-    clearScanData();
+    fileListHub_->closeAll();
+    dirListView_->clear();
     if (graphTypeStack_) {
         for (int i = 0; i < graphTypeStack_->count(); ++i) {
             auto *widget = qobject_cast<GraphWidget *>(graphTypeStack_->widget(i));
@@ -754,39 +1045,45 @@ void MainWindow::startScan(const QString &path) {
             widget->setSelectedEntry(kNoEntry);
         }
     }
-
-    auto scanPath = path.toStdString();
-    int workers = std::clamp(QThread::idealThreadCount() / 2, 1, 8);
-
-    scanThread_ = QThread::create([this, scanPath, workers]() {
-        EntryRef root = scanner_.scan(scanPath, workers);
-        // A stopped full scan is discarded by onScanFinished(), so skip the tree walks.
-        if (root.valid() && !scanner_.stopped()) {
-            scanner_.propagate(root);
-            scanner_.sortBySize(workers);
-        }
-        emit scanComplete(root, root.valid() && !scanner_.stopped() ? queryMountInfo(scanPath) : MountInfo{});
-    });
-    scanThread_->start();
-}
-
-void MainWindow::clearScanData() {
-    mountInfos_.clear();
-    mountSpaceBar_->setMount(nullptr);
-    fileListHub_->closeAll();
-    scanner_.clearProblems();
+    scanner_.clearResults();
     entryStore_.clear();
     nameStore_.clear();
+}
+
+void MainWindow::showScan(EntryRef root) {
+    currentRoot_ = root;
+    setCurrentEntry(kNoEntry);
+    graphFocusDir_ = root;
+    dirListView_->setRoot(entryStore_, nameStore_, root);
+    graphWidget_->setStores(&entryStore_, &nameStore_);
+    syncGraphSelection();
+    scanErrorBar_->refresh();
+}
+
+void MainWindow::updateScanOrigin() {
+    const bool saved = scanInfo_.origin == ScanInfo::Origin::Saved;
+    setWindowTitle(saved ? tr("%1 (saved scan) — LDirStat").arg(QFileInfo(scanInfo_.sourceFile).fileName())
+                         : QStringLiteral("LDirStat"));
+    savedScanBanner_->setText(saved ? savedScanSummary(scanInfo_) : QString());
+    savedScanBanner_->setToolTip(saved ? savedScanDetails(scanInfo_) : QString());
+    MainWindowBuilder::updateGraphControlsVisibility(this);
 }
 
 void MainWindow::scanDirectory(const QString &path) {
     startScan(path);
 }
 
-void MainWindow::mountAndScan(const QString &devicePath) {
-    if (removal_) return;
-    if (devicePath.isEmpty() || mountProcess_ || (scanThread_ && scanThread_->isRunning())) return;
+void MainWindow::openStartupPath(const StartupPath &startup) {
+    if (startup.isDirectory)
+        scanDirectory(startup.path);
+    else
+        openSavedScan(startup.path);
+}
 
+void MainWindow::mountAndScan(const QString &devicePath) {
+    if (operationActive() || devicePath.isEmpty()) return;
+
+    beginOperation(Operation::Mount);
     setCurrentEntry(kNoEntry);
     viewStack_->setCurrentIndex(0);
     setMountInProgress(true, tr("Mounting %1...").arg(devicePath));
@@ -796,13 +1093,16 @@ void MainWindow::mountAndScan(const QString &devicePath) {
     process->setProgram(QStringLiteral("udisksctl"));
     process->setArguments({QStringLiteral("mount"), QStringLiteral("-b"), devicePath});
 
-    const auto complete = [this, process, devicePath](bool success, const QString &message) {
-        if (process != mountProcess_) return;
+    const auto complete = [this, process, devicePath, tag = operationTag()](bool success, const QString &message) {
+        // A failing process can report both an error and its end.
+        if (!isCurrent(tag)) return;
 
         mountProcess_ = nullptr;
         refreshWelcomeScreen();
         setMountInProgress(false);
         process->deleteLater();
+        // The scan below takes over the slot before any other event is processed.
+        endOperation();
 
         if (!success) {
             QMessageBox::warning(this,
@@ -854,7 +1154,9 @@ void MainWindow::onStopScan() {
     scanner_.stop();
 }
 
-void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
+void MainWindow::onScanFinished(OperationTag tag, EntryRef root, MountInfo mount) {
+    if (!isCurrent(tag)) return;
+
     scanPollTimer_->stop();
 
     if (scanThread_) {
@@ -866,7 +1168,7 @@ void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
     const auto rootFailure = [this](const QString &path) {
         return tr("Unable to scan \"%1\".\n\n%2").arg(path, errnoMessage(scanner_.rootError()));
     };
-    if (activeScanMode_ == ScanMode::ContinueMountPoint) {
+    if (activeOp_ == Operation::ContinueScan) {
         const EntryRef continuedMount = pendingContinueMount_;
         const EntryRef fallbackTarget =
             currentEntry_.valid() ? currentEntry_ : (graphFocusDir_.valid() ? graphFocusDir_ : currentRoot_);
@@ -881,13 +1183,13 @@ void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
             onScanPollTick();
             scanner_.commitContinueScan(continuedMount);
             mountInfos_.emplace_back(continuedMount, std::move(mount));
+            scanInfo_.details.modifiedAfterScan = true;
             continueSucceeded = true;
         }
 
         flameStack_->setCurrentIndex(1);
         dirListView_->setEnabled(true);
         overviewAction_->setEnabled(true);
-        rescanAction_->setEnabled(true);
 
         if (currentRoot_.valid()) {
             dirListView_->setRoot(entryStore_, nameStore_, currentRoot_);
@@ -900,41 +1202,38 @@ void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
             syncGraphSelection();
         }
 
-        activeScanMode_ = ScanMode::FullRootScan;
         pendingContinueMount_ = kNoEntry;
         scanErrorBar_->refresh();
+        endOperation();
         if (continueSucceeded && scanner_.truncated()) showTruncatedScanWarning();
         return;
     }
 
     if (scanner_.stopped()) {
         clearScanData();
+        endOperation();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
         refreshWelcomeScreen();
-        activeScanMode_ = ScanMode::FullRootScan;
-        pendingContinueMount_ = kNoEntry;
         if (!currentRoot_.valid()) {
             toolbar_->setVisible(false);
         } else {
             overviewAction_->setText(tr("Back"));
-            rescanAction_->setVisible(false);
         }
         return;
     }
 
     if (!root.valid()) {
         clearScanData();
+        endOperation();
         setCurrentEntry(kNoEntry);
         graphFocusDir_ = kNoEntry;
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
         refreshWelcomeScreen();
         toolbar_->setVisible(false);
-        activeScanMode_ = ScanMode::FullRootScan;
-        pendingContinueMount_ = kNoEntry;
         if (scanner_.truncated()) {
             QMessageBox::warning(
                 this,
@@ -950,11 +1249,8 @@ void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
     flameStack_->setCurrentIndex(1);
     dirListView_->setEnabled(true);
 
-    currentRoot_ = root;
+    scanInfo_.replace(ScanInfo::Origin::Live, {.scannedAt = scanner_.startedAt()});
     mountInfos_.emplace_back(root, std::move(mount));
-    rescanAction_->setEnabled(true);
-    setCurrentEntry(kNoEntry);
-    graphFocusDir_ = root;
 
     // Only a scan that shows a result counts: a failed or stopped one leaves the list as it was.
     AppSettings settings;
@@ -962,12 +1258,8 @@ void MainWindow::onScanFinished(EntryRef root, MountInfo mount) {
     // Overview may be open while the scan finishes, and it would keep showing the list from before.
     welcomeWidget_->refreshRecentDirectories();
 
-    dirListView_->setRoot(entryStore_, nameStore_, root);
-    graphWidget_->setStores(&entryStore_, &nameStore_);
-    syncGraphSelection();
-    activeScanMode_ = ScanMode::FullRootScan;
-    pendingContinueMount_ = kNoEntry;
-    scanErrorBar_->refresh();
+    showScan(root);
+    endOperation();
     if (scanner_.truncated()) showTruncatedScanWarning();
 }
 
@@ -1001,7 +1293,7 @@ void MainWindow::openCurrentEntry() {
 }
 
 void MainWindow::showCurrentSelectionInFileManager() {
-    if (entryShortcutAllowed()) showInFileManager(this, pathsForEntries(selectedEntriesOr(currentEntry_)));
+    if (entryShortcutAllowed()) showEntriesInFileManager(selectedEntriesOr(currentEntry_));
 }
 
 void MainWindow::openCurrentEntryTerminal() {
@@ -1080,11 +1372,11 @@ void MainWindow::showAboutDialog() {
 }
 
 void MainWindow::trashCurrentEntry() {
-    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), false, false);
+    if (entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), false, false);
 }
 
 void MainWindow::deleteCurrentEntryPermanently() {
-    if (!removal_ && entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), true, false);
+    if (entryShortcutAllowed()) beginRemoval(nullptr, kNoEntry, actionTargets(), true, false);
 }
 
 void MainWindow::beginRemoval(QWidget *origin,
@@ -1093,68 +1385,37 @@ void MainWindow::beginRemoval(QWidget *origin,
                               bool permanent,
                               bool all,
                               std::vector<DuplicateCheck> duplicates) {
-    if (removal_ || scanThread_ || mountProcess_ || !currentRoot_.valid() || refs.empty()) return;
+    if (!canModifyLiveFiles() || refs.empty()) return;
     if (origin && (!fileListHub_->holdsWindow(origin) || !origin->isVisible())) return;
     removalOrigin_ = origin;
     removal_ = std::make_unique<RemovalBatch>(entryStore_,
                                               nameStore_,
+                                              scanInfo_,
                                               currentRoot_,
                                               fileRoot,
                                               permanent,
                                               all,
                                               std::move(refs),
                                               std::move(duplicates));
-    fileListHub_->setRemovalBusy(true);
-    updateEntryActions();
+    beginOperation(Operation::Removal);
     runRemovalJob(true);
 }
-
-namespace {
-
-// Stop, Escape and the title-bar close button all request cancellation.
-// Only the worker completion dismisses the modal dialog.
-class RemovalProgress final : public QDialog {
-public:
-    RemovalProgress(QWidget *parent, const RemovalBatch &batch, bool preparing, std::jthread &worker)
-        : QDialog(parent) {
-        setWindowTitle(batch.title());
-        setWindowModality(Qt::ApplicationModal);
-        auto *layout = new QVBoxLayout(this);
-        auto *label = new QLabel(preparing ? tr("Checking selection…") : tr("Processing files…"), this);
-        layout->addWidget(label);
-        auto *bar = new QProgressBar(this);
-        bar->setRange(0, preparing ? 0 : static_cast<int>(batch.targets.size()));
-        bar->setFormat(QStringLiteral("%v / %m"));
-        layout->addWidget(bar);
-        stop_ = new QPushButton(tr("Stop"), this);
-        layout->addWidget(stop_, 0, Qt::AlignRight);
-        connect(stop_, &QPushButton::clicked, this, [this, &worker, label] {
-            worker.request_stop();
-            stop_->setEnabled(false);
-            label->setText(tr("Stopping…"));
-        });
-        if (!preparing) {
-            auto *timer = new QTimer(this);
-            connect(timer, &QTimer::timeout, this, [&batch, bar] { bar->setValue(batch.processed.load()); });
-            timer->start(100);
-        }
-        QTimer::singleShot(300, this, &QWidget::show);
-    }
-
-    void reject() override { stop_->click(); }
-
-private:
-    QPushButton *stop_;
-};
-
-} // namespace
 
 QWidget *MainWindow::removalParent() {
     return removalOrigin_ && removalOrigin_->isVisible() ? removalOrigin_.data() : this;
 }
 
 void MainWindow::runRemovalJob(bool preparing) {
-    QPointer<QDialog> progress = new RemovalProgress(removalParent(), *removal_, preparing, removalWorker_);
+    const auto poll = [this, preparing]() -> JobProgress {
+        if (!removal_) return {};
+        if (preparing) return {.status = tr("Checking selection…")};
+        return {.status = tr("Processing files…"),
+                .done = static_cast<uint64_t>(removal_->processed.load()),
+                .total = removal_->targets.size(),
+                .barFormat = QStringLiteral("%v / %m")};
+    };
+    QPointer<QDialog> progress =
+        new JobProgressDialog(removalParent(), removal_->title(), poll, [this] { removalWorker_.request_stop(); });
 
     // A deletion or Trash destination can affect other roots on the same storage pool.
     std::vector<std::pair<EntryRef, std::string>> localRoots;
@@ -1165,9 +1426,10 @@ void MainWindow::runRemovalJob(bool preparing) {
     }
 
     // Independent of the hub: closing the origin must not drop a partially completed batch.
-    const auto done = [this, preparing, progress](MountInfos refreshed) {
+    const auto done = [this, preparing, progress, tag = operationTag()](MountInfos refreshed) {
+        delete progress.data(); // it blocks every window, so even a stale result must take it down
+        if (!isCurrent(tag)) return;
         if (removalWorker_.joinable()) removalWorker_.join();
-        delete progress.data();
         if (!preparing) {
             for (auto &[root, info] : refreshed) {
                 auto it = std::ranges::find(mountInfos_, root, &MountInfos::value_type::first);
@@ -1265,17 +1527,10 @@ void MainWindow::confirmRemoval() {
 }
 
 void MainWindow::finishRemoval(const QString &message) {
-    if (!message.isEmpty()) {
-        auto *box = new QMessageBox(QMessageBox::Warning, removal_->title(), {}, QMessageBox::Ok, removalParent());
-        box->setAttribute(Qt::WA_DeleteOnClose);
-        box->setTextFormat(Qt::PlainText);
-        box->setText(message);
-        box->open();
-    }
+    if (!message.isEmpty()) showWarning(removalParent(), removal_->title(), message);
     removal_.reset();
     removalOrigin_.clear();
-    fileListHub_->setRemovalBusy(false);
-    updateEntryActions();
+    endOperation();
 }
 
 void MainWindow::showEntryContextMenu(EntryRef ref, QPoint globalPos) {

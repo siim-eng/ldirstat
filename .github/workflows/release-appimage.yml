@@ -38,7 +38,8 @@ jobs:
             kde-style-breeze \
             qt6-gtk-platformtheme \
             qt6-xdgdesktopportal-platformtheme \
-            libqt6svg6-dev
+            libqt6svg6-dev \
+            zlib1g-dev
 
       - name: Debug OpenGL
         run: |

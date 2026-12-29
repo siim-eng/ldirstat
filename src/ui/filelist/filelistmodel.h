@@ -13,6 +13,7 @@
 #include "filelistrowmap.h"
 #include "filelistsnapshot.h"
 #include "namestore.h"
+#include "scaninfo.h"
 
 namespace ldirstat {
 
@@ -23,6 +24,8 @@ class FileListModel : public QAbstractTableModel {
     Q_OBJECT
 
 public:
+    // In the order of the sections. A saved scan has no Owner and Group sections, because files do not contain owners
+    // that are valid on this computer.
     enum Column : uint8_t {
         NameColumn,
         FolderColumn,
@@ -35,11 +38,15 @@ public:
         ColumnCount
     };
 
-    FileListModel(const DirEntryStore &entries, const NameStore &names, QObject *parent = nullptr);
+    FileListModel(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent = nullptr);
+
+    bool hasOwners() const { return hasOwners_; }
+    // Not for Owner and Group without hasOwners().
+    int sectionOf(Column column) const;
 
     // Header click to core order and back. None maps to Size.
-    static SortKey sortKeyFor(int column);
-    static int columnFor(SortKey key);
+    SortKey sortKeyFor(int section) const;
+    int sectionFor(SortKey key) const;
 
     // Sets the index and the window root (a directory index in it) and clears the rows.
     void setSource(std::shared_ptr<const FileIndex> index, uint32_t rootDir);
@@ -66,11 +73,14 @@ public:
     QVariant headerData(int section, Qt::Orientation orientation, int role = Qt::DisplayRole) const override;
 
 private:
+    int columnAt(int section) const; // a Column if the section exists
     QVariant fileData(uint32_t fileRow, int column, int role) const;
     QVariant sectionData(FileListRowMap::Kind kind, int column, int role) const;
 
     const DirEntryStore &entries_;
     const NameStore &names_;
+    const ScanInfo &scan_;
+    const bool hasOwners_; // of the scan at construction, so the number of columns never changes
     std::shared_ptr<const FileIndex> index_;
     EntryRef rootRef_ = kNoEntry;
     std::shared_ptr<const FileListSnapshot> snapshot_;

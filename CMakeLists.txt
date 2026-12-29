@@ -24,6 +24,7 @@ configure_file(packaging/linux/ldirstat.metainfo.xml.in
                @ONLY)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+find_package(ZLIB REQUIRED)
 
 # Sanitizer builds, e.g. cmake -B build-tsan -DLDIRSTAT_SANITIZE=thread (also: address,undefined).
 set(LDIRSTAT_SANITIZE "" CACHE STRING "Comma-separated -fsanitize= list for all targets")
@@ -38,6 +39,7 @@ add_library(ldirstat_core STATIC
     src/core/scanner.cpp
     src/core/scanproblems.cpp
     src/core/scanio.cpp
+    src/core/treeops.cpp
     src/core/flamegraph.cpp
     src/core/modifiedtimehistogram.cpp
     src/core/packedtreemap.cpp
@@ -52,10 +54,15 @@ add_library(ldirstat_core STATIC
     src/core/filelist/filequeryrunner.cpp
     src/core/filelist/filesort.cpp
     src/core/filelist/filestrip.cpp
+    src/core/savedscan/gzip.cpp
+    src/core/savedscan/jsonreader.cpp
+    src/core/savedscan/jsonwriter.cpp
+    src/core/savedscan/savedscan.cpp
+    src/core/savedscan/treebuilder.cpp
 )
 target_include_directories(ldirstat_core PUBLIC src/core)
 target_include_directories(ldirstat_core SYSTEM PRIVATE third_party)
-target_link_libraries(ldirstat_core PRIVATE pthread)
+target_link_libraries(ldirstat_core PRIVATE pthread ZLIB::ZLIB)
 
 # UI library (Qt).
 add_library(ldirstat_ui STATIC
@@ -83,12 +90,15 @@ add_library(ldirstat_ui STATIC
     src/ui/graphwidget.cpp
     src/ui/flamegraphwidget.cpp
     src/ui/headertreemapwidget.cpp
+    src/ui/jobprogressdialog.cpp
     src/ui/modifiedtimehistogramdialog.cpp
     src/ui/packedtreemapwidget.cpp
     src/ui/rangeslider.cpp
     src/ui/recentdirectories.cpp
     src/ui/scanerrors.cpp
+    src/ui/scanfile.cpp
     src/ui/scanprogresswidget.cpp
+    src/ui/startuppath.cpp
     src/ui/welcomewidget.cpp
     src/ui/windowsettings.cpp
 )
@@ -149,6 +159,9 @@ target_link_libraries(graphbench PRIVATE ldirstat_core)
 
 add_executable(filelistbench bench/filelistbench.cpp)
 target_link_libraries(filelistbench PRIVATE ldirstat_core)
+
+add_executable(savedscanbench bench/savedscanbench.cpp)
+target_link_libraries(savedscanbench PRIVATE ldirstat_core)
 
 # Static analysis: cmake -B build -DENABLE_CPPCHECK=ON
 option(ENABLE_CPPCHECK "Run cppcheck during build" OFF)
@@ -247,6 +260,13 @@ if(BUILD_TESTING)
     add_test(NAME dedup_tests COMMAND dedup_tests)
     set_tests_properties(dedup_tests PROPERTIES TIMEOUT 60)
 
+    add_executable(savedscan_tests
+        tests/savedscan_tests.cpp tests/savedscanload_tests.cpp tests/savedscantesthelpers.h)
+    target_include_directories(savedscan_tests PRIVATE third_party)
+    target_link_libraries(savedscan_tests PRIVATE ldirstat_core ZLIB::ZLIB)
+    add_test(NAME savedscan_tests COMMAND savedscan_tests)
+    set_tests_properties(savedscan_tests PROPERTIES TIMEOUT 60)
+
     add_executable(mountspacebar_tests tests/mountspacebar_tests.cpp)
     target_include_directories(mountspacebar_tests PRIVATE third_party)
     target_link_libraries(mountspacebar_tests PRIVATE ldirstat_ui)
@@ -290,6 +310,12 @@ if(BUILD_TESTING)
     target_include_directories(scanerrorui_tests PRIVATE third_party)
     target_link_libraries(scanerrorui_tests PRIVATE ldirstat_ui)
     add_test(NAME scanerrorui_tests COMMAND scanerrorui_tests)
+
+    add_executable(savedscanui_tests tests/savedscanui_tests.cpp tests/fileurlrecorder.h)
+    target_include_directories(savedscanui_tests PRIVATE third_party)
+    target_link_libraries(savedscanui_tests PRIVATE ldirstat_ui Qt6::Test)
+    add_test(NAME savedscanui_tests COMMAND savedscanui_tests)
+    set_tests_properties(savedscanui_tests PROPERTIES TIMEOUT 30)
 
     add_executable(filecategorystats_tests tests/filecategorystats_tests.cpp)
     target_include_directories(filecategorystats_tests PRIVATE third_party)

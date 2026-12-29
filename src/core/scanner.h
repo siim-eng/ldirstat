@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <sys/types.h>
@@ -32,7 +34,20 @@ public:
     // Published problems are stable between scans. Prune after a batch of removals.
     const ScanProblems &problems() const { return publishedProblems_; }
     void pruneProblems(EntryRef root) { publishedProblems_.prune(entryStore_, root); }
-    void clearProblems() { publishedProblems_ = {}; }
+
+    // Unix time when the displayed tree's scan() started. Continuations keep it. 0 while scanning and after a
+    // failed or stopped scan.
+    int64_t startedAt() const { return startedAt_; }
+    // Device number of the scan root, followed by each committed continued mount. Other scanned directories
+    // are on the device of their nearest listed ancestor. A file can still be on another device (a bind-mounted
+    // file, or overlayfs), which is not recorded. Entries removed from the tree stay listed.
+    const std::vector<std::pair<EntryRef, uint64_t>> &devices() const { return devices_; }
+
+    // Forget everything recorded about the displayed tree. Call it before clearing the stores.
+    void clearResults();
+    // Publish the problems of a loaded tree instead of the results of the last scan. Call it when the stores hold
+    // that tree. References to problems() stay valid.
+    void adoptProblems(ScanProblems problems) noexcept;
     int rootError() const { return rootError_; }
 
     // Signals all workers to stop. Can be called from any thread.
@@ -55,11 +70,6 @@ public:
     void sortBySize(int workerCount);
 
 private:
-    struct SortEntry {
-        uint64_t size = 0;
-        EntryRef ref;
-    };
-
     // Per-worker scratch state, reused for every directory the worker scans.
     struct WorkerCtx {
         WorkerCtx(DirEntryStore::AppendCursor entries, NameStore::AppendCursor names, WorkerProblems &workerProblems);
@@ -84,7 +94,6 @@ private:
     void buildPath(EntryRef ref, std::vector<EntryRef> &chain, std::vector<char> &pathBuf);
     void resetRuntimeState();
     void stopTruncated();
-    void sortDirectoryChildren(EntryRef dirRef, std::vector<SortEntry> &scratch);
 
     DirEntryStore &entryStore_;
     NameStore &nameStore_;
@@ -96,7 +105,9 @@ private:
     // Snapshot of the original mount point, restored if continuation fails or is cancelled.
     DirEntry savedMount_{};
     int rootError_ = 0;
-    dev_t rootDev_ = 0;
+    dev_t rootDev_ = 0; // device of the running scan or continuation, until it is committed
+    std::vector<std::pair<EntryRef, uint64_t>> devices_;
+    int64_t startedAt_ = 0;
     EntryRef scanRoot_ = kNoEntry;
 
     std::atomic<bool> stop_{false};          // polled by workers

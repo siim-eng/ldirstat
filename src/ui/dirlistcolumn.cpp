@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <string_view>
 
 namespace ldirstat {
@@ -183,28 +184,15 @@ void DirListColumn::buildChildList() {
     EntryRef childRef = dir.firstChild;
     while (childRef.valid()) {
         const DirEntry &child = store_[childRef];
-        auto sv = names_.get(child.name);
-
-        ChildEntry ce;
-        ce.ref = childRef;
-        if (child.hasUnknownSize()) {
-            ce.sizeStr = QStringLiteral("?");
-        } else if (child.isMountPoint()) {
-            ce.sizeStr = tr("mnt");
-            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
-        } else {
-            ce.sizeStr = formatSize(child.allocatedSize);
-            if (child.hasIncompleteTotal()) ce.sizeStr.prepend(QStringLiteral("≥"));
-            ce.pctStr = formatPercent(child.allocatedSize, rootSize_);
-        }
-        ce.problem = child.hasDirectProblem();
-        ce.denied = child.scanErrno == EACCES || child.scanErrno == EPERM;
-        ce.name = QString::fromUtf8(sv.data(), static_cast<int>(sv.size()));
-        ce.isDir = child.isDir();
-        ce.isMountPoint = child.isMountPoint();
-        ce.sizeTier = sizeTierFor(child.allocatedSize);
-
-        children_.push_back(std::move(ce));
+        children_.push_back({.allocatedSize = child.allocatedSize,
+                             .name = child.name,
+                             .ref = childRef,
+                             .isDir = child.isDir(),
+                             .isMountPoint = child.isMountPoint(),
+                             .problem = child.hasDirectProblem(),
+                             .denied = child.scanErrno == EACCES || child.scanErrno == EPERM,
+                             .unknownSize = child.hasUnknownSize(),
+                             .incomplete = child.hasIncompleteTotal()});
         childRef = child.nextSibling;
     }
 
@@ -215,6 +203,12 @@ void DirListColumn::buildChildList() {
     anchorChildIndex_ = -1;
     pathChildIndex_ = -1;
     selectedCount_ = 0;
+}
+
+QString DirListColumn::sizeText(const ChildEntry &child) const {
+    if (child.unknownSize) return QStringLiteral("?");
+    if (child.isMountPoint) return tr("mnt");
+    return (child.incomplete ? QStringLiteral("≥") : QString()) + formatSize(child.allocatedSize);
 }
 
 void DirListColumn::rebuildVisibleRows() {
@@ -235,15 +229,14 @@ void DirListColumn::rebuildVisibleRows() {
     }
 
     for (int childIndex = 0; childIndex < static_cast<int>(children_.size()); ++childIndex) {
-        const EntryRef ref = children_[childIndex].ref;
-        if (!matchesFilter(names_.get(store_[ref].name), appliedFilterUtf8_)) continue;
+        if (filtering && !matchesFilter(names_.get(children_[childIndex].name), appliedFilterUtf8_)) continue;
 
         visibleRowByChild_[childIndex] = static_cast<int>(visibleRows_.size());
         visibleRows_.push_back(childIndex);
 
         if (!filtering) continue;
 
-        const DirEntry &child = store_[ref];
+        const DirEntry &child = store_[children_[childIndex].ref];
         if (child.isDir()) {
             footerDirs_ += child.dirCount + 1;
             footerFiles_ += child.fileCount;
@@ -255,7 +248,7 @@ void DirListColumn::rebuildVisibleRows() {
 }
 
 void DirListColumn::applyFilter() {
-    // A delayed filter can fire after a rescan has started replacing the stores.
+    // A delayed filter can fire while a continued scan is changing the stores.
     if (!isEnabled()) return;
     const EntryRef previousFocus = focusedRef();
     appliedFilterUtf8_ = filterEdit_->text().toUtf8();
@@ -480,15 +473,7 @@ void DirListColumn::clearFilter() {
 void DirListColumn::ensureRowVisible(int row) {
     if (row < 0 || row >= static_cast<int>(visibleRows_.size())) return;
 
-    const int listHeight = listRect().height();
-    const int rowTop = row * kRowHeight;
-    const int rowBottom = rowTop + kRowHeight;
-    const int scrollVal = scrollBar_->value();
-
-    if (rowTop < scrollVal)
-        scrollBar_->setValue(rowTop);
-    else if (rowBottom > scrollVal + listHeight)
-        scrollBar_->setValue(rowBottom - listHeight);
+    scrollBar_->setValue(rowScroll().valueToShow(row, scrollBar_->value()));
 }
 
 void DirListColumn::paintEvent(QPaintEvent * /*event*/) {
@@ -524,9 +509,8 @@ bool DirListColumn::event(QEvent *event) {
         event->ignore();
         return true;
     }
-    QString tip = entryTooltip(store_, names_, children_[childIndex].ref);
-    if (rootIncomplete_) tip += '\n' + percentageCoverageNote();
-    QToolTip::showText(help->globalPos(), tip, this);
+    const QString note = rootIncomplete_ ? percentageCoverageNote() : QString();
+    QToolTip::showText(help->globalPos(), entryTooltip(store_, names_, children_[childIndex].ref, note), this);
     return true;
 }
 
@@ -535,7 +519,7 @@ void DirListColumn::requestFocusedContextMenu() {
     if (row < 0) return;
 
     ensureRowVisible(row);
-    const int y = row * kRowHeight - scrollBar_->value() + kRowHeight / 2;
+    const int y = static_cast<int>(rowScroll().rowTop(row, scrollBar_->value())) + kRowHeight / 2;
     requestContextMenu(focusedChildIndex_, mapToGlobal(QPoint(listRect().center().x(), y)));
 }
 
@@ -575,10 +559,8 @@ void DirListColumn::wheelEvent(QWheelEvent *event) {
         return;
     }
 
-    if (!event->pixelDelta().isNull())
-        scrollBar_->setValue(scrollBar_->value() - event->pixelDelta().y());
-    else
-        scrollBar_->setValue(scrollBar_->value() - event->angleDelta().y());
+    const int pixels = event->pixelDelta().isNull() ? event->angleDelta().y() : event->pixelDelta().y();
+    scrollBar_->setValue(rowScroll().valueAfterWheel(scrollBar_->value(), pixels, wheelRest_));
 
     event->accept();
 }
@@ -595,6 +577,7 @@ int DirListColumn::childIndexAtRow(int row) const {
 }
 
 int DirListColumn::childIndexForRef(EntryRef ref) const {
+    if (!ref.valid()) return -1;
     for (int childIndex = 0; childIndex < static_cast<int>(children_.size()); ++childIndex) {
         if (children_[childIndex].ref == ref) return childIndex;
     }
@@ -604,7 +587,7 @@ int DirListColumn::childIndexForRef(EntryRef ref) const {
 int DirListColumn::hitTestRow(const QPoint &pos) const {
     const QRect rowsRect = listRect();
     if (!rowsRect.contains(pos)) return -1;
-    return (pos.y() + scrollBar_->value() - rowsRect.y()) / kRowHeight;
+    return rowScroll().rowAt(pos.y() - rowsRect.y(), scrollBar_->value());
 }
 
 void DirListColumn::layoutChildWidgets() {
@@ -702,19 +685,23 @@ QRect DirListColumn::footerRect() const {
     return QRect(0, rowsRect.height() + kFooterGap, rowsRect.width(), kFooterHeight);
 }
 
+RowScroll DirListColumn::rowScroll() const {
+    return {.rows = rowCount(), .rowHeight = kRowHeight, .viewHeight = listRect().height()};
+}
+
 void DirListColumn::updateScrollBar() {
     const QRect rowsRect = listRect();
     const int listHeight = rowsRect.height();
-    const int contentHeight = static_cast<int>(visibleRows_.size()) * kRowHeight;
+    const RowScroll scroll = rowScroll();
 
-    if (contentHeight <= listHeight || listHeight <= 0) {
+    if (scroll.contentHeight() <= listHeight || listHeight <= 0) {
         scrollBar_->setVisible(false);
         scrollBar_->setValue(0);
     } else {
         scrollBar_->setVisible(true);
-        scrollBar_->setRange(0, contentHeight - listHeight);
-        scrollBar_->setPageStep(listHeight);
-        scrollBar_->setSingleStep(kRowHeight);
+        scrollBar_->setRange(0, scroll.maximum());
+        scrollBar_->setPageStep(scroll.pageStep());
+        scrollBar_->setSingleStep(scroll.singleStep());
     }
 
     scrollBar_->setGeometry(width() - scrollBar_->sizeHint().width(), 0, scrollBar_->sizeHint().width(), rowsRect.height());
@@ -737,15 +724,16 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
 
     const QPalette &pal = palette();
     const QFontMetrics fm = painter.fontMetrics();
-    const int scrollOffset = scrollBar_->value();
-    const int firstRow = scrollOffset / kRowHeight;
-    const int lastRow = std::min(static_cast<int>(visibleRows_.size()) - 1, (scrollOffset + rowsRect.height() - 1) / kRowHeight);
+    const RowScroll scroll = rowScroll();
+    const int scrollValue = scrollBar_->value();
+    const int firstRow = scroll.rowAt(0, scrollValue);
+    const int lastRow = std::min(rowCount() - 1, scroll.rowAt(rowsRect.height(), scrollValue));
     const int arrowSpace = kArrowSize * 2 + kPadding;
 
     for (int row = firstRow; row <= lastRow; ++row) {
         const int childIndex = visibleRows_[row];
         const ChildEntry &child = children_[childIndex];
-        const int rowY = rowsRect.y() + row * kRowHeight - scrollOffset;
+        const int rowY = rowsRect.y() + static_cast<int>(scroll.rowTop(row, scrollValue));
         const bool selected = selectionFlags_[childIndex] != 0;
         const bool focused = childIndex == focusedChildIndex_;
         const bool pathRow = childIndex == pathChildIndex_ && childIndex != focusedChildIndex_;
@@ -758,18 +746,19 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
         if (!selected) {
             if (child.isMountPoint)
                 sizeColor = themeColors_.mountForeground;
-            else if (child.sizeTier == SizeTier::MB)
+            else if (sizeTierFor(child.allocatedSize) == SizeTier::MB)
                 sizeColor = themeColors_.primaryForeground;
-            else if (child.sizeTier == SizeTier::GB)
+            else if (sizeTierFor(child.allocatedSize) == SizeTier::GB)
                 sizeColor = themeColors_.secondaryForeground;
         }
 
         int x = kLeftPadding;
         painter.setPen(sizeColor);
-        painter.drawText(x, rowY, sizeFieldWidth_, kRowHeight, Qt::AlignRight | Qt::AlignVCenter, child.sizeStr);
+        painter.drawText(x, rowY, sizeFieldWidth_, kRowHeight, Qt::AlignRight | Qt::AlignVCenter, sizeText(child));
         x += sizeFieldWidth_ + kPadding;
 
-        painter.drawText(x, rowY, pctFieldWidth_, kRowHeight, Qt::AlignRight | Qt::AlignVCenter, child.pctStr);
+        const QString percent = child.unknownSize ? QString() : formatPercent(child.allocatedSize, rootSize_);
+        painter.drawText(x, rowY, pctFieldWidth_, kRowHeight, Qt::AlignRight | Qt::AlignVCenter, percent);
         x += pctFieldWidth_ + kPadding;
 
         painter.setPen(textColor);
@@ -779,7 +768,9 @@ void DirListColumn::paintRows(QPainter &painter, const QRect &rowsRect) {
             x += 16 + kPadding;
         }
         const int nameAvail = std::max(0, rowsRect.width() - x - (child.isDir ? arrowSpace : 0) - kPadding);
-        const QString elidedName = fm.elidedText(child.name, Qt::ElideRight, nameAvail);
+        const std::string_view name = names_.get(child.name);
+        const QString elidedName =
+            fm.elidedText(QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())), Qt::ElideRight, nameAvail);
         painter.drawText(x, rowY, nameAvail, kRowHeight, Qt::AlignLeft | Qt::AlignVCenter, elidedName);
 
         if (child.isDir) {

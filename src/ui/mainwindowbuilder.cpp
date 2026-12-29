@@ -19,6 +19,7 @@
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QLabel>
 #include <QMenu>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -104,11 +105,48 @@ void MainWindowBuilder::buildToolbar(MainWindow *w) {
                                                 MainWindow::tr("Overview"));
     QObject::connect(w->overviewAction_, &QAction::triggered, w, &MainWindow::onOverview);
 
-    w->rescanAction_ = w->toolbar_->addAction(themedIcon(w, QStringLiteral("view-refresh-symbolic"), QStyle::SP_BrowserReload),
-                                              MainWindow::tr("Rescan"));
-    w->rescanAction_->setShortcut(QKeySequence(Qt::Key_F5));
-    w->rescanAction_->setAutoRepeat(false);
-    QObject::connect(w->rescanAction_, &QAction::triggered, w, &MainWindow::onRescan);
+    auto *actionsButton = new QToolButton(w->toolbar_);
+    actionsButton->setIcon(themedIcon(w, QStringLiteral("open-menu-symbolic"), QStyle::SP_FileDialogDetailedView));
+    actionsButton->setText(MainWindow::tr("Actions"));
+    actionsButton->setPopupMode(QToolButton::InstantPopup);
+    actionsButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    actionsButton->setFocusPolicy(Qt::NoFocus);
+    auto *actionsMenu = new QMenu(actionsButton);
+    actionsMenu->setToolTipsVisible(true); // the reason why Open Saved Scan is disabled
+    actionsButton->setMenu(actionsMenu);
+    w->actionsMenuAction_ = w->toolbar_->addWidget(actionsButton);
+
+    const auto configureScanAction = [w, actionsMenu](QAction *&action,
+                                                      const QString &iconName,
+                                                      QStyle::StandardPixmap fallback,
+                                                      const QString &text,
+                                                      const QKeySequence &shortcut,
+                                                      auto slot) {
+        action = actionsMenu->addAction(themedIcon(w, iconName, fallback), text);
+        action->setShortcut(shortcut);
+        action->setShortcutVisibleInContextMenu(true); // some desktops hide it in the menu of a button
+        action->setAutoRepeat(false);
+        w->addAction(action); // the shortcut must work while the toolbar has no space for the button
+        QObject::connect(action, &QAction::triggered, w, slot);
+    };
+    configureScanAction(w->rescanAction_,
+                        QStringLiteral("view-refresh-symbolic"),
+                        QStyle::SP_BrowserReload,
+                        MainWindow::tr("Rescan"),
+                        QKeySequence(Qt::Key_F5),
+                        &MainWindow::onRescan);
+    configureScanAction(w->saveScanAction_,
+                        QStringLiteral("document-save-symbolic"),
+                        QStyle::SP_DialogSaveButton,
+                        MainWindow::tr("Save Scan…"),
+                        QKeySequence(Qt::CTRL | Qt::Key_S),
+                        &MainWindow::onSaveScan);
+    configureScanAction(w->openScanAction_,
+                        QStringLiteral("document-open-symbolic"),
+                        QStyle::SP_DialogOpenButton,
+                        MainWindow::tr("Open Saved Scan…"),
+                        {},
+                        &MainWindow::onOpenSavedScan);
 
     auto configureEntryAction = [w](QAction *&action,
                                     const QString &iconName,
@@ -225,6 +263,11 @@ void MainWindowBuilder::buildCentralView(MainWindow *w) {
     layout->addWidget(mainSplitter, 1);
     w->mountSpaceBar_ = new MountSpaceBar(analysis);
     layout->addWidget(w->mountSpaceBar_);
+    w->savedScanBanner_ = new QLabel(analysis);
+    w->savedScanBanner_->setTextFormat(Qt::PlainText);
+    w->savedScanBanner_->setWordWrap(true);
+    w->savedScanBanner_->setMargin(6);
+    layout->addWidget(w->savedScanBanner_);
 
     w->welcomeWidget_ = new WelcomeWidget(w);
     w->viewStack_ = new QStackedWidget(w);
@@ -302,6 +345,7 @@ void MainWindowBuilder::connectCoreSignals(MainWindow *w) {
         QString dir = QFileDialog::getExistingDirectory(w, MainWindow::tr("Select Directory"), QDir::homePath());
         if (!dir.isEmpty()) w->startScan(dir);
     });
+    QObject::connect(w->welcomeWidget_, &WelcomeWidget::openSavedScanRequested, w, &MainWindow::onOpenSavedScan);
     QObject::connect(w->scanProgress_, &ScanProgressWidget::stopRequested, w, &MainWindow::onStopScan);
 }
 
@@ -330,18 +374,20 @@ void MainWindowBuilder::connectGraphTypeSignals(MainWindow *w, const GraphTypeAc
 void MainWindowBuilder::connectVisibilitySignals(MainWindow *w) {
     QObject::connect(w->viewStack_, &QStackedWidget::currentChanged, w, [w](int) {
         updateGraphControlsVisibility(w);
-        w->updateEntryActions();
+        w->updateActions();
     });
     QObject::connect(w->flameStack_, &QStackedWidget::currentChanged, w, [w](int) {
         updateGraphControlsVisibility(w);
-        w->updateEntryActions();
+        w->updateActions();
     });
 }
 
 void MainWindowBuilder::updateGraphControlsVisibility(MainWindow *w) {
     const bool graphVisible = w->isGraphPageVisible();
     w->graphTypeAction_->setVisible(graphVisible);
-    w->mountSpaceBar_->setVisible(graphVisible);
+    const bool saved = w->scanInfo_.origin == ScanInfo::Origin::Saved;
+    w->mountSpaceBar_->setVisible(graphVisible && !saved);
+    w->savedScanBanner_->setVisible(graphVisible && saved);
 }
 
 void MainWindowBuilder::activateGraphWidget(MainWindow *w, GraphWidget *widget, const QString &label) {

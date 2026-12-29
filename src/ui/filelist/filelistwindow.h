@@ -72,6 +72,7 @@ private:
     void updateActions();
     bool canRemove() const;
     void requestRemoval(bool permanent);
+    bool canModifyLiveFiles() const;
     QStringList selectedPaths();
     void showContextMenu(QPoint pos);
     // force: run even when the parsed query equals the last applied one.

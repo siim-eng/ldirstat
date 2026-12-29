@@ -24,6 +24,7 @@ public:
                                          const NameStore &names,
                                          EntryRef dirRef,
                                          const ThemeColors &themeColors,
+                                         bool hasCreationTimes = true, // ScanInfo::hasCreationTimes()
                                          QWidget *parent = nullptr);
 
 signals:

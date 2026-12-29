@@ -42,24 +42,31 @@ QString scanProblemLabel(const DirEntry &entry) {
     case ScanProblem::ReadFailed: return QObject::tr("Read directory");
     case ScanProblem::Truncated: return QObject::tr("Directory partially scanned");
     case ScanProblem::NotScanned: return QObject::tr("Directory not scanned");
+    case ScanProblem::ImportedError: return QObject::tr("Read error");
+    case ScanProblem::Excluded: return QObject::tr("Excluded from the scan");
     }
     return {};
 }
 
 QString scanReason(const DirEntry &entry) {
+    const QString notSaved = QObject::tr("The reason was not saved");
     switch (entry.scanProblem()) {
     case ScanProblem::None: return {};
     case ScanProblem::Truncated:
     case ScanProblem::NotScanned: return QObject::tr("Scan entry limit reached");
     case ScanProblem::StatFailed:
     case ScanProblem::OpenFailed:
-    case ScanProblem::ReadFailed: return errnoMessage(entry.scanErrno);
+    case ScanProblem::ReadFailed:
+        // Only a loaded scan can lack the error number. The text for 0 would be "Success".
+        return entry.scanErrno != 0 ? errnoMessage(entry.scanErrno) : notSaved;
+    case ScanProblem::ImportedError:
+    case ScanProblem::Excluded: return notSaved;
     }
     return {};
 }
 
 QString scanSummary(const DirEntryStore &store, const ScanProblems &problems) {
-    size_t metadata = 0, unreadable = 0, partial = 0, skipped = 0;
+    size_t metadata = 0, unreadable = 0, partial = 0, skipped = 0, imported = 0, excluded = 0;
     for (EntryRef ref : problems.refs) {
         switch (store[ref].scanProblem()) {
         case ScanProblem::None: break;
@@ -68,6 +75,8 @@ QString scanSummary(const DirEntryStore &store, const ScanProblems &problems) {
         case ScanProblem::ReadFailed: ++unreadable; break;
         case ScanProblem::Truncated: ++partial; break;
         case ScanProblem::NotScanned: ++skipped; break;
+        case ScanProblem::ImportedError: ++imported; break;
+        case ScanProblem::Excluded: ++excluded; break;
         }
     }
     QStringList parts;
@@ -82,6 +91,11 @@ QString scanSummary(const DirEntryStore &store, const ScanProblems &problems) {
                                : QObject::tr("%1 directories partially scanned").arg(partial));
     if (skipped)
         parts << (skipped == 1 ? QObject::tr("1 directory not scanned") : QObject::tr("%1 directories not scanned").arg(skipped));
+    // Loaded scans can report these for files as well as directories.
+    if (imported)
+        parts << (imported == 1 ? QObject::tr("1 entry with a read error")
+                                : QObject::tr("%1 entries with read errors").arg(imported));
+    if (excluded) parts << (excluded == 1 ? QObject::tr("1 entry excluded") : QObject::tr("%1 entries excluded").arg(excluded));
     return QObject::tr("Scan incomplete — %1.").arg(parts.join(QStringLiteral(" · ")));
 }
 
@@ -183,8 +197,8 @@ void ScanErrorBar::showDetails() {
 
     auto *dialog = new QDialog;
     dialog_ = dialog;
-    hub_.trackWindow(dialog);
     dialog->setWindowTitle(tr("Scan Errors"));
+    hub_.trackWindow(dialog);
     dialog->resize(860, 430);
 
     auto *layout = new QVBoxLayout(dialog);

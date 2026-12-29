@@ -14,12 +14,15 @@
 #include "fileremoval.h"
 #include "filesystem.h"
 #include "namestore.h"
+#include "scanfile.h"
+#include "scaninfo.h"
 #include "scanner.h"
 #include "themecolors.h"
 
 class QAction;
 class QCloseEvent;
 class QHBoxLayout;
+class QLabel;
 class QMenu;
 class QProcess;
 class QStackedWidget;
@@ -42,31 +45,34 @@ class MountSpaceBar;
 class PackedTreeMapWidget;
 class ScanProgressWidget;
 class ScanErrorBar;
+struct StartupPath;
 class WelcomeWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
     friend class MainWindowBuilder;
     friend struct MountSpaceTest;
+    friend struct OperationTest;
 
 public:
     explicit MainWindow(QWidget *parent = nullptr, bool loadWelcome = true);
     ~MainWindow() override;
 
     void scanDirectory(const QString &path);
+    // Shows the scan in a file of LDirStat, ncdu or gdu. If that fails, the current scan stays.
+    void openSavedScan(const QString &path);
+    void openStartupPath(const StartupPath &startup);
 
 protected:
     void changeEvent(QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
-signals:
-    void scanComplete(EntryRef root, MountInfo mount);
-
 private slots:
     void onOverview();
     void onRescan();
-    void onScanFinished(EntryRef root, MountInfo mount);
+    void onSaveScan();
+    void onOpenSavedScan();
     void onDirSelected(EntryRef ref);
     void onEntrySelected(EntryRef ref);
     void onGraphEntrySelected(EntryRef ref);
@@ -94,11 +100,35 @@ private slots:
     void showFileListEntry(EntryRef ref);
 
 private:
-    enum class ScanMode : uint8_t {
-        FullRootScan,
-        ContinueMountPoint,
+    // Only one of these can run at a time. A mount passes on to the scan that follows it without a gap, and a
+    // removal lasts from the check of the selection through its confirmation to the updated tree.
+    enum class Operation : uint8_t {
+        None,
+        Scan,
+        ContinueScan,
+        Mount,
+        Removal,
+        Save,
+        Load,
+    };
+    // Identifies the operation and the scan that a delayed callback belongs to.
+    struct OperationTag {
+        uint64_t operation = 0;
+        uint64_t document = 0;
     };
 
+    bool operationActive() const { return activeOp_ != Operation::None; }
+    void beginOperation(Operation operation);
+    void endOperation();
+    OperationTag operationTag() const { return {opGeneration_, scanInfo_.documentGeneration}; }
+    // Every delayed callback must check this before it touches the UI or an EntryRef.
+    bool isCurrent(OperationTag tag) const;
+    // Whether an action may open, copy, remove or scan the files behind the entries. The entry handlers check
+    // this themselves, because a disabled action does not cover every way to reach them.
+    bool canModifyLiveFiles() const;
+    bool canOpenSavedScan() const;
+
+    void onScanFinished(OperationTag tag, EntryRef root, MountInfo mount);
     void refreshWelcomeScreen();
     void clampFrameIfNeeded();
     void setMountInProgress(bool inProgress, const QString &status = {});
@@ -110,11 +140,12 @@ private:
     void setCurrentEntry(EntryRef ref);
     void openEntry(EntryRef ref);
     void openEntryTerminal(EntryRef ref);
+    void showEntriesInFileManager(const std::vector<EntryRef> &refs);
     void copyEntries(const std::vector<EntryRef> &refs);
     void copyEntryPaths(const std::vector<EntryRef> &refs);
     void syncGraphHighlight();
     void syncGraphSelection();
-    void updateEntryActions();
+    void updateActions();
     void updateBreadcrumbPath();
     EntryRef breadcrumbDirectory() const;
     const MountInfo *mountInfoFor(EntryRef directory) const;
@@ -136,13 +167,24 @@ private:
     void confirmRemoval();
     void finishRemoval(const QString &message);
     void applyPostRemovalState(const std::vector<EntryRef> &removedRefs);
+    // Asks where to save the scan. Returns an empty path if the user cancels.
+    ScanFileTarget askForSaveTarget();
+    void saveScanTo(const ScanFileTarget &target);
+    // Shows a loaded scan instead of the current one.
+    void replaceScan(const QString &path, LoadedScan &scan);
+    // Detaches every view from the stores and empties them.
     void clearScanData();
+    // Shows the tree in the stores. `scanInfo_` and `mountInfos_` must describe it already.
+    void showScan(EntryRef root);
+    // After every change of `scanInfo_.origin`: the window title, and the banner that replaces the free space bar.
+    void updateScanOrigin();
     void showTruncatedScanWarning();
     void startContinueScan(EntryRef ref);
     void addDirectoryActions(QMenu *menu, EntryRef ref);
     void showEntryContextMenuInternal(EntryRef ref, QPoint globalPos, bool fromDirList);
     void navigateToEntry(EntryRef ref);
     bool canListFiles(EntryRef dir) const;
+    void findFilesIn(EntryRef ref);
     void openFileList(EntryRef ref,
                       TypeFilter initialTypeFilter = TypeFilter::none(),
                       std::optional<ModifiedTimeRange> initialModifiedTime = std::nullopt,
@@ -156,7 +198,6 @@ private:
     QThread *scanThread_ = nullptr;
     QProcess *mountProcess_ = nullptr;
     QString lastScanPath_;
-    ScanMode activeScanMode_ = ScanMode::FullRootScan;
     EntryRef pendingContinueMount_ = kNoEntry;
 
     // Core state.
@@ -166,6 +207,10 @@ private:
     DirEntryStore entryStore_;
     NameStore nameStore_;
     Scanner scanner_;
+    ScanInfo scanInfo_;
+
+    Operation activeOp_ = Operation::None;
+    uint64_t opGeneration_ = 0;
 
     EntryRef currentRoot_ = kNoEntry;
     EntryRef currentEntry_ = kNoEntry;
@@ -176,11 +221,16 @@ private:
     std::unique_ptr<RemovalBatch> removal_;
     QPointer<QWidget> removalOrigin_;
     std::jthread removalWorker_;
+    std::jthread saveWorker_; // reads the stores
+    std::jthread loadWorker_;
 
     // UI widgets (created by builder, parented to this).
     QToolBar *toolbar_ = nullptr;
     QAction *overviewAction_ = nullptr;
+    QAction *actionsMenuAction_ = nullptr; // the toolbar button with the next three
     QAction *rescanAction_ = nullptr;
+    QAction *saveScanAction_ = nullptr;
+    QAction *openScanAction_ = nullptr;
     QAction *openEntryAction_ = nullptr;
     QAction *showInFileManagerAction_ = nullptr;
     QAction *openEntryTerminalAction_ = nullptr;
@@ -204,6 +254,7 @@ private:
     PackedTreeMapWidget *packedTreeMapWidget_ = nullptr;
     GraphWidget *graphWidget_ = nullptr;
     MountSpaceBar *mountSpaceBar_ = nullptr;
+    QLabel *savedScanBanner_ = nullptr;
     ScanErrorBar *scanErrorBar_ = nullptr;
     ScanProgressWidget *scanProgress_ = nullptr;
     QTimer *scanPollTimer_ = nullptr;

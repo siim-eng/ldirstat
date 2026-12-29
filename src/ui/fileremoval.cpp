@@ -48,7 +48,7 @@ bool containsMount(const DirEntryStore &entries, EntryRef root, const std::stop_
     while (!stop.stop_requested()) {
         const auto &entry = entries[ref];
         if (entry.isMountBoundary()) return true;
-        if (entry.firstChild.valid()) {
+        if (entry.hasChildren()) {
             ref = entry.firstChild;
             continue;
         }
@@ -404,6 +404,10 @@ QString RemovalBatch::title() const {
 }
 
 void RemovalBatch::prepare(const std::stop_token &stop, std::span<const std::pair<EntryRef, MountInfo>> mountInfos) {
+    if (scan.readOnly()) {
+        error = QObject::tr("Files of a saved scan cannot be removed.");
+        return;
+    }
     const EntryRef scope = fileRoot.valid() ? fileRoot : scanRoot;
     if (!under(entries, scope, scanRoot)) {
         error = QObject::tr("This folder is outside the current scan.");
@@ -423,12 +427,25 @@ void RemovalBatch::prepare(const std::stop_token &stop, std::span<const std::pai
         warnings.record(*this, ref);
         targets[eligible++] = ref;
     }
+    // A stop can also cut short the search for mounts below the last target.
+    if (stop.stop_requested()) return;
     skipped = targets.size() - eligible;
     targets.resize(eligible);
     prompt = preview.confirmation(*this, warnings);
+    preparedGeneration = scan.documentGeneration;
 }
 
 void RemovalBatch::run(const std::stop_token &stop, const Trash &trash) {
+    // Without a complete prepare(), the targets can include mount points and entries outside the selected folder.
+    if (preparedGeneration == 0) {
+        if (error.isEmpty()) error = QObject::tr("The selection was not checked. Nothing was removed.");
+        return;
+    }
+    // The entries can belong to other files now, or to no live files at all.
+    if (scan.readOnly() || scan.documentGeneration != preparedGeneration) {
+        error = QObject::tr("The scan was replaced. Nothing was removed.");
+        return;
+    }
     removed.reserve(targets.size());
     const QByteArray root = entryPathBytes(entries, names, scanRoot);
     std::unordered_map<uint32_t, size_t> duplicateIndex;

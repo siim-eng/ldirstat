@@ -165,4 +165,24 @@ TEST_CASE("flamegraph keeps ancestry rows even when child widths are culled") {
     CHECK(flameGraph.row(1)[0].x2 == doctest::Approx(1.0f));
 }
 
+TEST_CASE("flamegraph never reads a file's inode number as a child") {
+    ldirstat::DirEntryStore entryStore;
+    auto entryCursor = entryStore.allocateAppendCursor();
+
+    const ldirstat::EntryRef rootRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::Directory, 100);
+    const ldirstat::EntryRef fileRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 60);
+    const ldirstat::EntryRef otherRef = addTestEntry(entryStore, entryCursor, ldirstat::EntryType::File, 40);
+    linkChildren(entryStore, rootRef, {fileRef, otherRef});
+    entryStore[fileRef].setInode(~uint64_t{otherRef.value});
+    REQUIRE(entryStore[fileRef].firstChild == otherRef);
+
+    ldirstat::FlameGraph flameGraph;
+    ldirstat::FlameGraphOptions options;
+    options.width = 100.0f;
+    for (const auto focus : {rootRef, fileRef}) {
+        flameGraph.build(entryStore, focus, options);
+        CHECK(flameGraph.rowCount() == 2);
+    }
+}
+
 } // namespace

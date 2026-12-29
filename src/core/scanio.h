@@ -19,6 +19,7 @@ struct linux_dirent64 {
 struct EntryStat {
     uint64_t size = 0;
     uint64_t blocks = 0;
+    uint64_t ino = 0;
     dev_t dev = 0;
     mode_t mode = 0;
     nlink_t nlink = 0;

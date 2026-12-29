@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "dedup/duplicatefinder.h"
+#include "scaninfo.h"
 
 namespace ldirstat {
 
@@ -28,10 +29,11 @@ public:
         std::vector<std::string> devices; // of the scanned mounts. One HDD limits the search to one worker.
     };
 
-    DuplicateSearch(const DirEntryStore &entries, const NameStore &names, QObject *parent = nullptr);
+    // `scan` describes the scan in the stores and must stay current.
+    DuplicateSearch(const DirEntryStore &entries, const NameStore &names, const ScanInfo &scan, QObject *parent = nullptr);
     ~DuplicateSearch() override;
 
-    // Ignored while a search is running.
+    // Ignored while a search is running, and for a saved scan, whose paths can lead to other files.
     void start(Request request);
     // Finishes early with the groups found so far. finished() follows once the current reads return.
     void stop();
@@ -49,6 +51,7 @@ private:
 
     const DirEntryStore &entries_;
     const NameStore &names_;
+    const ScanInfo &scan_;
     std::shared_ptr<State> state_;
 };
 
