@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Short repository notes for coding agents. Prefer code over prose when they disagree.
+Short repository notes for coding agents. For current behavior, prefer code over prose when they disagree.
 
 - **Build**: `scripts/build.sh` (or `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build`)
 - **Stack**: C++20, CMake, Ninja, Qt6 Widgets UI, stdlib-only core, pthread scanner threads
@@ -11,6 +11,14 @@ Short repository notes for coding agents. Prefer code over prose when they disag
 - AI agents may create branches and commits only for temporary research work (prototypes and experiments).
 - Only a human stages, commits, and pushes permanent code changes.
 - For permanent changes, agents edit only the working tree. Leave staging, committing, and pushing to the human.
+
+## Documentation
+
+- For development lifecycle (DLC) work, start with the [documentation index](docs/README.md). Follow the relevant task, feature and decision links. Work from the request and available evidence when a page is missing.
+- Use agreed requirements and accepted decisions for intent. Report discrepancies with the code or target build. Distinguish proposals and open questions from agreed behavior.
+- Save DLC documents only on request. Use the indexed paths and the skill's bundled convention. Edit the index only when explicitly requested.
+- DLC documents belong in Git alongside the code. Keep `docs/research/` private and out of Git.
+- Check related DLC pages together with the writing skill's `scripts/check_documentation.py`. Review any links or metadata the checker flags for manual inspection.
 
 ## Structure
 
