@@ -13,7 +13,7 @@ namespace ldirstat::mountdetail {
 MountInfo findMount(std::istream &fdInfo, std::istream &mounts);
 // `sysDevice` is a /sys/dev/block/<major>:<minor> directory. Partitions use their disk's queue.
 std::optional<bool> readRotational(const std::string &sysDevice);
-// Adds the disks and recognized filesystems from `lsblk -P` output. Returns false if a line is malformed.
+// Adds the physical drives and recognized filesystems from `lsblk -P` output. Returns false if a line is malformed.
 bool appendLsblkVolumes(std::istream &output,
                         const std::vector<MountInfo> &mounts,
                         std::vector<VolumeInfo> &volumes,

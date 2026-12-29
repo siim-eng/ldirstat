@@ -289,7 +289,8 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
 // Empty when lsblk is missing or fails.
 std::string runLsblk() {
     // NOLINTNEXTLINE(bugprone-command-processor): fixed command string, no user input.
-    FILE *pipe = popen("lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL", "r");
+    FILE *pipe =
+        popen("lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,SUBSYSTEMS,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL", "r");
     if (!pipe) return {};
 
     std::string output;
@@ -340,7 +341,9 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
         if (devicePath.empty()) continue;
 
         const uint64_t sizeBytes = parseNumber(fields["SIZE"]).value_or(0);
-        if (type == "disk" && !kernelName.empty() && diskPaths.emplace(kernelName, devicePath).second)
+        // zram, nbd and ZFS volumes are disks to lsblk too, but no bus or driver follows "block" in their chain.
+        const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos;
+        if (physical && !kernelName.empty() && diskPaths.emplace(kernelName, devicePath).second)
             drives.push_back({devicePath, trimmed(fields["MODEL"]), sizeBytes}); // sysfs pads model names
 
         const FileSystemType kind = FileSystems::classifyFileSystem(fsType);
@@ -356,7 +359,7 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
         volume.removable = fields["RM"] == "1";
         volume.hotplug = fields["HOTPLUG"] == "1";
         volume.readOnly = fields["RO"] == "1";
-        // The kernel name for now. It becomes a path below, when every disk is known.
+        // The kernel name for now. It becomes a path below, when every drive is known.
         if (type == "disk") volume.drivePath = kernelName;
         if (type == "part") volume.drivePath = fields["PKNAME"];
 

@@ -1764,16 +1764,15 @@ void OperationTest::fileSystemsBelowTheirDrive() {
     for (const auto &mount : opened.fileSystems_.mounts()) {
         if (mount.kind != FileSystemType::Real || mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
         CAPTURE(mount.device);
-        // A device with several mounts is listed once, with its shortest mount point.
-        std::string target = mount.mountPoint;
-        for (const auto &other : opened.fileSystems_.mounts())
-            if (other.device == mount.device && other.mountPoint.size() < target.size()) target = other.mountPoint;
+        const VolumeInfo *volume = opened.fileSystems_.findVolumeByDevice(mount.device);
+        REQUIRE(volume);
         auto *button = fileSystemButton(welcome, QString::fromStdString(mount.device));
         REQUIRE(button);
         CHECK(button->isEnabled());
+        requested.clear();
         button->click();
-        CHECK(requested.size() == QString::fromStdString(target).size());
-        CHECK(button->text().split('\n').contains(requested));
+        CHECK_FALSE(requested.isEmpty());
+        CHECK(requested == QString::fromStdString(volume->mountPoint));
     }
 }
 

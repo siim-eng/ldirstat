@@ -78,7 +78,7 @@ public:
 
     const std::vector<MountInfo> &mounts() const { return mounts_; }
     const std::vector<VolumeInfo> &volumes() const { return volumes_; }
-    // Every disk that lsblk lists, in its order. Empty when lsblk fails.
+    // The physical drives that lsblk lists, in its order. Empty when lsblk fails.
     const std::vector<DriveInfo> &drives() const { return drives_; }
 
     static FileSystemType classifyFileSystem(std::string_view fsType);
