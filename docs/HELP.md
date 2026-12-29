@@ -34,7 +34,7 @@ LDirStat [OPTION]... [path]
 ```
 
 - `LDirStat ~/Downloads` opens the window and starts scanning that directory right away
-- `LDirStat scan.json.gz` opens a saved scan
+- `LDirStat scan.json.gz` opens a [saved scan](#saved-scans)
 - Relative paths and symlinks are resolved to the real absolute path before scanning
 - If the path does not exist, or is neither a directory nor a regular file, LDirStat prints an error and exits without opening a window
 - `--help` shows usage and `--version` shows the version
@@ -84,8 +84,8 @@ The top bar helps you move around the scan without starting over.
 - **Overview** returns to the welcome screen
 - **Back** returns from the welcome screen to your current results
 - **Actions > Rescan** starts the same scan again from the original starting location
-- **Actions > Save Scan…** saves the current results to a file
-- **Actions > Open Saved Scan…** shows a saved scan instead of the current results. Saved scans are read-only.
+- **Actions > Save Scan…** saves the current results to a file. See [Saved Scans](#saved-scans).
+- **Actions > Open Saved Scan…** shows a saved scan instead of the current results
 - **Graph Type** switches between the available graph views
 - The help button opens Help, Report an Issue, and About
 
@@ -245,6 +245,56 @@ Moving items to Trash on the same filesystem frees no space. Even after you empt
 - **Btrfs** snapshots and reflink copies can keep shared blocks in use. Transparent compression can reduce the space recovered, and background cleanup can delay it.
 - **XFS** counts shared blocks in each reflink copy. Deleting one copy can free less than its size suggests, and available space may take a moment to update. Allocation can include pending writes, preallocated space and temporary blocks for copy-on-write operations. Small folders stored inline in the inode can show 0 B.
 - **ZFS** measures allocation after compression, counts extra copies set by `copies` and uses an approximate adjustment for RAIDZ parity. Pending writes and deletions can take a few seconds to appear while ZFS commits changes. Snapshots, clones, deduplication and pool checkpoints can keep blocks in use.
+
+## Saved Scans
+
+You can save a scan to a file and open it later, also on another computer. A saved scan shows the files as they were at the time of the scan.
+
+### Save a scan
+
+Choose **Actions > Save Scan…** or press Ctrl+S.
+
+- The file name ends with `.json.gz`. LDirStat adds the ending if you leave it out.
+- The file contains the names, sizes, dates and permissions of all scanned files, but not their owners and groups. Only you can read the file, until you change its permissions or share it.
+- If the scan is incomplete, the same entries are missing from the saved file. LDirStat warns you before it saves.
+- If you press **Stop** or the save fails, an existing file with the same name stays as it was.
+
+### Open a saved scan
+
+Choose **Open Saved Scan…** on the welcome screen or in the **Actions** menu, or pass the file on the [command line](#starting-from-the-command-line).
+
+- LDirStat opens its own files and JSON exports of `ncdu` and `gdu`, with or without gzip compression
+- The saved scan replaces the current results and closes their other windows. If the file cannot be opened, the current results stay.
+
+A line above the results shows the date of the scan. Hover over it to see the file and the program that saved it.
+
+A saved scan is read-only, because the files on your disk can be different now or belong to another computer.
+
+- You can browse it, use the graphs, search with **Find Files…**, see the statistics and the scan errors, and copy paths as text
+- You cannot open, copy or remove files, search for duplicates, rescan, or save the scan again
+- Owners, groups and free space are not shown
+
+### Use the file in ncdu or gdu
+
+`ncdu` and `gdu` can read the file, but only after it is decompressed. If you open the `.json.gz` file directly, they report an error. Use a pipe instead:
+
+```
+zcat scan.json.gz | ncdu -f-
+zcat scan.json.gz | gdu -f-
+```
+
+`gzip -dc` does the same as `zcat`. To keep a decompressed copy, run `gzip -dk scan.json.gz`.
+
+### Why totals differ between programs
+
+The programs count some items differently, so small differences are normal.
+
+- **Hard links**: LDirStat divides the size of a file among all its links, also those outside the scanned directory. `ncdu` and `gdu` count the file once in full. They show more if some of its links are outside.
+- **Directories**: `gdu` ignores the directory sizes in the file and counts 4 KiB for each directory. Its exports contain no directory sizes, so LDirStat shows a smaller total for them.
+- **Files from several filesystems**: `gdu` can mistake two different hard-linked files for one, if the scan continued at a mount point
+- **Dates**: LDirStat saves the creation time of a file if it is later than the modification time. Other programs show it as the modification time.
+
+Exports of other programs can also lack dates, permissions or the reasons for scan errors. LDirStat then shows them as unknown. For `ncdu`, add `-e` to the export command to include dates and permissions.
 
 ## Keyboard Shortcuts
 

@@ -26,6 +26,8 @@ The quick commands reduce repetitions while keeping input sizes and CPU affinity
 | Size, modified time, links, name | sort | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1` |
 | Folder sorting | folder | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1 --sort-keys folder` |
 | Owner, group, permissions | attrs | `taskset -c 0-7 build/filelistbench --only sort --no-std-sort --reps 1 --sort-keys owner,group,perms` |
+| Saving and loading scans | 5m | `taskset -c 0-7 build/savedscanbench --reps 3` |
+| Saving and loading scans | usr | `taskset -c 0-7 build/savedscanbench --scan /usr` |
 
 - Shared treemap changes use both treemap rows. For store layout changes, include consumers that read the changed fields.
 - For a single sort key, narrow the relevant row with `--sort-keys`. Shared sorting changes use all three sort rows.
@@ -44,7 +46,8 @@ The quick commands reduce repetitions while keeping input sizes and CPU affinity
    A dash means the metric has no separate check. Sorting correctness still depends on tests.
 3. Calculate slowdown as `100 × (current / reference − 1)`. Use the scan phase in
    [scandirs.tsv](scandirs.tsv) and the medians in [filelistbench.tsv](filelistbench.tsv)
-   in milliseconds. [graphbench.tsv](graphbench.tsv) uses microseconds. Only compare propagation
+   in milliseconds. [graphbench.tsv](graphbench.tsv) uses microseconds.
+   [savedscanbench.tsv](savedscanbench.tsv) names the unit of each metric. Only compare propagation
    in its dedicated run. Ignore timing verdicts below 5 ms for file-list metrics and 1 µs for graphs.
 4. Accept improvements and slowdowns below 10%. At 10–20%, repeat the affected quick check once.
    If the slowdown persists, or the first result exceeds 20%, investigate with a targeted
@@ -70,6 +73,27 @@ Measured on 2026-12-17 at revision `45e19ec71e78`.
 | Graphs | Seed 42, target 4,194,304 entries, default 16 workers |
 | File list | Seed 42, 10 million files, 1 million directories, 8 requested threads, cancel interval 64 |
 
+### Saved scans
+
+The values in [savedscanbench.tsv](savedscanbench.tsv) were measured on 2026-12-29 on the same machine, with Linux
+7.3.9-1-default and the system's zlib 1.3.1. The code was revision `2b771ff1b4d8` plus the benchmark itself.
+
+- `5m` is a synthetic tree with 5 million entries and 447 MB of JSON. `usr` is a live scan of `/usr` with 26 MB of JSON.
+- The file is in memory, so the times contain no disk access and no disk sync.
+- Every repetition runs in a new process. "Extra" memory is the peak above the level before the operation. For a load,
+  the pages of the loaded tree (395 MiB for `5m`) are not included.
+
+These limits apply on this machine:
+
+| | Save | Load |
+|---|---|---|
+| Time, `5m` | 900 ms | 1,250 ms, also for a file made by `gzip` |
+| Time, `usr` | 50 ms | 60 ms |
+| Extra memory, `5m` | 48 MiB | 40 MiB |
+
+To check a file of another program, run `build/savedscanbench --file PATH`. The `5m` file, compressed again with
+`gzip -6`, loaded in 673 ms.
+
 ## How the baseline was calculated
 
 The [December inventory](../../docs/benchmark-timings.md) compared byte-identical executables.
@@ -79,6 +103,7 @@ Both completed header comparisons are included. Packed uses the completed three-
 Other graph builds used seven repetitions. Propagation and scan each ran once per process.
 The file index used five repetitions and the other file-list rows used three. Latency is the raw output
 of one run. The shorter quick commands have not been independently calibrated.
+The saved scan values are the medians of the per-launch medians of the quick commands above.
 
 Refresh the affected references after an accepted performance change or a material change to the
 machine, toolchain or workload. Use repeated launches of the accepted build with the same inputs,

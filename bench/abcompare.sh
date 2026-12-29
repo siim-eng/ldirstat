@@ -10,7 +10,7 @@
 #               The 3 % default sits above the shifts a rebuild alone causes (code layout, up to ~3 %).
 # It also warns when a correctness line (graphbench checksums, filelistbench row counts) differs.
 #
-# Understands the output of graphbench, filelistbench and scandirs. Pass the same binary twice to measure
+# Understands the output of graphbench, filelistbench, savedscanbench and scandirs. Pass the same binary twice to measure
 # noise (an A/A run). See docs/agent-tooling.md for the recommended command per code area.
 #
 # Usage: bench/abcompare.sh [-n launches] [-c cpus] [-d percent] [-m regex] [-t seconds] [-o dir] BASE NEW [bench args...]

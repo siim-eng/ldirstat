@@ -161,6 +161,7 @@ Column definitions:
 | Filter and match (`filequery.*`, `filematch.*`, `filefilter.cpp`) | `bench/abcompare.sh -n 5 -c 0-7 "$base/filelistbench" build/filelistbench --only filter --reps 3` | 59 s | 1.2 % | 0.9 % | +4.4 … +6.2 %, 10/10 flagged |
 | Sort (`filesort.cpp`, `sortFileRows`, `filesortkeys.h`) | `bench/abcompare.sh -n 3 -c 0-7 "$base/filelistbench" build/filelistbench --only sort --no-std-sort --reps 3` | ~85 s | 0.7 % | 1.3 % | +4.0 … +6.4 %, 18/18 flagged |
 | Ranking and strip (`filestrip.*`, ranking in `filematch.*` / `filefilter.cpp`) | `bench/abcompare.sh -n 10 -c 0-7 "$base/filelistbench" build/filelistbench --rank --only filter --reps 3 --query a --query .iso --query qx` | 94 s | threads=1: 0.5 %. threads=8 and strip: 2.8 %. | 2.8 % | +3.3 … +5.6 %, 7/8 flagged (`selectStrip 'a' size` +5.4 % with z = 1.8 missed) |
+| Saved scans (`src/core/savedscan/`) | `bench/abcompare.sh -n 3 -c 0-7 "$base/savedscanbench" build/savedscanbench --reps 3`. Build the baseline with `bench/buildbase.sh HEAD savedscanbench`. The revision must contain this benchmark. | 25 s | 0.7 % (one comparison, times only) | not measured | not measured |
 | Cancel checks (`cancelticket.h`, check sites) | The command for the changed code. Also run `timeout 60 build/filelistbench --only latency` once (13 s). | | | | Reports latency in ms for visual comparison, not as a 5 % metric |
 | UI (`src/ui/`) | none | | | | No UI benchmark exists. If a UI change affects graph construction, run that graph's command. |
 

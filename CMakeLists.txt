@@ -160,6 +160,9 @@ target_link_libraries(graphbench PRIVATE ldirstat_core)
 add_executable(filelistbench bench/filelistbench.cpp)
 target_link_libraries(filelistbench PRIVATE ldirstat_core)
 
+add_executable(savedscanbench bench/savedscanbench.cpp)
+target_link_libraries(savedscanbench PRIVATE ldirstat_core)
+
 # Static analysis: cmake -B build -DENABLE_CPPCHECK=ON
 option(ENABLE_CPPCHECK "Run cppcheck during build" OFF)
 if(ENABLE_CPPCHECK)
