@@ -288,9 +288,10 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
 
 // Empty when lsblk is missing or fails.
 std::string runLsblk() {
+    constexpr auto kCommand =
+        "lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,SUBSYSTEMS,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL";
     // NOLINTNEXTLINE(bugprone-command-processor): fixed command string, no user input.
-    FILE *pipe =
-        popen("lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,SUBSYSTEMS,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL", "r");
+    FILE *pipe = popen(kCommand, "r");
     if (!pipe) return {};
 
     std::string output;
