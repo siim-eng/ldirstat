@@ -148,13 +148,7 @@ Show a thin, static bar on every mounted local filesystem with a meaningful tota
 
 Show ZFS dataset availability as an amount alone. A changing dataset total can give a misleading percentage. For network shares, show **Mounted** without a capacity query. For unknown totals or unmounted devices, omit the bar and show the known state or capacity. Never turn missing information into a zero reading.
 
-**Proposed styling.** Use a height of 6–8 logical pixels without animation. The following thresholds remain open for review. The length and numeric text convey the same information without color.
-
-| Available space | Proposed fill |
-|---|---|
-| Above 20% | Theme accent |
-| 10% through 20% | Amber |
-| Below 10% | Red |
+Use the Qt theme accent for the fill at every capacity level. Keep the track visible against the button in light and dark themes, even when the fill is empty. The fill length and available-space text convey storage pressure without warning colors or thresholds. Draw the bar 8 logical pixels high without animation.
 
 ## Storage states
 
@@ -183,4 +177,4 @@ During refresh, avoid presenting old measurements as current. If a loading state
 
 Check the one-drive and six-group cases with long translations, eight recent directories, identical models, long paths, 200% text scaling and keyboard navigation. Verify that every action remains reachable without horizontal scrolling and that the compact view retains readable bars and values.
 
-For a usability check, ask someone unfamiliar with the machine to explain where their home directory is stored, identify the filesystem with the least available space and investigate what is taking up space there. Observe whether they identify the correct drive and start the intended scan without help. Check whether they interpret the filled portion of the bar correctly before settling the color treatment.
+For a usability check, ask someone unfamiliar with the machine to explain where their home directory is stored, identify the filesystem with the least available space and investigate what is taking up space there. Observe whether they identify the correct drive and start the intended scan without help. Check whether they understand that the filled portion includes reserved space and the percentage describes the space still available.

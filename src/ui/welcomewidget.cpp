@@ -11,16 +11,20 @@
 #include <QFontMetrics>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStyle>
+#include <QStyleOptionButton>
+#include <QStylePainter>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 
 namespace ldirstat {
 
@@ -70,6 +74,133 @@ QIcon volumeIcon(const QWidget *widget, const VolumeInfo &volume) {
         return themedIcon(widget, QStringLiteral("drive-removable-media-symbolic"), QStyle::SP_DriveFDIcon);
     return themedIcon(widget, QStringLiteral("drive-harddisk-symbolic"), QStyle::SP_DriveHDIcon);
 }
+
+struct VolumeCapacity {
+    QString text;
+    std::optional<double> fill;
+};
+
+VolumeCapacity volumeCapacity(const VolumeInfo &volume) {
+    if (!volume.mounted) return {volume.sizeBytes ? formatCapacity(volume.sizeBytes) : WelcomeWidget::tr("Size unavailable"), {}};
+    const auto total = volume.totalBytes;
+    const auto available = volume.availBytes;
+    if (volume.kind != FileSystemType::Real || (total == 0 && available == 0) || (total && available > total))
+        return {WelcomeWidget::tr("Mounted"), {}};
+
+    const auto text = formatAvailableSpace(volume.fsType, available, total);
+    if (volume.fsType == "zfs" || total == 0) return {text, {}};
+    // The part unavailable to this user includes blocks reserved for privileged users.
+    return {text, static_cast<double>(total - available) / total};
+}
+
+class FileSystemButton final : public QPushButton {
+public:
+    explicit FileSystemButton(const VolumeInfo &volume)
+        : capacity_(volumeCapacity(volume)) {
+        const auto device = QString::fromStdString(volume.devicePath);
+        const auto mount = QString::fromStdString(volume.mountPoint);
+        QString state = volume.mounted ? mount : WelcomeWidget::tr("Not mounted");
+        if (!volume.mounted && volume.readOnly) state += WelcomeWidget::tr(" (read-only)");
+        const auto title = volumeTitle(volume);
+        details_ = QStringLiteral("%1\n%2\n%3").arg(title, device, state);
+        setText(escapeMnemonics(details_ + '\n' + capacity_.text));
+        setAccessibleName(title + ' ' + device);
+        setAccessibleDescription(volume.mounted
+                                     ? WelcomeWidget::tr("Scan %1. %2").arg(mount, capacity_.text)
+                                     : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device, state, capacity_.text));
+        // Keep the percentage with its label when the caption wraps.
+        capacity_.text.replace(QStringLiteral("% "), QStringLiteral("%\u00a0"));
+        setIcon(volumeIcon(this, volume));
+        setIconSize(QSize(32, 32));
+        QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Preferred, QSizePolicy::PushButton);
+        policy.setHeightForWidth(true);
+        setSizePolicy(policy);
+    }
+
+    QSize minimumSizeHint() const override { return {220, 90}; }
+
+    QSize sizeHint() const override {
+        const int width = std::clamp(QPushButton::sizeHint().width(), minimumSizeHint().width(), 360);
+        return {width, heightForWidth(width)};
+    }
+
+    int heightForWidth(int width) const override {
+        const auto layout = measure(width);
+        return std::max(minimumSizeHint().height(), layout.height() + 2 * layout.margin);
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            if (!event->isAutoRepeat()) click();
+            return;
+        }
+        QPushButton::keyPressEvent(event);
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        QStylePainter painter(this);
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.text.clear();
+        option.icon = {};
+        painter.drawControl(QStyle::CE_PushButton, option);
+
+        const auto layout = measure(width());
+        int y = (height() - layout.height()) / 2;
+        const QRect header(layout.margin, y, width() - 2 * layout.margin, layout.headerHeight);
+        const QRect iconArea(header.topLeft(), QSize(iconSize().width(), header.height()));
+        icon().paint(&painter,
+                     QStyle::visualRect(layoutDirection(), header, iconArea),
+                     Qt::AlignCenter,
+                     isEnabled() ? QIcon::Normal : QIcon::Disabled);
+        painter.setPen(option.palette.buttonText().color());
+        const auto label = header.adjusted(iconSize().width() + kGap, 0, 0, 0);
+        painter.drawText(QStyle::visualRect(layoutDirection(), header, label), kDetailsFlags, details_);
+        y += layout.headerHeight + kGap;
+        if (capacity_.fill) {
+            const QRect track(header.left(), y, header.width(), kBarHeight);
+            painter.fillRect(track, option.palette.mid());
+            const QRect fill(track.topLeft(), QSize(qRound(track.width() * *capacity_.fill), kBarHeight));
+            painter.fillRect(QStyle::visualRect(layoutDirection(), track, fill), option.palette.highlight());
+            y += kBarHeight + kGap;
+        }
+        painter.drawText(QRect(header.left(), y, header.width(), layout.captionHeight), layout.captionFlags, capacity_.text);
+    }
+
+private:
+    static constexpr int kBarHeight = 8;
+    static constexpr int kGap = 6;
+    static constexpr int kDetailsFlags = Qt::AlignVCenter | Qt::TextWrapAnywhere;
+
+    struct Layout {
+        int margin;
+        int headerHeight;
+        int captionHeight;
+        int captionFlags;
+        int barSpace;
+
+        int height() const { return headerHeight + kGap + barSpace + captionHeight; }
+    };
+
+    Layout measure(int width) const {
+        const int margin = style()->pixelMetric(QStyle::PM_ButtonMargin, nullptr, this) + 4;
+        const int inner = std::max(1, width - 2 * margin);
+        const auto metrics = fontMetrics();
+        const int labelWidth = std::max(1, inner - iconSize().width() - kGap);
+        const int details = metrics.boundingRect(0, 0, labelWidth, 0, kDetailsFlags, details_).height();
+        int flags = Qt::AlignCenter | Qt::TextWordWrap;
+        auto caption = metrics.boundingRect(0, 0, inner, 0, flags, capacity_.text);
+        if (caption.width() > inner) {
+            flags = Qt::AlignCenter | Qt::TextWrapAnywhere;
+            caption = metrics.boundingRect(0, 0, inner, 0, flags, capacity_.text);
+        }
+        return {margin, std::max(iconSize().height(), details), caption.height(), flags, capacity_.fill ? kBarHeight + kGap : 0};
+    }
+
+    QString details_;
+    VolumeCapacity capacity_;
+};
 
 } // namespace
 
@@ -217,15 +348,18 @@ void WelcomeWidget::addFileSystemSection(const QString &title,
         sectionLayout->addWidget(heading);
     }
     auto *grid = new QGridLayout();
-    grid->setAlignment(Qt::AlignCenter);
-    sectionLayout->addLayout(grid);
+    // Center with stretches so the grid measures wrapped text at its actual width.
+    auto *row = new QHBoxLayout();
+    row->addStretch();
+    row->addLayout(grid);
+    row->addStretch();
+    sectionLayout->addLayout(row);
 
     constexpr int kColumnCount = 3;
     int idx = 0;
 
     QFont fsFont = font();
     fsFont.setPointSize(10);
-    const QSize fsIconSize(32, 32);
 
     for (const auto &volume : volumes) {
         if (volume.kind != FileSystemType::Real && volume.kind != FileSystemType::Network) {
@@ -233,35 +367,8 @@ void WelcomeWidget::addFileSystemSection(const QString &title,
         }
         if (!belongs(volume)) continue;
 
-        QString text;
-        if (volume.mounted) {
-            const QString capacityLine =
-                volume.totalBytes > 0 ? formatAvailableSpace(volume.fsType, volume.availBytes, volume.totalBytes) : tr("Mounted");
-
-            text = QString("%1\n%2\n%3\n%4")
-                       .arg(volumeTitle(volume))
-                       .arg(QString::fromStdString(volume.devicePath))
-                       .arg(QString::fromStdString(volume.mountPoint))
-                       .arg(capacityLine);
-        } else {
-            QString stateLine = tr("Not mounted");
-            if (volume.readOnly) stateLine += tr(" (read-only)");
-
-            const QString sizeLine = volume.sizeBytes > 0 ? formatCapacity(volume.sizeBytes) : tr("Size unavailable");
-
-            text = QString("%1\n%2\n%3\n%4")
-                       .arg(volumeTitle(volume))
-                       .arg(QString::fromStdString(volume.devicePath))
-                       .arg(stateLine)
-                       .arg(sizeLine);
-        }
-
-        auto *btn = new QPushButton(text);
+        auto *btn = new FileSystemButton(volume);
         btn->setFont(fsFont);
-        btn->setMinimumHeight(90);
-        btn->setMinimumWidth(220);
-        btn->setIcon(volumeIcon(this, volume));
-        btn->setIconSize(fsIconSize);
 
         if (volume.mounted) {
             const QString mountPoint = QString::fromStdString(volume.mountPoint);

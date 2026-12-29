@@ -34,6 +34,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QHeaderView>
+#include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -41,6 +42,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPalette>
 #include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
@@ -1653,7 +1655,216 @@ QPushButton *buttonIn(const QLabel *heading, const QString &device) {
     return heading ? fileSystemButton(*heading->parentWidget(), device) : nullptr;
 }
 
+VolumeInfo measuredVolume() {
+    constexpr uint64_t gb = 1ULL << 30;
+    return {.devicePath = "/dev/test",
+            .mountPoint = "/data",
+            .fsType = "ext4",
+            .label = "Data",
+            .kind = FileSystemType::Real,
+            .sizeBytes = 120 * gb,
+            .totalBytes = 100 * gb,
+            .availBytes = 10 * gb,
+            .mounted = true};
+}
+
+QPalette capacityPalette(bool dark = false) {
+    QPalette palette;
+    palette.setColor(QPalette::Button, dark ? QColor("#303030") : QColor("#efefef"));
+    palette.setColor(QPalette::ButtonText, dark ? Qt::white : Qt::black);
+    palette.setColor(QPalette::Mid, dark ? QColor("#555566") : QColor("#bcbccc"));
+    palette.setColor(QPalette::Highlight, dark ? QColor("#84c8ff") : QColor("#2372ad"));
+    return palette;
+}
+
+struct PaintedBar {
+    QRect track;
+    int filled = 0;
+};
+
+// Find a continuous strip of the two palette colors, independent of style margins and font size.
+PaintedBar paintedBar(QPushButton &button) {
+    QImage image(button.size(), QImage::Format_RGB32);
+    button.render(&image);
+    const QColor fill = button.palette().highlight().color();
+    const QColor rest = button.palette().mid().color();
+    for (int y = 4; y < image.height() - 4; ++y) {
+        int x = 0;
+        while (x < image.width()) {
+            const int start = x;
+            while (x < image.width() && image.pixelColor(x, y) == fill)
+                ++x;
+            const int filled = x - start;
+            while (x < image.width() && image.pixelColor(x, y) == rest)
+                ++x;
+            if (x - start > image.width() / 2) {
+                int bottom = y + 1;
+                while (bottom < image.height() && image.pixelColor(start, bottom) == image.pixelColor(start, y))
+                    ++bottom;
+                return {QRect(start, y, x - start, bottom - y), filled};
+            }
+            ++x;
+        }
+    }
+    return {};
+}
+
 } // namespace
+
+TEST_CASE("the welcome screen fills the unavailable fraction and labels the available fraction") {
+    WelcomeWidget welcome;
+    welcome.setPalette(capacityPalette());
+    auto volume = measuredVolume();
+    const auto check = [&](uint64_t available, double percent) {
+        CAPTURE(available);
+        volume.availBytes = available;
+        welcome.populate({volume}, {});
+        auto *button = fileSystemButton(welcome, "/dev/test");
+        REQUIRE(button);
+        button->resize(button->sizeHint());
+        const auto bar = paintedBar(*button);
+        REQUIRE_FALSE(bar.track.isEmpty());
+        CHECK(bar.track.height() == 8);
+        CHECK(bar.filled == qRound(bar.track.width() * (100 - percent) / 100.0));
+        CHECK(button->text().endsWith(QString("(%1% available)").arg(qRound(percent))));
+    };
+    check(volume.totalBytes, 100);
+    check(volume.totalBytes * 7 / 10, 70);
+    check(volume.totalBytes / 10, 10);
+    CHECK(fileSystemButton(welcome, "/dev/test")->text().contains("10.0 GB available of 100.0 GB"));
+    check(volume.totalBytes * 104 / 1000, 10.4);
+    check(volume.totalBytes / 100, 1);
+    check(0, 0);
+    volume.totalBytes = 1ULL << 63;
+    check(volume.totalBytes / 4, 25);
+}
+
+TEST_CASE("the welcome screen drops stale bars and keeps only reliable capacity text") {
+    WelcomeWidget welcome;
+    welcome.setPalette(capacityPalette());
+    auto volume = measuredVolume();
+    welcome.populate({volume}, {});
+    const auto check = [&](const QString &lastLine) {
+        CAPTURE(lastLine);
+        welcome.populate({volume}, {});
+        auto *button = fileSystemButton(welcome, "/dev/test");
+        REQUIRE(button);
+        button->resize(button->sizeHint());
+        CHECK(paintedBar(*button).track.isEmpty());
+        CHECK(button->text().section('\n', -1) == lastLine);
+        CHECK_FALSE(button->accessibleDescription().contains('%'));
+    };
+    volume.totalBytes = volume.availBytes = 0;
+    check("Mounted");
+    volume = measuredVolume();
+    volume.availBytes = volume.totalBytes + 1;
+    check("Mounted");
+    volume = measuredVolume();
+    volume.fsType = "zfs";
+    check("10.0 GB available");
+    volume.totalBytes = 0;
+    check("10.0 GB available");
+    volume.availBytes = 0;
+    check("Mounted");
+    volume = measuredVolume();
+    volume.kind = FileSystemType::Network;
+    check("Mounted");
+    volume = measuredVolume();
+    volume.mounted = false;
+    volume.readOnly = true;
+    check("120.0 GB");
+    volume.sizeBytes = 0;
+    check("Size unavailable");
+    CHECK(fileSystemButton(welcome, "/dev/test")->text().contains("Not mounted (read-only)"));
+}
+
+TEST_CASE("the welcome screen keeps a capacity bar inside one accessible filesystem action") {
+    WelcomeWidget welcome;
+    welcome.setPalette(capacityPalette());
+    auto volume = measuredVolume();
+    volume.drivePath = "/dev/disk";
+    auto other = volume;
+    other.devicePath = "/dev/other";
+    other.mounted = false;
+    other.mountPoint.clear();
+    welcome.populate({volume, other}, {{.devicePath = "/dev/disk"}});
+    welcome.show();
+    QApplication::processEvents();
+    auto *button = fileSystemButton(welcome, "/dev/test");
+    auto *unmounted = fileSystemButton(welcome, "/dev/other");
+    REQUIRE(button);
+    REQUIRE(unmounted);
+    QStringList scans, mounts;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, [&](const QString &path) { scans << path; });
+    QObject::connect(&welcome, &WelcomeWidget::mountAndScanRequested, [&](const QString &device) { mounts << device; });
+
+    button->setFocus();
+    const auto bar = paintedBar(*button);
+    REQUIRE_FALSE(bar.track.isEmpty());
+    QTest::mouseClick(button, Qt::LeftButton, Qt::NoModifier, bar.track.center());
+    CHECK(scans == QStringList{"/data"});
+    QTest::keyClick(button, Qt::Key_Return);
+    QTest::keyClick(button, Qt::Key_Space);
+    CHECK(scans == QStringList{"/data", "/data", "/data"});
+    CHECK(mounts.isEmpty());
+    CHECK(button->accessibleDescription().contains("/data"));
+    CHECK(button->accessibleDescription().contains("10% available"));
+    CHECK(button->accessibleDescription().contains("Scan"));
+    QTest::keyClick(button, Qt::Key_Tab);
+    CHECK(unmounted->hasFocus());
+    CHECK(unmounted->accessibleDescription().contains("/dev/other"));
+    QTest::keyClick(unmounted, Qt::Key_Enter);
+    CHECK(mounts == QStringList{"/dev/other"});
+    welcome.setBusy(true);
+    CHECK_FALSE(button->isEnabled());
+    CHECK_FALSE(unmounted->isEnabled());
+    button->click();
+    CHECK(scans.size() == 3);
+    welcome.setBusy(false);
+    CHECK(button->isEnabled());
+}
+
+TEST_CASE("the welcome screen resizes the bars and makes room for wrapped measurements") {
+    WelcomeWidget welcome;
+    welcome.setPalette(capacityPalette());
+    auto volume = measuredVolume();
+    volume.mountPoint += "/" + std::string(70, 'w');
+    auto second = volume;
+    second.devicePath = "/dev/second";
+    auto third = volume;
+    third.devicePath = "/dev/third";
+    auto single = volume;
+    single.devicePath = "/dev/single";
+    single.drivePath = "/dev/disk";
+    welcome.populate({single, volume, second, third}, {{.devicePath = "/dev/disk"}});
+    welcome.resize(1200, 800);
+    welcome.show();
+    QApplication::processEvents();
+    auto *button = fileSystemButton(welcome, "/dev/test");
+    REQUIRE(button);
+    auto *alone = fileSystemButton(welcome, "/dev/single");
+    REQUIRE(alone);
+    CHECK(alone->height() >= alone->heightForWidth(alone->width()));
+    REQUIRE(button->hasHeightForWidth());
+    const auto wide = paintedBar(*button);
+    REQUIRE_FALSE(wide.track.isEmpty());
+    const int wideHeight = button->height();
+
+    welcome.setPalette(capacityPalette(true));
+    welcome.resize(800, 600);
+    QApplication::processEvents();
+    const auto narrow = paintedBar(*button);
+    REQUIRE_FALSE(narrow.track.isEmpty());
+    CHECK(narrow.track.width() < wide.track.width());
+    CHECK(narrow.filled == qRound(narrow.track.width() * 0.9));
+    CHECK(button->height() > wideHeight);
+    CHECK(button->height() >= button->heightForWidth(button->width()));
+    auto font = button->font();
+    font.setPointSize(font.pointSize() * 2);
+    button->setFont(font);
+    waitUntil([&] { return button->height() >= button->heightForWidth(button->width()); });
+    CHECK_FALSE(paintedBar(*button).track.isEmpty());
+}
 
 TEST_CASE("the welcome screen groups filesystems even if details are missing, and lists them alone without drives") {
     const auto volume = [](const char *device, const char *drive, FileSystemType kind = FileSystemType::Real) {

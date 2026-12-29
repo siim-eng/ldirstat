@@ -51,7 +51,7 @@ See [REQ-01](../../features/welcome-screen/engineering.md#req-01), [REQ-08](../.
 
 ### TASK-03
 
-**Show filesystem capacity bars.** Make storage pressure visible in both spacious and compact filesystem entries. Keep the existing [available-space calculation](../../../src/ui/capacityformat.h).
+**Show filesystem capacity bars.** Make storage pressure visible in both spacious and compact filesystem entries. Use the Qt theme accent at every capacity level. Keep the existing [available-space calculation](../../../src/ui/capacityformat.h).
 
 - **Dependencies.** None. The current volume information supplies the necessary values.
 - **Acceptance criteria.** For a mounted local filesystem with meaningful measurements, fill the fraction `(total − available) / total`, including reserved space. Display the available amount, total and percentage in text. Keep the whole entry one action and one tab stop. Omit the bar for ZFS datasets, network shares, unmounted filesystems and unknown totals. Missing values must never appear as zero measurements.
@@ -162,6 +162,5 @@ For the [usability check](../../features/welcome-screen/ui.md#components-and-val
 |---|---|
 | [TASK-01](#task-01), [TASK-02](#task-02), [TASK-06](#task-06), [TASK-08](#task-08) through [TASK-12](#task-12) | Which unprivileged discovery sources and tool versions are available, and which evidence takes precedence when sources disagree? |
 | [TASK-01](#task-01), [TASK-06](#task-06), [TASK-09](#task-09) through [TASK-12](#task-12) | How should shared physical and logical relationships be represented internally? |
-| [TASK-03](#task-03) | Which warning colors and thresholds should the product owner adopt? The proposed 10% and 20% boundaries remain open. |
 | [TASK-07](#task-07) | Does the welcome screen need interactive loading feedback during discovery? The current refresh is synchronous. |
 | [TASK-09](#task-09) | Should details include optional member drive names when available? |
