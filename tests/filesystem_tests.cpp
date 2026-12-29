@@ -22,14 +22,30 @@ MountInfo lookup(const std::string &records, const std::string &fd = "pos:\t0\nm
     return mountdetail::findMount(fdInfo, mounts);
 }
 
+// A mounted filesystem with a measured capacity of 1000 bytes, 400 of them available.
+MountInfo mounted(const std::string &device, const std::string &mountPoint, const std::string &fsType = "ext4") {
+    auto mount = lookup("42 1 8:1 / " + mountPoint + " rw - " + fsType + ' ' + device + " rw");
+    if (mount.kind == FileSystemType::Real) {
+        mount.totalBytes = 1000;
+        mount.availBytes = 400;
+    }
+    return mount;
+}
+
 struct Lsblk {
-    bool ok = false;
-    std::vector<VolumeInfo> volumes;
     std::vector<DriveInfo> drives;
+    std::vector<VolumeInfo> volumes;
 
     explicit Lsblk(const std::string &rows, const std::vector<MountInfo> &mounts = {}) {
         std::istringstream output(rows);
-        ok = mountdetail::appendLsblkVolumes(output, mounts, volumes, drives);
+        volumes = mountdetail::mergeVolumes(mounts, output, drives);
+    }
+
+    std::vector<std::string> mountPoints() const {
+        std::vector<std::string> result;
+        for (const auto &volume : volumes)
+            result.push_back(volume.mountPoint);
+        return result;
     }
 
     const VolumeInfo &volume(const std::string &path) const {
@@ -215,28 +231,23 @@ TEST_CASE("mounted ZFS datasets become volumes without their automounted snapsho
     mounts[1].totalBytes = 1000;
     mounts[1].availBytes = 900;
 
-    std::vector<VolumeInfo> volumes;
-    const auto paths = [&] {
-        std::vector<std::string> result;
-        for (const auto &volume : volumes) {
-            CHECK(volume.mounted);
-            result.push_back(volume.mountPoint);
-        }
-        return result;
-    };
+    std::string rows;
     SUBCASE("next to lsblk volumes") {
-        mountdetail::appendMountedVolumes(mounts, volumes, true);
-        CHECK(paths() == std::vector<std::string>{"/tank", "/srv", "/restore"});
-        CHECK(volumes[0].devicePath == "tank");
-        CHECK(volumes[0].fsType == "zfs");
-        CHECK(volumes[0].kind == FileSystemType::Real);
-        CHECK(volumes[0].totalBytes == 1000);
-        CHECK(volumes[0].availBytes == 900);
+        rows =
+            "PATH=\"/dev/sda1\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/\"\n"
+            "PATH=\"/dev/sdb1\" TYPE=\"part\" FSTYPE=\"zfs_member\" LABEL=\"tank\"\n";
     }
-    SUBCASE("without lsblk volumes") {
-        mountdetail::appendMountedVolumes(mounts, volumes, false);
-        CHECK(paths() == std::vector<std::string>{"/", "/tank", "/srv", "/restore"});
-    }
+    SUBCASE("without lsblk volumes") {}
+
+    const Lsblk result(rows, mounts);
+    CHECK(result.mountPoints() == std::vector<std::string>{"/", "/tank", "/srv", "/restore"});
+    for (const auto &volume : result.volumes)
+        CHECK(volume.mounted);
+    const auto &tank = result.volume("tank");
+    CHECK(tank.fsType == "zfs");
+    CHECK(tank.kind == FileSystemType::Real);
+    CHECK(tank.totalBytes == 1000);
+    CHECK(tank.availBytes == 900);
 }
 
 TEST_CASE("filesystems on a disk and its partitions are linked to that drive") {
@@ -263,7 +274,6 @@ TEST_CASE("filesystems on a disk and its partitions are linked to that drive") {
     root.availBytes = 300;
 
     const Lsblk result(rows, {root});
-    CHECK(result.ok);
     REQUIRE(result.drives.size() == 1);
     CHECK(result.drives[0].devicePath == "/dev/nvme0n1");
     CHECK(result.drives[0].model == "Samsung SSD 980 PRO");
@@ -307,7 +317,6 @@ TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
         "PATH=\"/dev/sdc2\" KNAME=\"sdc2\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
         "PATH=\"/dev/sdc3\" KNAME=\"sdc3\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"single\"\n"
         "PATH=\"/dev/sdc4\" KNAME=\"sdc4\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"\"\n");
-    CHECK(result.ok);
     REQUIRE(result.drives.size() == 3);
     CHECK(result.drives[0].model.empty());
     CHECK(result.drives[1].sizeBytes == 0);
@@ -329,8 +338,92 @@ TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
         CHECK(result.volume(path).drivePath.empty());
     }
     CHECK(result.volumes.size() == unlinked.size() + 2);
+}
 
-    CHECK_FALSE(Lsblk("PATH=\"/dev/sda\" TYPE=\"disk").ok);
+TEST_CASE("mounted filesystems that lsblk misses stay next to the ones it reports") {
+    const std::string disk = "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"A\"\n";
+    const std::string system =
+        "PATH=\"/dev/sda1\" KNAME=\"sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"ext4\" LABEL=\"System\" "
+        "UUID=\"a\" MOUNTPOINTS=\"/\" SIZE=\"2000\"\n";
+    std::vector<MountInfo> mounts = {mounted("/dev/sda1", "/"), mounted("/dev/sdb1", "/home", "xfs")};
+    std::vector<std::string> expected = {"/", "/home"};
+    std::string rows = disk + system;
+    SUBCASE("without a row") {}
+    SUBCASE("with a malformed row") {
+        rows = disk + "PATH=\"/dev/sdb1\" TYPE=\"part\" FSTYPE=\"xfs\" MOUNTPOINTS=\"/ho\n" + system;
+    }
+    SUBCASE("with network, ZFS and snapshot mounts") {
+        mounts.push_back(mounted("server:/share", "/share", "nfs4"));
+        mounts.push_back(mounted("tank/home", "/home", "zfs")); // hides the filesystem below it
+        mounts.push_back(mounted("tank/home@daily", "/home/.zfs/snapshot/daily", "zfs"));
+        expected = {"/share", "/", "/home", "/home"};
+    }
+
+    const Lsblk result(rows, mounts);
+    CHECK(result.mountPoints() == expected);
+    REQUIRE(result.drives.size() == 1);
+    CHECK(result.drives[0].model == "A");
+    const auto &reported = result.volume("/dev/sda1");
+    CHECK(reported.drivePath == "/dev/sda");
+    CHECK(reported.label == "System");
+    CHECK(reported.uuid == "a");
+    CHECK(reported.sizeBytes == 2000);
+    CHECK(reported.availBytes == 400);
+    const auto &missed = result.volume("/dev/sdb1");
+    CHECK(missed.drivePath.empty());
+    CHECK(missed.mounted);
+    CHECK(missed.fsType == "xfs");
+    CHECK(missed.totalBytes == 1000);
+    CHECK(missed.availBytes == 400);
+    if (mounts.size() > 2) {
+        CHECK(result.volume("tank/home").mounted);
+        CHECK(result.volume("server:/share").kind == FileSystemType::Network);
+        CHECK(result.volume("server:/share").totalBytes == 0);
+    }
+}
+
+TEST_CASE("without lsblk output the mounted filesystems are listed alone") {
+    const Lsblk result("", {mounted("/dev/sda1", "/"), mounted("/dev/sdb1", "/home"), mounted("proc", "/proc", "proc")});
+    CHECK(result.drives.empty());
+    CHECK(result.mountPoints() == std::vector<std::string>{"/", "/home"});
+    for (const auto &volume : result.volumes)
+        CHECK(volume.drivePath.empty());
+}
+
+TEST_CASE("a mounted partition without a type from lsblk stays below its drive") {
+    const Lsblk result(
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"\"\n"
+        "PATH=\"/dev/sda1\" KNAME=\"sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"\" MOUNTPOINTS=\"/\"\n"
+        "PATH=\"/dev/sda2\" KNAME=\"sda2\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"\" MOUNTPOINTS=\"\"\n",
+        {mounted("/dev/sda1", "/", "xfs")});
+    REQUIRE(result.volumes.size() == 1);
+    CHECK(result.volumes[0].devicePath == "/dev/sda1");
+    CHECK(result.volumes[0].drivePath == "/dev/sda");
+    CHECK(result.volumes[0].fsType == "xfs");
+    CHECK(result.volumes[0].availBytes == 400);
+}
+
+TEST_CASE("a device with several mounts or names is listed once") {
+    const std::string row = "PATH=\"/dev/sda1\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/srv/data\\x0a/data\"\n";
+    std::string device = "/dev/sda1";
+    std::string rows;
+    SUBCASE("without a row") {}
+    SUBCASE("with a row") {
+        rows = row;
+    }
+    SUBCASE("with a repeated row") {
+        rows = row + row;
+    }
+    SUBCASE("with another name in the mount table") {
+        rows = row;
+        device = "/dev/root";
+    }
+    const Lsblk result(rows, {mounted(device, "/srv/data"), mounted(device, "/data")});
+    REQUIRE(result.volumes.size() == 1);
+    CHECK(result.volumes[0].devicePath == "/dev/sda1");
+    CHECK(result.volumes[0].mountPoint == "/data");
+    CHECK(result.volumes[0].totalBytes == 1000);
+    CHECK(result.volumes[0].availBytes == 400);
 }
 
 TEST_CASE("virtual disks are not drives but keep their filesystems") {
@@ -343,7 +436,6 @@ TEST_CASE("virtual disks are not drives but keep their filesystems") {
         "PATH=\"/dev/nbd0\" KNAME=\"nbd0\" TYPE=\"disk\" SUBSYSTEMS=\"block\" FSTYPE=\"\"\n"
         "PATH=\"/dev/nbd0p1\" KNAME=\"nbd0p1\" PKNAME=\"nbd0\" TYPE=\"part\" SUBSYSTEMS=\"block\" FSTYPE=\"ext4\"\n"
         "PATH=\"/dev/unknown\" KNAME=\"unknown\" TYPE=\"disk\" SUBSYSTEMS=\"\" FSTYPE=\"ext4\"\n");
-    CHECK(result.ok);
     REQUIRE(result.drives.size() == 2);
     CHECK(result.volume("/dev/sda").drivePath == "/dev/sda");
     CHECK(result.volume("/dev/nvme0n1").drivePath == "/dev/nvme0n1");

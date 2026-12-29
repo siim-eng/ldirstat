@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -243,16 +244,24 @@ std::vector<MountInfo> readProcMounts() {
     return mounts;
 }
 
-const MountInfo *findBestMountedLocal(const std::vector<MountInfo> &mounts, const std::string &devicePath) {
-    const MountInfo *best = nullptr;
+// `mountPoints` are the ones that lsblk lists for the device. They find it if the mount table has another name for it,
+// such as /dev/root.
+const MountInfo *findBestMountedLocal(const std::vector<MountInfo> &mounts,
+                                      const std::string &devicePath,
+                                      const std::vector<std::string> &mountPoints) {
+    const auto findBest = [&mounts](const auto &matches) {
+        const MountInfo *best = nullptr;
+        for (const auto &mount : mounts) {
+            if (mount.kind != FileSystemType::Real || !matches(mount)) continue;
+            if (!best || betterMountPoint(mount.mountPoint, best->mountPoint)) best = &mount;
+        }
+        return best;
+    };
 
-    for (const auto &mount : mounts) {
-        if (mount.kind != FileSystemType::Real || mount.device != devicePath) continue;
-
-        if (!best || betterMountPoint(mount.mountPoint, best->mountPoint)) best = &mount;
-    }
-
-    return best;
+    if (const auto *mount = findBest([&](const MountInfo &info) { return info.device == devicePath; })) return mount;
+    return findBest([&](const MountInfo &info) {
+        return std::find(mountPoints.begin(), mountPoints.end(), info.mountPoint) != mountPoints.end();
+    });
 }
 
 VolumeInfo volumeFromMount(const MountInfo &mount) {
@@ -321,10 +330,15 @@ MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
     return {};
 }
 
-bool mountdetail::appendLsblkVolumes(std::istream &output,
-                                     const std::vector<MountInfo> &mounts,
-                                     std::vector<VolumeInfo> &volumes,
-                                     std::vector<DriveInfo> &drives) {
+namespace {
+
+// Adds the physical drives and recognized filesystems from `lsblk -P` output. Returns the devices, as the mount table
+// names them, that these filesystems cover.
+std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
+                                                   const std::vector<MountInfo> &mounts,
+                                                   std::vector<VolumeInfo> &volumes,
+                                                   std::vector<DriveInfo> &drives) {
+    std::unordered_set<std::string> covered;
     const size_t firstVolume = volumes.size();
     std::unordered_map<std::string, std::string> fields;
     std::unordered_map<std::string, size_t> byDevice;
@@ -332,11 +346,10 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
 
     std::string line;
     while (std::getline(output, line)) {
-        if (line.empty()) continue;
-        if (!parseLsblkLine(line, fields)) return false;
+        if (!parseLsblkLine(line, fields)) continue;
 
         const std::string &devicePath = fields["PATH"];
-        const std::string &fsType = fields["FSTYPE"];
+        std::string &fsType = fields["FSTYPE"];
         const std::string &type = fields["TYPE"];
         const std::string &kernelName = fields["KNAME"];
         if (devicePath.empty()) continue;
@@ -346,6 +359,11 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
         const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos;
         if (physical && !kernelName.empty() && diskPaths.emplace(kernelName, devicePath).second)
             drives.push_back({devicePath, trimmed(fields["MODEL"]), sizeBytes}); // sysfs pads model names
+
+        const auto mountPoints = splitMountPoints(fields["MOUNTPOINTS"]);
+        const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath, mountPoints);
+        // lsblk gets the type from udev, which can lack the device.
+        if (fsType.empty() && mountedInfo) fsType = mountedInfo->fsType;
 
         const FileSystemType kind = FileSystems::classifyFileSystem(fsType);
         if (kind != FileSystemType::Real) continue;
@@ -364,12 +382,13 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
         if (type == "disk") volume.drivePath = kernelName;
         if (type == "part") volume.drivePath = fields["PKNAME"];
 
-        for (const std::string &mountPoint : splitMountPoints(fields["MOUNTPOINTS"])) {
+        for (const std::string &mountPoint : mountPoints) {
             volume.mounted = true;
             if (betterMountPoint(mountPoint, volume.mountPoint)) volume.mountPoint = mountPoint;
         }
 
-        if (const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath)) {
+        if (mountedInfo) {
+            covered.insert(mountedInfo->device);
             volume.mounted = true;
             if (betterMountPoint(mountedInfo->mountPoint, volume.mountPoint)) volume.mountPoint = mountedInfo->mountPoint;
             volume.totalBytes = mountedInfo->totalBytes;
@@ -395,17 +414,18 @@ bool mountdetail::appendLsblkVolumes(std::istream &output,
         const bool maybeShared = volume.fsType == "btrfs" && (volume.uuid.empty() || btrfsMembers[volume.uuid] > 1);
         volume.drivePath = disk == diskPaths.end() || maybeShared ? std::string{} : disk->second;
     }
-    return true;
+    return covered;
 }
 
-void mountdetail::appendMountedVolumes(const std::vector<MountInfo> &mounts, std::vector<VolumeInfo> &volumes, bool zfsOnly) {
+// Adds one volume per mounted local device or ZFS dataset that is not covered yet. Skips automounted ZFS snapshots.
+void appendMountedVolumes(const std::vector<MountInfo> &mounts,
+                          const std::unordered_set<std::string> &covered,
+                          std::vector<VolumeInfo> &volumes) {
     std::unordered_map<std::string, size_t> byDevice;
 
     for (const auto &mount : mounts) {
-        if (mount.kind != FileSystemType::Real) continue;
-        const bool zfs = mount.fsType == "zfs";
-        if (zfsOnly && !zfs) continue;
-        if (zfs && mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
+        if (mount.kind != FileSystemType::Real || covered.contains(mount.device)) continue;
+        if (mount.fsType == "zfs" && mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
 
         auto it = byDevice.find(mount.device);
         if (it == byDevice.end()) {
@@ -424,6 +444,24 @@ void mountdetail::appendMountedVolumes(const std::vector<MountInfo> &mounts, std
 
         volume.sizeBytes = std::max(volume.sizeBytes, mount.totalBytes);
     }
+}
+
+} // namespace
+
+std::vector<VolumeInfo> mountdetail::mergeVolumes(const std::vector<MountInfo> &mounts,
+                                                  std::istream &lsblk,
+                                                  std::vector<DriveInfo> &drives) {
+    std::vector<VolumeInfo> volumes;
+    volumes.reserve(mounts.size() + 8);
+
+    for (const auto &mount : mounts) {
+        if (mount.kind != FileSystemType::Network) continue;
+        volumes.push_back(volumeFromMount(mount));
+    }
+
+    const auto covered = appendLsblkVolumes(lsblk, mounts, volumes, drives);
+    appendMountedVolumes(mounts, covered, volumes);
+    return volumes;
 }
 
 void mountdetail::applyCapacity(MountInfo &info, const struct statvfs &stats) {
@@ -495,26 +533,9 @@ FileSystemType FileSystems::classifyFileSystem(std::string_view fsType) {
 
 void FileSystems::refresh() {
     mounts_ = readProcMounts();
-
-    volumes_.clear();
-    volumes_.reserve(mounts_.size() + 8);
-
-    for (const auto &mount : mounts_) {
-        if (mount.kind != FileSystemType::Network) continue;
-        volumes_.push_back(volumeFromMount(mount));
-    }
-
-    const size_t localVolumeStart = volumes_.size();
     drives_.clear();
     std::istringstream lsblk(runLsblk());
-    if (!mountdetail::appendLsblkVolumes(lsblk, mounts_, volumes_, drives_)) {
-        volumes_.resize(localVolumeStart);
-        drives_.clear();
-    }
-
-    // lsblk lists ZFS pool members without their mounted datasets, so add those from the mount table.
-    const bool haveLsblkVolumes = volumes_.size() > localVolumeStart;
-    mountdetail::appendMountedVolumes(mounts_, volumes_, haveLsblkVolumes);
+    volumes_ = mountdetail::mergeVolumes(mounts_, lsblk, drives_);
 }
 
 void FileSystems::readMounts() {

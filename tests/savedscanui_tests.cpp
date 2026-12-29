@@ -1963,28 +1963,37 @@ void OperationTest::fileSystemsBelowTheirDrive() {
     checkScan("/dev/fake2", "moved");
     CHECK_FALSE(QFile::exists(mounted));
 
-    // Without hardware information the mounted filesystems are listed alone and keep their scan targets.
+    // The mounted filesystems keep their scan targets, although the fake lsblk does not report them.
+    QObject::disconnect(&welcome, &WelcomeWidget::scanRequested, &opened, nullptr); // these are real, large filesystems
+    QString requested;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, &welcome, [&](const QString &target) { requested = target; });
+    const auto checkMounted = [&] {
+        for (const auto &mount : opened.fileSystems_.mounts()) {
+            if (mount.kind != FileSystemType::Real || mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
+            CAPTURE(mount.device);
+            const VolumeInfo *volume = opened.fileSystems_.findVolumeByDevice(mount.device);
+            REQUIRE(volume);
+            auto *button = fileSystemButton(welcome, QString::fromStdString(mount.device));
+            REQUIRE(button);
+            CHECK(button->isEnabled());
+            requested.clear();
+            button->click();
+            CHECK_FALSE(requested.isEmpty());
+            CHECK(requested == QString::fromStdString(volume->mountPoint));
+        }
+    };
+    opened.onOverview();
+    checkDrive("Replaced · 931.5 GB");
+    checkMounted();
+
+    // Without hardware information they are listed alone.
     writeLsblk("Replaced", "moved", "exit 1");
+    opened.onOverview(); // back to the results
     opened.onOverview();
     CHECK_FALSE(labelWith(welcome, "Replaced · 931.5 GB"));
     CHECK_FALSE(labelWith(welcome, "Other File Systems"));
     CHECK_FALSE(QApplication::activeModalWidget());
-    QObject::disconnect(&welcome, &WelcomeWidget::scanRequested, &opened, nullptr); // these are real, large filesystems
-    QString requested;
-    QObject::connect(&welcome, &WelcomeWidget::scanRequested, &welcome, [&](const QString &target) { requested = target; });
-    for (const auto &mount : opened.fileSystems_.mounts()) {
-        if (mount.kind != FileSystemType::Real || mount.mountPoint.find("/.zfs/snapshot/") != std::string::npos) continue;
-        CAPTURE(mount.device);
-        const VolumeInfo *volume = opened.fileSystems_.findVolumeByDevice(mount.device);
-        REQUIRE(volume);
-        auto *button = fileSystemButton(welcome, QString::fromStdString(mount.device));
-        REQUIRE(button);
-        CHECK(button->isEnabled());
-        requested.clear();
-        button->click();
-        CHECK_FALSE(requested.isEmpty());
-        CHECK(requested == QString::fromStdString(volume->mountPoint));
-    }
+    checkMounted();
 }
 
 TEST_CASE("the welcome screen lists filesystems below their drive and scans the selected one") {
