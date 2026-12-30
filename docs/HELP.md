@@ -4,18 +4,17 @@ LDirStat analyzes disk usage so you can see what is taking up space on your driv
 
 ## Welcome Screen
 
-When you open LDirStat, the welcome screen gives you a few quick ways to begin:
+Choose a starting point at the top of the welcome screen.
 
-- **Open Home** scans your home folder
-- **Open Root** scans the main filesystem starting at `/`
-- **Open Other Directory...** lets you choose any folder
-- **Open Saved Scan…** opens a scan that was saved to a file
+- **Root** scans the main filesystem starting at `/`
+- **Home** scans your home folder
+- **Other Directory...** lets you choose any folder
+- **Saved Scan…** opens a scan from a file
+- **Recents** lists up to eight recently scanned directories, newest first. It is disabled when the list is empty.
 
-**Recent Directories** shows the last 8 directories you scanned, newest first. Scanning a directory again moves it to the top, so each directory is listed once. A scan that you stop, or that fails, is not added. Your home folder and `/` are not listed, because **Open Home** and **Open Root** are always there.
+Choose a path in **Recents** to scan it again. A successful scan moves the directory to the top of the list. Stopped or failed scans and saved scans leave the list unchanged. Your home folder and `/` have their own buttons and never appear in the list.
 
-- Click an entry to scan that directory again
-- Right-click an entry to remove it, or to clear the whole list
-- If a directory can't be found, for example because its drive is unplugged, LDirStat asks whether to remove it from the list
+Right-click a path or highlight it and press **Shift+F10** to remove it or clear the list. This leaves your files untouched. If LDirStat cannot find a directory, choose **Keep** or press **Esc** to leave it in the list, or choose **Remove from List**.
 
 The list is saved in `~/.config/LDirStat/LDirStat.conf`.
 
@@ -261,7 +260,7 @@ Choose **Actions > Save Scan…** or press Ctrl+S.
 
 ### Open a saved scan
 
-Choose **Open Saved Scan…** on the welcome screen or in the **Actions** menu, or pass the file on the [command line](#starting-from-the-command-line).
+Choose **Saved Scan…** on the welcome screen or **Actions > Open Saved Scan…** in the analysis view. You can also pass the file on the [command line](#starting-from-the-command-line).
 
 - LDirStat opens its own files and JSON exports of `ncdu` and `gdu`, with or without gzip compression
 - The saved scan replaces the current results and closes their other windows. If the file cannot be opened, the current results stay.

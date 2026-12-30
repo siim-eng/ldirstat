@@ -23,12 +23,12 @@ public:
     explicit WelcomeWidget(QWidget *parent = nullptr);
 
     void populate(const std::vector<VolumeInfo> &volumes, const std::vector<DriveInfo> &drives);
-    // Rereads the Recent Directories list from the app settings; the section is hidden while it is empty.
+    // Reloads the Recents menu from the app settings. An empty menu disables the button.
     void refreshRecentDirectories();
     void setBusy(bool busy, const QString &status = {});
-    // Disables Open Saved Scan and shows the reason as its tooltip. Empty enables it, unless the widget is busy.
+    // Disables Saved Scan and shows the reason as its tooltip. Empty enables it, unless the widget is busy.
     void setOpenSavedScanBlocked(const QString &reason);
-    // Focuses the entry that started the last action, or Open Home if it is gone. Call it after the lists are refreshed.
+    // Focuses the entry that started the last action, or Home if it is unavailable. Call it after the lists are refreshed.
     void focusInitiator();
 
 signals:
@@ -44,20 +44,18 @@ private:
                               const std::function<bool(const VolumeInfo &)> &belongs);
     void openRecentDirectory(const QString &path);
     void showRecentDirectoryMenu(const QString &path, const QPoint &globalPos);
-    void refreshAfterRemoval(const QString &path);
-    void setInitiator(QPushButton *button, const QString &recentPath = {});
+    void refreshAfterRemoval();
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
-    class RecentRow;
-    RecentRow *recentRow_ = nullptr;
     QScrollArea *scrollArea_ = nullptr;
     QVBoxLayout *fsLayout_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QPushButton *homeButton_ = nullptr;
     QPushButton *savedScanButton_ = nullptr;
+    QPushButton *recentsButton_ = nullptr;
     bool busy_ = false;
     QString busyStatus_;
     QPointer<QPushButton> initiator_;
-    QString recentInitiator_; // a path, because recent directories can move into More
 };
 
 } // namespace ldirstat

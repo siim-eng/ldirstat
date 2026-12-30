@@ -2,12 +2,12 @@
 title: "Saved Scans UI"
 type: ui
 feature: saved-scans
-updated: "2026-12-29"
+updated: "2026-12-30"
 ---
 
 # Saved Scans UI
 
-Users can save the results of a live scan, open a scan from another machine and explore it without acting on local files. These flows describe the Qt interface on `scan-save-load` at `63e7417`. See [Saved Scans in App Help](../../HELP.md#saved-scans) for user instructions and the [engineering requirements](engineering.md) for file handling.
+Users can save the results of a live scan, open a scan from another machine and explore it without acting on local files. These flows describe the Qt interface on `scan-save-load` at `63e7417` with the [updated welcome buttons](../welcome-screen/ui.md#flow-01). See [Saved Scans in App Help](../../HELP.md#saved-scans) for user instructions and the [engineering requirements](engineering.md) for file handling.
 
 ## Flows
 
@@ -24,7 +24,7 @@ See [REQ-01](engineering.md#req-01), [REQ-02](engineering.md#req-02) and [progre
 
 ### FLOW-02
 
-**Open a saved scan.** Choose **Open Saved Scan…** on the welcome screen or under **Actions** in the analysis view. During a duplicate search, the disabled action explains the conflict in its tooltip. The chooser starts at home and lists `.json.gz` and `.json` files. **All files** allows other names. Cancelling leaves the current view alone.
+**Open a saved scan.** Choose **Saved Scan…** on the welcome screen or **Actions → Open Saved Scan…** in the analysis view. During a duplicate search, the disabled action explains the conflict in its tooltip. The chooser starts at home and lists `.json.gz` and `.json` files. **All files** allows other names. Cancelling leaves the current view alone.
 
 Passing a regular file to `LDirStat` starts the same load directly. A directory starts a live scan. If the file exists but cannot be loaded at startup, dismiss **Open Failed** to return to the welcome screen.
 
@@ -62,7 +62,7 @@ The banner uses the scan time, falls back to the export time and otherwise says 
 - Browse the tree, switch graphs, inspect errors, search with **Find Files…** or view category statistics and the modified time histogram. **Copy Path** (**Ctrl+Alt+C**) copies text.
 - **Save Scan…** and **Rescan** are hidden. Commands that open, copy or remove files, start a terminal, continue a mount scan or find duplicates are unavailable.
 - **Find Files** marks its title with **(saved scan)**. Its visible and accessible columns omit owner and group. Permissions remain available when recorded.
-- **Overview** returns to the welcome screen. **Back** restores the saved view. Starting a new live scan restores live actions once it completes. Opening a file leaves **Recent Directories** unchanged.
+- **Overview** returns to the welcome screen. **Back** restores the saved view. Starting a new live scan restores live actions once it completes. Opening a file leaves **Recents** unchanged.
 
 See [REQ-03](engineering.md#req-03) and [REQ-05](engineering.md#req-05).
 

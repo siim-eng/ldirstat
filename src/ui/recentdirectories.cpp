@@ -14,7 +14,7 @@ QString normalizedPath(const QString &path) {
     return QDir::cleanPath(QDir(path).absolutePath());
 }
 
-// Home and "/" have their own Open Home and Open Root buttons on the Welcome screen, so they are not listed.
+// The welcome screen has separate Home and Root buttons, so leave those directories out of Recents.
 // A directory given on the command line arrives as its canonical path, which differs from $HOME when home is
 // reached through a symlink (/home -> /var/home on Fedora Atomic), so both spellings of home are left out.
 QStringList directoriesWithOwnButton() {
