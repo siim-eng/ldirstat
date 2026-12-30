@@ -2,7 +2,7 @@
 title: "Welcome screen storage layout"
 type: tasks
 feature: welcome-screen
-updated: "2026-12-29"
+updated: "2026-12-30"
 ---
 
 # Welcome screen storage layout
@@ -15,7 +15,7 @@ The first five tasks can start independently. Start with [TASK-01](#task-01) to 
 
 | Stage | Tasks | Observable outcome |
 |---|---|---|
-| 1 | [TASK-01](#task-01), [TASK-02](#task-02), [TASK-03](#task-03), [TASK-04](#task-04), [TASK-05](#task-05) | Basic drive grouping, reliable fallback, capacity bars, compact history and clear scan actions |
+| 1 | [TASK-01](#task-01), [TASK-02](#task-02), [TASK-03](#task-03), [TASK-04](#task-04), [TASK-05](#task-05) | Basic drive grouping, reliable fallback, capacity bars, compact quick actions and a Recents menu |
 | 2 | [TASK-06](#task-06), [TASK-07](#task-07) | Hardware details and a responsive layout for laptops and desktops |
 | 3 | [TASK-08](#task-08), [TASK-09](#task-09) | Encryption, LVM and RAID visibility |
 | 4 | [TASK-10](#task-10), [TASK-11](#task-11), [TASK-12](#task-12) | Multi-device Btrfs, ZFS pools and multi-drive LVM |
@@ -61,20 +61,20 @@ See [Capacity bars](../../features/welcome-screen/ui.md#capacity-bars), [REQ-09]
 
 ### TASK-04
 
-**Keep recent directories on one row.** Preserve the existing history and retention rules. Move entries that do not fit into **More**.
+**Simplify the top row.** Use narrower buttons for **Root**, **Home**, **Other Directory...**, **Saved Scan…** and **Recents**, in that order. Put all recent directories in the **Recents** drop-down.
 
 - **Dependencies.** None.
-- **Acceptance criteria.** Keep up to eight entries, newest first. Hide an empty row. Allow all entries to move into **More** on narrow windows. Distinguish identical folder names by parent path. Support opening, removing and clearing entries in either location. For an unavailable directory, Escape keeps it. Removing a history entry leaves the directory untouched.
-- **Verification.** Retain [`recentdirectories_tests`](../../../tests/recentdirectories_tests.cpp) coverage. Exercise zero, one and eight entries, duplicate names, long paths and missing directories. Resize to a menu-only row and back. Check arrow keys, Escape, Shift+F10 and focus after removal.
+- **Acceptance criteria.** Size each button to its contents. Keep the same five controls at every history size. Remove the separate history row, its spacing, the **More** button and all logic for fitting entries and moving focus between buttons and a menu. Disable **Recents** when empty. Otherwise list up to eight paths, newest first. Preserve scan targets, history rules, removal, clearing and the missing-directory prompt.
+- **Verification.** Compare zero, one and eight entries at wide and narrow widths. History must leave the page layout unchanged. Exercise all five actions, including keyboard access, duplicate folder names, long paths and missing directories. Check that removal affects only history and that Escape keeps a missing entry. Retain [`recentdirectories_tests`](../../../tests/recentdirectories_tests.cpp) and replace row-specific tests with menu checks.
 
-See [FLOW-04](../../features/welcome-screen/ui.md#flow-04).
+See [FLOW-01](../../features/welcome-screen/ui.md#flow-01) and [FLOW-04](../../features/welcome-screen/ui.md#flow-04).
 
 ### TASK-05
 
 **Preserve scan and mount interactions.** Make the result of selecting each filesystem clear and restore focus after cancellation or failure. Keep the current scan targets and mounting mechanism.
 
 - **Dependencies.** None. Existing filesystem entries already initiate both actions.
-- **Acceptance criteria.** A mounted entry scans its displayed path directly. An unmounted entry shows **Not mounted**, **Mount and Scan** and any known read-only state. Announce mounting progress and disable competing actions. A successful mount and refresh start one scan at the resolved path. Failed, stale or unresolved results start no scan. After **Mount Failed**, restore focus to the refreshed entry or **Open Home** if it disappeared.
+- **Acceptance criteria.** A mounted entry scans its displayed path directly. An unmounted entry shows **Not mounted**, **Mount and Scan** and any known read-only state. Announce mounting progress and disable competing actions. A successful mount and refresh start one scan at the resolved path. Failed, stale or unresolved results start no scan. After **Mount Failed**, restore focus to the refreshed entry or **Home** if it disappeared.
 - **Verification.** Extend the mount simulations in [`savedscanui_tests`](../../../tests/savedscanui_tests.cpp) to cover success, failure, stale results, cancellation and disappearing devices. Check **Overview**, **Back**, quick actions and [opening saved scans](../../features/saved-scans/ui.md#flow-02). Verify that stopped and failed live scans leave history unchanged and that dismissal returns focus to the initiating entry when available.
 
 See [REQ-01](../../features/welcome-screen/engineering.md#req-01), [REQ-09](../../features/welcome-screen/engineering.md#req-09), [AC-11](../../features/welcome-screen/engineering.md#ac-11), [FLOW-01](../../features/welcome-screen/ui.md#flow-01) and [FLOW-03](../../features/welcome-screen/ui.md#flow-03).
@@ -93,7 +93,7 @@ See [GOAL-01](product.md#goal-01), [REQ-02](../../features/welcome-screen/engine
 
 **Make the welcome screen responsive.** Use available width for storage while keeping every filesystem directly accessible. Keep the title and quick actions near the top left and remove the introductory sentence.
 
-- **Dependencies.** [TASK-01](#task-01) supplies the groups and [TASK-04](#task-04) supplies the compact history row needed to verify the whole page. Layout exploration can start earlier.
+- **Dependencies.** [TASK-01](#task-01) supplies the groups and [TASK-04](#task-04) supplies the compact quick actions, including **Recents**, needed to verify the whole page. Layout exploration can start earlier.
 - **Acceptance criteria.** Give a single drive the full row. Place groups side by side when space permits, stacking them and wrapping actions as space narrows. Keep one vertical scroll area without horizontal scrolling or expansion steps. Preserve visible focus, reading order, access to full paths and keyboard activation through reflow.
 - **Verification.** Compare the [wireframes](../../features/welcome-screen/ui.md#wireframes) with one and six groups, eight recent directories, long translations and paths, and 200% text scaling. Navigate every action by keyboard. Verify readable text, accessible names and focus in light and dark themes.
 - **Release integration.** Repeat with capacity bars from [TASK-03](#task-03) and hardware details from [TASK-06](#task-06). These checks do not block starting the layout work.
@@ -152,7 +152,7 @@ See [REQ-04](../../features/welcome-screen/engineering.md#req-04), [REQ-07](../.
 
 ## Integration checks
 
-Before release, combine the discovery and UI cases. Check that partial discovery retains matched hardware details and unmatched scan targets, including after a mount refresh. With six groups and eight recent directories, verify that bars, details, overflow controls and scan actions remain reachable at 200% text scaling without horizontal scrolling.
+Before release, combine the discovery and UI cases. Check that partial discovery retains matched hardware details and unmatched scan targets, including after a mount refresh. With six groups and eight recent directories, verify that bars, details, the **Recents** menu and scan actions remain reachable at 200% text scaling without horizontal scrolling.
 
 For the [usability check](../../features/welcome-screen/ui.md#components-and-validation), ask someone unfamiliar with the machine to explain where their home directory is stored, identify the filesystem with the least available space and investigate what is taking up space there. Observe whether they interpret the bars correctly, identify the drive and start the intended scan without help.
 

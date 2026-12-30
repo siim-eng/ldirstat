@@ -2,14 +2,14 @@
 title: "Welcome screen UI"
 type: ui
 feature: welcome-screen
-updated: "2026-12-29"
+updated: "2026-12-30"
 ---
 
 # Welcome screen UI
 
 Help people identify their drives, see which filesystems are running low on space and start a scan directly from the welcome screen. The `welcome-storage-layout` design preserves the [existing scan and mount actions](engineering.md#req-09).
 
-The product owner chose always-visible filesystem entries, one row of recent directories with **More**, and capacity bars in both spacious and compact layouts. Use available width and allow vertical scrolling only. Design for a laptop with one drive and a few filesystems, and check the layout with six storage groups. These examples come from the product owner. No user research was reported.
+The product owner chose compact quick actions with one **Recents** drop-down to leave more room for storage. Keep filesystem entries visible with capacity bars in both spacious and compact layouts. Use available width and allow vertical scrolling only. Design for a laptop with one drive and a few filesystems, and check the layout with six storage groups. These examples come from the product owner. No user research was reported.
 
 ## Flows
 
@@ -17,7 +17,7 @@ The product owner chose always-visible filesystem entries, one row of recent dir
 
 **Find storage and start a scan.** Open LDirStat or choose **Overview** from the analysis view. Under **Storage**, find the drive, array or pool and compare the available space on its filesystems. Each filesystem is one button. Selecting a mounted filesystem starts a scan at its displayed mount point. Selecting an unmounted filesystem follows [FLOW-03](#flow-03). Drive headings never start scans.
 
-**Open Home** scans the user's home directory. **Open Root** scans `/`. **Open Other Directory...** opens **Select Directory**. Cancelling returns focus to the button. **Open Saved Scan…** follows [Saved Scans/FLOW-02](../saved-scans/ui.md#flow-02), including its availability during duplicate searches.
+The top row starts with **Root** to scan `/` and **Home** to scan the user's home directory. **Other Directory...** opens **Select Directory**. **Saved Scan…** opens the saved scan chooser with the same availability rules as [Saved Scans/FLOW-02](../saved-scans/ui.md#flow-02). Cancelling either chooser returns focus to its button. **Recents** opens the [recent directories menu](#flow-04).
 
 From **Overview**, **Back** returns to the current results. Starting a new live scan clears the previous results and shows scan progress. On success, the analysis view shows the new tree. **Stop** returns to the welcome screen and discards the stopped scan. If the root cannot be scanned, **Scan Failed** explains why. After dismissal, focus returns to the initiating entry if available. A stopped or failed scan leaves recent directories unchanged.
 
@@ -31,15 +31,17 @@ For RAID, show the level, array capacity and member count when known. Member nam
 
 **Mount and scan.** An unmounted entry shows its label or device path, filesystem type, capacity if known, **Not mounted** and the action **Mount and Scan**. Include **Read-only** when applicable. Activating the entry starts the existing mount operation. Only this user action can trigger mount authorization.
 
-Show **Mounting /dev/sdb1...** with the actual device path and disable competing actions. Refresh the list when mounting finishes. If the mount point resolves, start scanning it. On failure or an unresolved mount point, show **Mount Failed** with the reason and start no scan. Dismissing the message returns focus to the refreshed entry, or to **Open Home** if it disappeared. The user can check the current mount state before acting again. See [REQ-01](engineering.md#req-01) and [REQ-09](engineering.md#req-09).
+Show **Mounting /dev/sdb1...** with the actual device path and disable competing actions. Refresh the list when mounting finishes. If the mount point resolves, start scanning it. On failure or an unresolved mount point, show **Mount Failed** with the reason and start no scan. Dismissing the message returns focus to the refreshed entry, or to **Home** if it disappeared. The user can check the current mount state before acting again. See [REQ-01](engineering.md#req-01) and [REQ-09](engineering.md#req-09).
 
 ### FLOW-04
 
-**Reopen a recent directory.** Show up to eight entries, newest first. Fit as many as possible on one row, reserving room for **More** when entries overflow. **More** opens a menu of the remaining entries. On a very narrow window it can hold all eight. Hide the row when empty.
+**Reopen a recent directory.** Choose **Recents** on the top row. Its menu lists up to eight directories, newest first. Show each absolute path once so folders with the same name are easy to distinguish. Selecting a path starts a scan. Keep all entries in this menu at every window width.
 
-Selecting a directory starts a scan. Show enough of the parent path to distinguish identical folder names. Keep **Remove from Recent Directories** and **Clear Recent Directories** available from the context menu for both visible and overflow entries. Removing an entry moves focus to the next available entry, then to **More** or **Open Home** if needed.
+Only a successful full scan adds a directory or moves it to the top. Exclude the home directory and `/`. Disable **Recents** when history is empty or the screen is busy. Close the menu if the screen becomes busy.
 
-If a directory is unavailable, **Directory Not Found** offers **Keep** and **Remove from List**. Escape keeps the entry. Removing a history entry leaves the directory itself untouched.
+Right-click a path or press the Menu key or Shift+F10 on the highlighted item for **Remove from Recent Directories** and **Clear Recent Directories**. Both commands change only the history. If a directory is unavailable, **Directory Not Found** offers **Keep** and **Remove from List**. Escape keeps the entry.
+
+After a history edit or a stopped or failed scan, return focus to **Recents**. If the list is now empty, focus **Home**.
 
 ## Wireframes
 
@@ -50,8 +52,7 @@ These sketches show the proposed layout. Labels and capacities are examples. Eac
 ```text
 Devices and Locations
 
-[ Open Home ] [ Open Root ] [ Open Other Directory... ] [ Open Saved Scan… ]
-Recent   [ Documents ] [ Projects ] [ Downloads ] [ Pictures ] [ More ▾ ]
+[ Root ] [ Home ] [ Other Directory... ] [ Saved Scan… ] [ Recents ▾ ]
 
 Storage
 
@@ -100,21 +101,19 @@ No recognized filesystem                  ┌───────────�
                                           └───────────────────────────────────┘
 ```
 
-### Narrow window and overflow
+### Narrow window with Recents open
 
 ```text
 Devices and Locations
-[ Open Home ] [ Open Root ]
-[ Open Other Directory... ]
-[ Open Saved Scan…        ]
-
-Recent  [ Projects ] [ More ▾ ]       More
-                                     ┌──────────────────────────┐
-Storage                              │ Documents                │
-                                     │ Downloads                │
-Samsung SSD 980 PRO          ⓘ       │ /home/lee/work/photos    │
-1 TB · NVMe · SSD                    │ /mnt/backup/photos       │
-──────────────────────────────       └──────────────────────────┘
+[ Root ] [ Home ]
+[ Other Directory... ]
+[ Saved Scan… ] [ Recents ▾ ]        ┌──────────────────────────┐
+                                     │ /home/lee/Projects       │
+Storage                              │ /home/lee/Documents      │
+                                     │ /home/lee/work/photos    │
+Samsung SSD 980 PRO          ⓘ       │ /mnt/backup/photos       │
+1 TB · NVMe · SSD                    └──────────────────────────┘
+──────────────────────────────
 ┌────────────────────────────┐
 │ /home · ext4               │
 │ Encrypted · LVM            │
@@ -124,7 +123,7 @@ Samsung SSD 980 PRO          ⓘ       │ /home/lee/work/photos    │
 └────────────────────────────┘
 ```
 
-The menu is drawn separately for clarity. It opens over the page within the available screen width.
+The menu is drawn separately for clarity. It opens over the page within the available screen width. Opening it or changing the history leaves **Storage** in place.
 
 ### Drive details
 
@@ -166,14 +165,15 @@ During refresh, avoid presenting old measurements as current. If a loading state
 ## Layout and accessibility
 
 - Start near the top left. Keep **Devices and Locations** and remove the introductory sentence. Use the Qt palette, themed icons and visible focus indicators in both light and dark themes. Suggested sizes are 18–20 pt for the title and 13–14 pt for section headings. Give drive models more emphasis than device properties.
+- Size each quick action to its caption, icon and padding. Include the menu arrow on **Recents**. Keep the buttons together in one row when they fit. Storage follows immediately, with no space reserved for history.
 - Give a single drive the full row. Let its filesystems share that width. With several drives, use two groups across when they fit and up to three on very wide windows. Stack compact filesystem entries within each group. Never require users to expand a group.
 - As space narrows, reduce the column count, wrap quick actions and stack the groups. Reflow before clipping text or creating a horizontal scrollbar. Keep one vertical scroll area for the page. Wrap headings, translations and numeric labels. Shorten long paths in the middle only if necessary. Make full paths available on keyboard focus as well as hover.
 - Tab follows reading order. Enter or Space activates the focused button. Capacity bars add no tab stops. Name each information button for its group, for example **Drive information for Samsung SSD 980 PRO**. Include the target, available space when known and resulting action in each filesystem button's accessible description.
-- Support arrow keys within **More**, Escape to return to the trigger and the Menu key or Shift+F10 for directory actions. Announce loading, mounting and completion status without moving focus. Preserve focus on the same entry across reflow and bring it into view.
+- **Recents** takes one tab stop when enabled. Use arrow keys to browse its menu, Enter to scan and Escape to return to the button. Announce loading, mounting and completion status without moving focus. Preserve focus on the same control across reflow and bring it into view.
 
 ## Components and validation
 
-[`WelcomeWidget`](../../../src/ui/welcomewidget.cpp) supplies the existing quick actions, history menus and filesystem buttons. The proposed design replaces its fixed grids with responsive groups, extends recent directories with **More** and adds capacity bars. Hardware details reuse the information button pattern from [`MountSpaceBar`](../../../src/ui/mountspacebar.cpp). The grouping and details depend on the new [hardware enumeration requirements](engineering.md). [`MainWindow`](../../../src/ui/mainwindow.cpp) owns the existing scan, mount and navigation behavior.
+[`WelcomeWidget`](../../../src/ui/welcomewidget.cpp) supplies the quick actions and filesystem buttons. Replace its separate history row with a standard menu on **Recents**. The storage layout uses responsive groups and capacity bars. Hardware details reuse the information button pattern from [`MountSpaceBar`](../../../src/ui/mountspacebar.cpp). The grouping and details depend on the new [hardware enumeration requirements](engineering.md). [`MainWindow`](../../../src/ui/mainwindow.cpp) owns the existing scan, mount and navigation behavior.
 
 Check the one-drive and six-group cases with long translations, eight recent directories, identical models, long paths, 200% text scaling and keyboard navigation. Verify that every action remains reachable without horizontal scrolling and that the compact view retains readable bars and values.
 

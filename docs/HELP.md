@@ -22,7 +22,7 @@ The list is saved in `~/.config/LDirStat/LDirStat.conf`.
 Below that is a list of available filesystems and devices. Filesystems on ordinary disks and partitions appear under their drive, with its model and capacity when known. The rest are under **Other File Systems** or **Network Locations**. If no drive can be matched, the list has no headings. Headings only describe the storage and never start a scan.
 
 - Click a mounted filesystem to scan it
-- Click an unmounted device to mount it and then start scanning
+- Click an unmounted device, marked **Mount and Scan**, to mount it and then start scanning
 - Mounted entries show the device or dataset, mount point and available space when known. Network shares show **Mounted** so a stalled share cannot block startup.
 
 ![Welcome screen](images/welcome.png)
