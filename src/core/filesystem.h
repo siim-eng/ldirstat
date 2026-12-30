@@ -63,6 +63,11 @@ struct DriveInfo {
     std::string devicePath;
     std::string model;      // empty when unknown
     uint64_t sizeBytes = 0; // 0 when unknown
+    std::string vendor;
+    std::string transport;
+    std::optional<bool> rotational;
+    std::optional<bool> removable;
+    bool hasUnassignedFileSystem = false; // A recognized filesystem here may span multiple drives.
 };
 
 // Reads mounted filesystems and a unified welcome-screen volume list.

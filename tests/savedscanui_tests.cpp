@@ -50,11 +50,13 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
@@ -1683,6 +1685,27 @@ QPushButton *buttonIn(const QLabel *heading, const QString &device) {
     return heading ? fileSystemButton(*heading->parentWidget(), device) : nullptr;
 }
 
+QToolButton *driveInfoButton(const QWidget &welcome, const QString &title) {
+    auto *heading = labelWith(welcome, title);
+    REQUIRE(heading);
+    auto *button = heading->parentWidget()->findChild<QToolButton *>();
+    REQUIRE(button);
+    CHECK(button->accessibleName().contains(title));
+    return button;
+}
+
+QTextEdit *openDriveInfo(QToolButton *button, Qt::Key key = Qt::Key_Return) {
+    button->setFocus();
+    QTest::keyClick(button, key);
+    auto *menu = QApplication::activePopupWidget();
+    REQUIRE(menu);
+    auto *view = menu->findChild<QTextEdit *>();
+    REQUIRE(view);
+    CHECK(view->isReadOnly());
+    CHECK(view->isVisible());
+    return view;
+}
+
 VolumeInfo measuredVolume() {
     constexpr uint64_t gb = 1ULL << 30;
     return {.devicePath = "/dev/test",
@@ -1987,10 +2010,18 @@ TEST_CASE("the welcome screen groups filesystems even if details are missing, an
     CHECK(buttonIn(labelWith(welcome, "Other File Systems"), "tank/data"));
     CHECK(buttonIn(labelWith(welcome, "Network Locations"), "server:/share"));
     CHECK_FALSE(buttonIn(labelWith(welcome, "Other File Systems"), "server:/share"));
-    CHECK_FALSE(labelWith(welcome, "No filesystem · 1.0 KB"));
+    auto *details = driveInfoButton(welcome, "No filesystem · 1.0 KB");
+    CHECK(labelWith(*details->parentWidget(), "No recognized filesystem"));
+    CHECK_FALSE(details->parentWidget()->findChild<QPushButton *>());
+    CHECK_FALSE(labelWith(welcome, "No file systems found"));
 
     for (auto &info : volumes)
         info.drivePath.clear();
+    welcome.populate(volumes, drives);
+    CHECK(buttonIn(labelWith(welcome, "Other File Systems"), "/dev/sda1"));
+    CHECK(buttonIn(labelWith(welcome, "Network Locations"), "server:/share"));
+    CHECK(welcome.findChildren<QToolButton *>().size() == 3);
+
     welcome.populate(volumes, {});
     for (const auto &info : volumes) {
         CAPTURE(info.devicePath);
@@ -1998,6 +2029,154 @@ TEST_CASE("the welcome screen groups filesystems even if details are missing, an
     }
     for (const char *heading : {"/dev/sda · 1.0 KB", "No size", "Other File Systems", "Network Locations"})
         CHECK_FALSE(labelWith(welcome, heading));
+    CHECK(welcome.findChildren<QToolButton *>().isEmpty());
+}
+
+TEST_CASE("the welcome screen keeps a drive with unknown contents and the quick actions when there are no targets") {
+    WelcomeWidget welcome;
+    welcome.show();
+    welcome.populate({}, {{.devicePath = "/dev/sda", .sizeBytes = 1024}});
+    QApplication::processEvents();
+    REQUIRE(labelWith(welcome, "No file systems found"));
+    REQUIRE(labelWith(welcome, "No recognized filesystem"));
+    CHECK_FALSE(labelWith(welcome, "Other File Systems"));
+    CHECK_FALSE(labelWith(welcome, "Network Locations"));
+    CHECK(welcome.findChildren<QPushButton *>().size() == 5);
+    auto *info = driveInfoButton(welcome, "/dev/sda · 1.0 KB");
+    auto *view = openDriveInfo(info);
+    const auto text = view->toPlainText();
+    CHECK(text.contains("/dev/sda"));
+    CHECK(text.contains("1.0 KB"));
+    for (const char *absent : {"Removable", "Transport", "Media type", "rotational", "Filesystems", "Empty"})
+        CHECK_FALSE(text.contains(absent));
+
+    welcome.populate({}, {});
+    CHECK_FALSE(QApplication::activePopupWidget());
+    CHECK_FALSE(labelWith(welcome, "No recognized filesystem"));
+    CHECK(labelWith(welcome, "No file systems found"));
+    CHECK(welcome.findChildren<QPushButton *>().size() == 5);
+}
+
+TEST_CASE("the welcome screen distinguishes identical drives and inspects their mounts without scanning") {
+    auto mounted = measuredVolume();
+    mounted.devicePath = "/dev/sda1";
+    mounted.drivePath = "/dev/sda";
+    mounted.mountPoint = "/a & <b>literal</b>\npath";
+    auto unmounted = mounted;
+    unmounted.devicePath = "/dev/sda2";
+    unmounted.mountPoint.clear();
+    unmounted.mounted = false;
+    auto other = mounted;
+    other.drivePath = "/dev/sdb";
+    other.devicePath = "/dev/sdb1";
+    other.mountPoint = "/other";
+    const DriveInfo first{.devicePath = "/dev/sda",
+                          .model = "Acme Twin",
+                          .sizeBytes = 1024,
+                          .vendor = "ACME",
+                          .transport = "sata",
+                          .rotational = true,
+                          .removable = false};
+    auto second = first;
+    second.devicePath = "/dev/sdb";
+    second.transport = "usb";
+    second.removable = true;
+
+    WelcomeWidget welcome;
+    welcome.resize(900, 260);
+    welcome.populate({mounted, unmounted, other}, {first, second});
+    int actions = 0;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, [&] { ++actions; });
+    QObject::connect(&welcome, &WelcomeWidget::mountAndScanRequested, [&] { ++actions; });
+    welcome.show();
+    QApplication::processEvents();
+    auto *a = driveInfoButton(welcome, "Acme Twin · /dev/sda · 1.0 KB · SATA · HDD");
+    auto *b = driveInfoButton(welcome, "Acme Twin · /dev/sdb · 1.0 KB · USB");
+    auto *scroll = welcome.findChild<QScrollArea *>()->verticalScrollBar();
+    a->setFocus();
+    QTest::keyClick(a, Qt::Key_Tab);
+    CHECK(welcome.focusWidget() == fileSystemButton(welcome, "/dev/sda1"));
+    QTest::keyClick(welcome.focusWidget(), Qt::Key_Tab);
+    CHECK(welcome.focusWidget() == fileSystemButton(welcome, "/dev/sda2"));
+    QTest::keyClick(welcome.focusWidget(), Qt::Key_Tab);
+    REQUIRE(b->hasFocus());
+    const int position = scroll->value();
+    REQUIRE(position > 0);
+    auto *view = openDriveInfo(b, Qt::Key_Space);
+    const auto usb = view->toPlainText();
+    CHECK(view->verticalScrollBar()->maximum() == 0);
+    CHECK(view->horizontalScrollBar()->maximum() == 0);
+    for (const char *part : {"Acme Twin", "USB", "Removable", "Yes", "/dev/sdb1", "/other"})
+        CHECK(usb.contains(part));
+    CHECK_FALSE(usb.contains("HDD"));
+    CHECK_FALSE(usb.contains("/dev/sda"));
+    QTest::keyClick(view, Qt::Key_Escape);
+    waitUntil([&] { return !QApplication::activePopupWidget() && b->hasFocus(); });
+    CHECK(scroll->value() == position);
+
+    view = openDriveInfo(a, Qt::Key_Enter);
+    const auto sata = view->toPlainText();
+    for (const char *part : {"Acme Twin",
+                             "SATA",
+                             "HDD",
+                             "1.0 KB",
+                             "Removable",
+                             "No",
+                             "/dev/sda1",
+                             "/a & <b>literal</b>\\npath",
+                             "/dev/sda2",
+                             "Not mounted"})
+        CHECK(sata.contains(part));
+    CHECK_FALSE(sata.contains("/dev/sdb"));
+    const auto beforeClick = scroll->value();
+    QTest::mouseClick(QApplication::activePopupWidget(), Qt::LeftButton, Qt::NoModifier, QPoint(-10, -10));
+    waitUntil([&] { return !QApplication::activePopupWidget() && a->hasFocus(); });
+    CHECK(scroll->value() == beforeClick);
+
+    openDriveInfo(a);
+    welcome.setBusy(true);
+    CHECK_FALSE(QApplication::activePopupWidget());
+    CHECK_FALSE(a->isEnabled());
+    CHECK_FALSE(b->isEnabled());
+    welcome.setBusy(false);
+    CHECK(a->isEnabled());
+    CHECK(b->isEnabled());
+    CHECK(actions == 0);
+}
+
+TEST_CASE("the welcome screen fits a drive heading and wraps a long mount path in its details") {
+    auto volume = measuredVolume();
+    volume.drivePath = "/dev/nvme0n1";
+    volume.mountPoint = "/files with  spaces/" + std::string(320, 'x');
+    const DriveInfo drive{.devicePath = volume.drivePath,
+                          .model = "Fast 1000",
+                          .sizeBytes = 1000204886016,
+                          .vendor = "Example",
+                          .transport = "nvme",
+                          .rotational = false,
+                          .removable = false};
+    WelcomeWidget welcome;
+    welcome.resize(1200, 800);
+    std::vector<VolumeInfo> volumes;
+    for (int partition = 1; partition <= 24; ++partition) {
+        volume.devicePath = drive.devicePath + "p" + std::to_string(partition);
+        volumes.push_back(volume);
+    }
+    welcome.populate(volumes, {drive});
+    welcome.show();
+    QApplication::processEvents();
+    const auto title = QStringLiteral("Example Fast 1000 · 931.5 GB · NVMe · SSD");
+    auto *button = driveInfoButton(welcome, title);
+    auto *heading = labelWith(welcome, title);
+    CHECK(heading->height() >= heading->heightForWidth(heading->width()));
+    auto *view = openDriveInfo(button);
+    CHECK(view->toPlainText().contains(QString::fromStdString(volume.mountPoint)));
+    CHECK(view->width() <= view->screen()->availableGeometry().width());
+    CHECK(view->horizontalScrollBar()->maximum() == 0);
+    REQUIRE(view->hasFocus());
+    QTest::keyClick(view, Qt::Key_PageDown);
+    CHECK(view->verticalScrollBar()->value() > 0);
+    QTest::keyClick(view, Qt::Key_Escape);
 }
 
 void OperationTest::fileSystemsBelowTheirDrive() {
@@ -2025,7 +2204,7 @@ void OperationTest::fileSystemsBelowTheirDrive() {
     MainWindow opened;
     opened.show();
     const WelcomeWidget &welcome = *opened.welcomeWidget_;
-    const auto checkDrive = [&](const QString &title) {
+    const auto checkDrive = [&](const QString &title, const QString &secondMount) {
         auto *heading = labelWith(welcome, title);
         REQUIRE(heading);
         CHECK(heading->textFormat() == Qt::PlainText);
@@ -2036,6 +2215,12 @@ void OperationTest::fileSystemsBelowTheirDrive() {
         CHECK(buttonIn(labelWith(welcome, "Other File Systems"), "/dev/zram9"));
         CHECK_FALSE(labelWith(welcome, "/dev/zram9 · 1.0 KB"));
         QTest::mouseClick(heading, Qt::LeftButton);
+        auto *view = openDriveInfo(driveInfoButton(welcome, title));
+        CHECK(view->toPlainText().contains(dir.filePath(secondMount)));
+        CHECK(view->toPlainText().contains(title.section(" · ", 0, 0)));
+        QTest::keyClick(view, Qt::Key_Escape);
+        CHECK_FALSE(QApplication::activePopupWidget());
+        CHECK(opened.isVisible());
         CHECK_FALSE(opened.operationActive());
     };
     const auto checkScan = [&](const QString &device, const QString &directory) {
@@ -2046,13 +2231,13 @@ void OperationTest::fileSystemsBelowTheirDrive() {
         waitUntil([&] { return !opened.operationActive(); });
         CHECK(opened.currentRoot_.valid());
     };
-    checkDrive("R&D <b>SSD</b> · 931.5 GB");
+    checkDrive("R&D <b>SSD</b> · 931.5 GB", "second");
     checkScan("/dev/fake1", "first");
 
     // Overview reads the drives and mount points again.
     writeLsblk("Replaced", "moved");
     opened.onOverview();
-    checkDrive("Replaced · 931.5 GB");
+    checkDrive("Replaced · 931.5 GB", "moved");
     CHECK_FALSE(labelWith(welcome, "R&D <b>SSD</b> · 931.5 GB"));
     checkScan("/dev/fake2", "moved");
     CHECK_FALSE(QFile::exists(mounted));
@@ -2077,7 +2262,7 @@ void OperationTest::fileSystemsBelowTheirDrive() {
         }
     };
     opened.onOverview();
-    checkDrive("Replaced · 931.5 GB");
+    checkDrive("Replaced · 931.5 GB", "moved");
     checkMounted();
 
     // Without hardware information they are listed alone.
@@ -2111,8 +2296,8 @@ struct FakeStorage {
 
     // Mounted unless `mountPoint` is empty.
     static QByteArray device(const QString &mountPoint = {}) {
-        return "PATH=\"/dev/fake2\" KNAME=\"fake2\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"" + QFile::encodeName(mountPoint)
-               + "\"\n";
+        return "PATH=\"/dev/fake2\" KNAME=\"fake2\" PKNAME=\"fake\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\""
+               + QFile::encodeName(mountPoint) + "\"\n";
     }
 
     void onMount(const QByteArray &devices, const QByteArray &end) const {
@@ -2131,10 +2316,70 @@ QPushButton *buttonWithText(const QWidget &parent, const QString &text) {
 
 } // namespace
 
+TEST_CASE("the welcome screen points both drives of a shared Btrfs filesystem to Other File Systems") {
+    QTemporaryDir tools;
+    REQUIRE(tools.isValid());
+    const FakeStorage storage(
+        tools,
+        "PATH=\"/dev/fakeA1\" PKNAME=\"fakeA\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\" MOUNTPOINTS=\"/data\"\n"
+        "PATH=\"/dev/fakeA\" KNAME=\"fakeA\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/fakeB\" KNAME=\"fakeB\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
+        "PATH=\"/dev/fakeC\" KNAME=\"fakeC\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n");
+    FileSystems fs;
+    fs.refresh();
+    WelcomeWidget welcome;
+    welcome.populate(fs.volumes(), fs.drives());
+    for (const char *name : {"/dev/fakeA", "/dev/fakeB"}) {
+        CAPTURE(name);
+        const auto *section = driveInfoButton(welcome, name)->parentWidget();
+        CHECK(labelWith(*section, "Filesystem listed under Other File Systems"));
+        CHECK_FALSE(labelWith(*section, "No recognized filesystem"));
+        CHECK_FALSE(section->findChild<QPushButton *>());
+    }
+    CHECK(labelWith(*driveInfoButton(welcome, "/dev/fakeC")->parentWidget(), "No recognized filesystem"));
+    auto *entry = buttonIn(labelWith(welcome, "Other File Systems"), "/dev/fakeA1");
+    REQUIRE(entry);
+    QStringList scans;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, [&](const QString &path) { scans << path; });
+    entry->click();
+    CHECK(scans == QStringList{"/data"});
+}
+
+TEST_CASE("welcome discovery retries with the old columns only when lsblk fails") {
+    QTemporaryDir tools;
+    REQUIRE(tools.isValid());
+    const FakeStorage storage(tools, "PATH=\"/dev/fake\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"Backup\"\n");
+    bool retry = false;
+    QByteArray onExtended;
+    SUBCASE("a successful result with missing attributes") {}
+    SUBCASE("an unsupported column") {
+        retry = true;
+        onExtended = "echo 'PATH=\"/dev/discard\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"'; exit 1";
+    }
+    writeScript(tools.filePath("lsblk"),
+                "echo \"$*\" >> " + storage.quoted("args") + "\n"
+                "case \"$*\" in *VENDOR*TRAN*ROTA*) " + onExtended + " ;; esac\n"
+                "PATH=/usr/bin:/bin\ncat " + storage.quoted("devices"));
+    FileSystems fs;
+    fs.refresh();
+    const auto args = readFile(tools.filePath("args")).trimmed().split('\n');
+    REQUIRE(args.size() == (retry ? 2 : 1));
+    CHECK(args.first().contains("VENDOR,TRAN,ROTA"));
+    if (retry) CHECK(args.first() == args.last() + ",VENDOR,TRAN,ROTA");
+    REQUIRE(fs.drives().size() == 1);
+    CHECK(fs.drives().front().devicePath == "/dev/fake");
+    CHECK(fs.drives().front().model == "Backup");
+    CHECK_FALSE(fs.drives().front().rotational.has_value());
+}
+
 void OperationTest::mountStartsOneScan() {
     const QString mountPoint = dir.filePath("dir");
-    const FakeStorage storage(tools, FakeStorage::device());
-    storage.onMount(FakeStorage::device(mountPoint), "exit 0");
+    const auto devices = [](const QString &point) {
+        return "PATH=\"/dev/fake\" KNAME=\"fake\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:usb\" MODEL=\"Disk\" TRAN=\"usb\"\n"
+               + FakeStorage::device(point);
+    };
+    const FakeStorage storage(tools, devices({}));
+    storage.onMount(devices(mountPoint), "exit 0");
     AppSettings settings;
     clearRecentDirectories(settings);
     window.onOverview();
@@ -2152,6 +2397,7 @@ void OperationTest::mountStartsOneScan() {
     CHECK_FALSE(window.toolbar_->isEnabled());
     for (const auto *button : welcome.findChildren<QPushButton *>())
         CHECK_FALSE(button->isEnabled());
+    CHECK_FALSE(driveInfoButton(welcome, "Disk · USB")->isEnabled());
 
     finishOperation();
     CHECK(readFile(tools.filePath("calls")) == "mount -b /dev/fake2\n");
@@ -2164,6 +2410,12 @@ void OperationTest::mountStartsOneScan() {
     CHECK_FALSE(status->isVisible());
     CHECK_FALSE(window.findChild<QMessageBox *>());
     CHECK(recentDirectories(settings) == QStringList{mountPoint});
+    window.onOverview();
+    auto *view = openDriveInfo(driveInfoButton(welcome, "Disk · USB"));
+    CHECK(view->toPlainText().contains(mountPoint));
+    CHECK_FALSE(view->toPlainText().contains("Not mounted"));
+    QTest::keyClick(view, Qt::Key_Escape);
+    CHECK(readFile(tools.filePath("calls")) == "mount -b /dev/fake2\n");
 }
 
 void OperationTest::failedMountReturnsToEntry() {

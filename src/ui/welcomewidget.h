@@ -2,7 +2,6 @@
 
 #include <QWidget>
 
-#include <functional>
 #include <vector>
 
 class QLabel;
@@ -38,10 +37,10 @@ signals:
     void openSavedScanRequested();
 
 private:
-    // Adds the volumes that belong to one section below its title. Adds nothing if there are none.
     void addFileSystemSection(const QString &title,
-                              const std::vector<VolumeInfo> &volumes,
-                              const std::function<bool(const VolumeInfo &)> &belongs);
+                              const std::vector<const VolumeInfo *> &volumes,
+                              const QString &driveDetails = {},
+                              bool hasUnassignedFileSystem = false);
     void openRecentDirectory(const QString &path);
     void showRecentDirectoryMenu(const QString &path, const QPoint &globalPos);
     void refreshAfterRemoval();

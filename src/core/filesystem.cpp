@@ -106,6 +106,12 @@ std::optional<uint64_t> parseNumber(std::string_view text) {
     return value;
 }
 
+std::optional<bool> parseFlag(std::string_view text) {
+    if (text == "0") return false;
+    if (text == "1") return true;
+    return std::nullopt;
+}
+
 std::string trimmed(const std::string &text) {
     constexpr auto kSpace = " \t\n\r\f\v";
     const auto start = text.find_first_not_of(kSpace);
@@ -297,18 +303,21 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
 
 // Empty when lsblk is missing or fails.
 std::string runLsblk() {
-    constexpr auto kCommand =
+    const std::string command =
         "lsblk -P -b -o PATH,KNAME,PKNAME,TYPE,SUBSYSTEMS,FSTYPE,LABEL,UUID,MOUNTPOINTS,SIZE,RM,HOTPLUG,RO,MODEL";
-    // NOLINTNEXTLINE(bugprone-command-processor): fixed command string, no user input.
-    FILE *pipe = popen(kCommand, "r");
-    if (!pipe) return {};
+    // A single unsupported column makes lsblk reject the whole request.
+    for (const auto &query : {command + ",VENDOR,TRAN,ROTA", command}) {
+        // NOLINTNEXTLINE(bugprone-command-processor): fixed command strings, no user input.
+        FILE *pipe = popen(query.c_str(), "r");
+        if (!pipe) return {};
 
-    std::string output;
-    std::array<char, 4096> chunk{};
-    while (const size_t size = fread(chunk.data(), 1, chunk.size(), pipe))
-        output.append(chunk.data(), size);
-    if (pclose(pipe) != 0) return {};
-    return output;
+        std::string output;
+        std::array<char, 4096> chunk{};
+        while (const size_t size = fread(chunk.data(), 1, chunk.size(), pipe))
+            output.append(chunk.data(), size);
+        if (pclose(pipe) == 0) return output;
+    }
+    return {};
 }
 
 } // namespace
@@ -331,6 +340,12 @@ MountInfo mountdetail::findMount(std::istream &fdInfo, std::istream &mounts) {
 }
 
 namespace {
+
+// lsblk reports the two boot areas of an eMMC chip as disks.
+bool isMmcBootArea(std::string_view name) {
+    if (name.starts_with("/dev/")) name.remove_prefix(5);
+    return name.starts_with("mmcblk") && (name.ends_with("boot0") || name.ends_with("boot1"));
+}
 
 // Adds the physical drives and recognized filesystems from `lsblk -P` output. Returns the devices, as the mount table
 // names them, that these filesystems cover.
@@ -356,9 +371,24 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
 
         const uint64_t sizeBytes = parseNumber(fields["SIZE"]).value_or(0);
         // zram, nbd and ZFS volumes are disks to lsblk too, but no bus or driver follows "block" in their chain.
-        const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos;
-        if (physical && !kernelName.empty() && diskPaths.emplace(kernelName, devicePath).second)
-            drives.push_back({devicePath, trimmed(fields["MODEL"]), sizeBytes}); // sysfs pads model names
+        const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos
+                              && !isMmcBootArea(kernelName.empty() ? devicePath : kernelName);
+        if (physical) {
+            if (!kernelName.empty()) {
+                const auto [it, added] = diskPaths.emplace(kernelName, devicePath);
+                if (!added && it->second != devicePath) it->second.clear(); // ambiguous partition parent
+            }
+            // A whole disk is identifiable by path even without a kernel name. Repeated rows can fill gaps.
+            auto it = std::ranges::find(drives, devicePath, &DriveInfo::devicePath);
+            auto &drive = it == drives.end() ? drives.emplace_back() : *it;
+            drive.devicePath = devicePath;
+            if (drive.model.empty()) drive.model = trimmed(fields["MODEL"]);
+            if (!drive.sizeBytes) drive.sizeBytes = sizeBytes;
+            if (drive.vendor.empty()) drive.vendor = trimmed(fields["VENDOR"]);
+            if (drive.transport.empty()) drive.transport = trimmed(fields["TRAN"]);
+            if (!drive.rotational) drive.rotational = parseFlag(fields["ROTA"]);
+            if (!drive.removable) drive.removable = parseFlag(fields["RM"]);
+        }
 
         const auto mountPoints = splitMountPoints(fields["MOUNTPOINTS"]);
         const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath, mountPoints);
@@ -378,8 +408,8 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
         volume.removable = fields["RM"] == "1";
         volume.hotplug = fields["HOTPLUG"] == "1";
         volume.readOnly = fields["RO"] == "1";
-        // The kernel name for now. It becomes a path below, when every drive is known.
-        if (type == "disk") volume.drivePath = kernelName;
+        if (physical) volume.drivePath = devicePath;
+        // Resolve partition parents below, when every drive is known.
         if (type == "part") volume.drivePath = fields["PKNAME"];
 
         for (const std::string &mountPoint : mountPoints) {
@@ -409,10 +439,17 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
 
     for (size_t i = firstVolume; i < volumes.size(); ++i) {
         VolumeInfo &volume = volumes[i];
-        const auto disk = diskPaths.find(volume.drivePath);
-        // Without a UUID there may be other members.
-        const bool maybeShared = volume.fsType == "btrfs" && (volume.uuid.empty() || btrfsMembers[volume.uuid] > 1);
-        volume.drivePath = disk == diskPaths.end() || maybeShared ? std::string{} : disk->second;
+        if (volume.drivePath != volume.devicePath) {
+            const auto disk = diskPaths.find(volume.drivePath);
+            volume.drivePath = disk == diskPaths.end() ? std::string{} : disk->second;
+        }
+        // A Btrfs member identifies its drive even when we cannot assign the whole filesystem to it.
+        // Without a UUID we cannot rule out other members.
+        if (volume.fsType == "btrfs" && (volume.uuid.empty() || btrfsMembers[volume.uuid] > 1)) {
+            const auto drive = std::ranges::find(drives, volume.drivePath, &DriveInfo::devicePath);
+            if (drive != drives.end()) drive->hasUnassignedFileSystem = true;
+            volume.drivePath.clear();
+        }
     }
     return covered;
 }

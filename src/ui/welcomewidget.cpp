@@ -5,6 +5,7 @@
 #include "iconutil.h"
 #include "recentdirectories.h"
 
+#include <QAbstractButton>
 #include <QAccessible>
 #include <QCoreApplication>
 #include <QDir>
@@ -21,18 +22,23 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QStyleOptionButton>
 #include <QStylePainter>
+#include <QTextDocument>
+#include <QTextEdit>
 #include <QTextLayout>
 #include <QTextOption>
+#include <QToolButton>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 
 #include <algorithm>
-#include <functional>
-#include <memory>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 
 namespace ldirstat {
 
@@ -84,10 +90,141 @@ QString volumeTitle(const VolumeInfo &volume) {
     return fsType;
 }
 
-QString driveTitle(const DriveInfo &drive) {
-    const QString name = QString::fromStdString(drive.model.empty() ? drive.devicePath : drive.model);
-    return drive.sizeBytes > 0 ? QStringLiteral("%1 · %2").arg(name, formatCapacity(drive.sizeBytes)) : name;
+struct DriveText {
+    QString title;
+    QString details;
+};
+
+DriveText describeDrive(const DriveInfo &drive, bool repeatedModel, const std::vector<const VolumeInfo *> &volumes) {
+    using Widget = WelcomeWidget;
+    const auto text = [](const std::string &value) {
+        return singleLinePath(QString::fromStdString(value));
+    };
+    const auto device = text(drive.devicePath);
+    const auto vendor = text(drive.vendor);
+    auto transport = text(drive.transport).toUpper();
+    if (transport == "NVME") transport = QStringLiteral("NVMe");
+    QString name = text(drive.model);
+    // Some devices report the bus as the vendor.
+    if (!vendor.isEmpty() && vendor != "ATA" && vendor != "USB" && vendor.compare(transport, Qt::CaseInsensitive) != 0
+        && !name.startsWith(vendor, Qt::CaseInsensitive))
+        name = name.isEmpty() ? vendor : vendor + ' ' + name;
+
+    QStringList title;
+    if (drive.model.empty()) title << device;
+    if (!name.isEmpty()) title << name;
+    if (repeatedModel && !drive.model.empty()) title << device;
+    const auto capacity = drive.sizeBytes ? formatCapacity(drive.sizeBytes) : QString{};
+    QString media;
+    // USB bridges and flash drives can report either rotation flag.
+    if (drive.rotational && (transport == "SATA" || transport == "SAS" || transport == "ATA"))
+        media = *drive.rotational ? QStringLiteral("HDD") : QStringLiteral("SSD");
+    else if (transport == "NVMe" && drive.rotational == false)
+        media = QStringLiteral("SSD");
+    if (!capacity.isEmpty()) title << capacity;
+    if (!transport.isEmpty()) title << transport;
+    if (!media.isEmpty()) title << media;
+
+    QString details = QStringLiteral("<style>td, b { white-space: pre-wrap; }</style><b>%1</b><table cellspacing='4'>")
+                          .arg((name.isEmpty() ? Widget::tr("Drive information") : name).toHtmlEscaped());
+    const auto row = [&details](const QString &key, const QString &value) {
+        if (!value.isEmpty())
+            details += QStringLiteral("<tr><td style='padding-right: 12px'>%1</td><td>%2</td></tr>")
+                           .arg(key.toHtmlEscaped(), value.toHtmlEscaped());
+    };
+    const auto yesNo = [](bool value) {
+        return value ? Widget::tr("Yes") : Widget::tr("No");
+    };
+    row(Widget::tr("Capacity"), capacity);
+    row(Widget::tr("Transport"), transport);
+    row(Widget::tr("Media type"), media);
+    if (media.isEmpty() && drive.rotational) row(Widget::tr("Reported as rotational"), yesNo(*drive.rotational));
+    row(Widget::tr("Device"), device);
+    if (drive.removable) row(Widget::tr("Removable"), yesNo(*drive.removable));
+    details += "</table>";
+    if (!volumes.empty()) {
+        details += QStringLiteral("<p><b>%1</b></p><table cellspacing='4'>").arg(Widget::tr("Filesystems").toHtmlEscaped());
+        for (const auto *volume : volumes)
+            row(text(volume->devicePath), volume->mounted ? text(volume->mountPoint) : Widget::tr("Not mounted"));
+        details += "</table>";
+    }
+    return {title.join(QStringLiteral(" · ")), details};
 }
+
+// A wrapping QLabel normally asks for a narrow column even when the whole title fits on one line.
+class StorageHeading final : public QLabel {
+public:
+    explicit StorageHeading(const QString &title)
+        : QLabel(title) {
+        setTextFormat(Qt::PlainText);
+        setAlignment(Qt::AlignCenter);
+        setWordWrap(true);
+        QFont headingFont = font();
+        headingFont.setPointSize(11);
+        setFont(headingFont);
+    }
+
+    QSize sizeHint() const override { return fontMetrics().size(Qt::TextSingleLine, text()); }
+};
+
+QTextEdit *driveDetailsView(QMenu *menu, const QString &details, const QSize &limit) {
+    auto *view = new QTextEdit(menu);
+    view->setReadOnly(true);
+    view->setFrameShape(QFrame::NoFrame);
+    // Measure before attaching the document. Otherwise the editor's initial viewport constrains the table.
+    auto *document = new QTextDocument(view);
+    document->setDefaultFont(view->font());
+    document->setDocumentMargin(10);
+    document->setHtml(details);
+    document->setTextWidth(limit.width());
+    // Leave room around both columns, even while the editor is laying out its scroll bars.
+    const int width = std::min(limit.width(), qCeil(document->idealWidth()) + 2 * view->fontMetrics().height());
+    document->setTextWidth(width);
+    const int height = qCeil(document->size().height());
+    const int extra = height > limit.height() ? view->verticalScrollBar()->sizeHint().width() : 0;
+    view->setFixedSize(width + extra, std::min(height, limit.height()));
+    view->setDocument(document);
+    return view;
+}
+
+class DriveInfoButton final : public QToolButton {
+public:
+    DriveInfoButton(const QString &title, const QString &details, QScrollArea *area) {
+        setIcon(themedIcon(this, QStringLiteral("dialog-information-symbolic"), QStyle::SP_MessageBoxInformation));
+        setAutoRaise(true);
+        setFocusPolicy(Qt::StrongFocus);
+        setAccessibleName(WelcomeWidget::tr("Drive information for %1").arg(title));
+        setToolTip(WelcomeWidget::tr("Drive information"));
+        connect(this, &QToolButton::clicked, this, [this, details, area] {
+            auto *menu = new QMenu(this);
+            menu->setAttribute(Qt::WA_DeleteOnClose);
+            auto *content = new QWidgetAction(menu);
+            auto *view = driveDetailsView(menu, details, screen()->availableGeometry().size() * 0.8);
+            view->setAccessibleName(accessibleName());
+            content->setDefaultWidget(view);
+            menu->addAction(content);
+            auto *scroll = area->verticalScrollBar();
+            connect(menu, &QMenu::aboutToHide, this, [this, menu, scroll, position = scroll->value()] {
+                // Dismissing over a filesystem must not also activate it.
+                menu->setAttribute(Qt::WA_NoMouseReplay);
+                if (!isEnabled() || !isVisible()) return;
+                setFocus(Qt::PopupFocusReason);
+                scroll->setValue(position);
+            });
+            menu->popup(mapToGlobal(QPoint(width() - menu->sizeHint().width(), height())));
+            view->setFocus(Qt::PopupFocusReason);
+        });
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+            if (!event->isAutoRepeat()) click();
+            return;
+        }
+        QToolButton::keyPressEvent(event);
+    }
+};
 
 QIcon volumeIcon(const QWidget *widget, const VolumeInfo &volume) {
     if (volume.kind == FileSystemType::Network)
@@ -380,42 +517,64 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::vector<DriveInfo> &drives) {
     clearLayout(fsLayout_);
 
-    const bool grouped =
-        std::any_of(volumes.begin(), volumes.end(), [](const VolumeInfo &volume) { return !volume.drivePath.empty(); });
-    if (grouped) {
-        for (const auto &drive : drives) {
-            addFileSystemSection(driveTitle(drive), volumes, [&drive](const VolumeInfo &volume) {
-                return volume.drivePath == drive.devicePath;
-            });
+    // The popup and the scan buttons must describe the same set of volumes.
+    using Volumes = std::vector<const VolumeInfo *>;
+    std::unordered_map<std::string_view, Volumes> byDrive;
+    for (const auto &drive : drives)
+        byDrive.try_emplace(drive.devicePath);
+    Volumes other, network;
+    bool hasTargets = false;
+    for (const auto &volume : volumes) {
+        if (volume.kind != FileSystemType::Real && volume.kind != FileSystemType::Network) continue;
+        hasTargets = true;
+        if (drives.empty()) {
+            other.push_back(&volume);
+        } else if (volume.kind == FileSystemType::Network) {
+            network.push_back(&volume);
+        } else if (auto it = byDrive.find(volume.drivePath); it != byDrive.end()) {
+            it->second.push_back(&volume);
+        } else {
+            other.push_back(&volume);
         }
-        addFileSystemSection(tr("Other File Systems"), volumes, [](const VolumeInfo &volume) {
-            return volume.drivePath.empty() && volume.kind != FileSystemType::Network;
-        });
-        addFileSystemSection(tr("Network Locations"), volumes, [](const VolumeInfo &volume) {
-            return volume.kind == FileSystemType::Network;
-        });
-    } else {
-        addFileSystemSection({}, volumes, [](const VolumeInfo &) { return true; });
+    }
+
+    for (const auto &drive : drives) {
+        const auto &entries = byDrive.at(drive.devicePath);
+        const bool repeated = std::ranges::count(drives, drive.model, &DriveInfo::model) > 1;
+        const auto text = describeDrive(drive, repeated, entries);
+        addFileSystemSection(text.title, entries, text.details, drive.hasUnassignedFileSystem);
+    }
+    if (!other.empty()) addFileSystemSection(drives.empty() ? QString{} : tr("Other File Systems"), other);
+    if (!network.empty()) addFileSystemSection(tr("Network Locations"), network);
+    if (!hasTargets) {
+        fsLayout_->addWidget(new QLabel(tr("No file systems found")), 0, Qt::AlignHCenter);
     }
 
     setBusy(busy_, busyStatus_);
 }
 
 void WelcomeWidget::addFileSystemSection(const QString &title,
-                                         const std::vector<VolumeInfo> &volumes,
-                                         const std::function<bool(const VolumeInfo &)> &belongs) {
-    auto section = std::make_unique<QWidget>();
+                                         const std::vector<const VolumeInfo *> &volumes,
+                                         const QString &driveDetails,
+                                         bool hasUnassignedFileSystem) {
+    auto *section = new QWidget();
+    fsLayout_->addWidget(section);
     section->setAccessibleName(title);
-    auto *sectionLayout = new QVBoxLayout(section.get());
+    auto *sectionLayout = new QVBoxLayout(section);
     sectionLayout->setContentsMargins(0, 0, 0, 0);
     if (!title.isEmpty()) {
-        auto *heading = new QLabel(title);
-        heading->setTextFormat(Qt::PlainText); // a drive reports its own model name
-        heading->setAlignment(Qt::AlignCenter);
-        QFont headingFont = heading->font();
-        headingFont.setPointSize(11);
-        heading->setFont(headingFont);
-        sectionLayout->addWidget(heading);
+        auto *header = new QHBoxLayout();
+        header->addStretch();
+        header->addWidget(new StorageHeading(title));
+        if (!driveDetails.isEmpty()) header->addWidget(new DriveInfoButton(title, driveDetails, scrollArea_));
+        header->addStretch();
+        sectionLayout->addLayout(header);
+    }
+    if (volumes.empty()) {
+        const auto message =
+            hasUnassignedFileSystem ? tr("Filesystem listed under Other File Systems") : tr("No recognized filesystem");
+        sectionLayout->addWidget(new QLabel(message), 0, Qt::AlignHCenter);
+        return;
     }
     auto *grid = new QGridLayout();
     // Center with stretches so the grid measures wrapped text at its actual width.
@@ -431,31 +590,24 @@ void WelcomeWidget::addFileSystemSection(const QString &title,
     QFont fsFont = font();
     fsFont.setPointSize(10);
 
-    for (const auto &volume : volumes) {
-        if (volume.kind != FileSystemType::Real && volume.kind != FileSystemType::Network) {
-            continue;
-        }
-        if (!belongs(volume)) continue;
-
-        auto *btn = new FileSystemButton(volume);
+    for (const auto *volume : volumes) {
+        auto *btn = new FileSystemButton(*volume);
         btn->setFont(fsFont);
         connect(btn, &QPushButton::clicked, this, [this, btn] {
             initiator_ = {.device = btn->device(), .mountPoint = btn->mountPoint()};
         });
 
-        if (volume.mounted) {
-            const QString mountPoint = QString::fromStdString(volume.mountPoint);
+        if (volume->mounted) {
+            const QString mountPoint = QString::fromStdString(volume->mountPoint);
             connect(btn, &QPushButton::clicked, this, [this, mountPoint]() { emit scanRequested(mountPoint); });
         } else {
-            const QString devicePath = QString::fromStdString(volume.devicePath);
+            const QString devicePath = QString::fromStdString(volume->devicePath);
             connect(btn, &QPushButton::clicked, this, [this, devicePath]() { emit mountAndScanRequested(devicePath); });
         }
 
         grid->addWidget(btn, idx / kColumnCount, idx % kColumnCount);
         ++idx;
     }
-
-    if (idx > 0) fsLayout_->addWidget(section.release());
 }
 
 void WelcomeWidget::refreshRecentDirectories() {
@@ -588,9 +740,12 @@ void WelcomeWidget::setBusy(bool busy, const QString &status) {
     }
 #endif
 
-    if (busy_) recentsButton_->menu()->close();
-    for (auto *button : findChildren<QPushButton *>())
+    for (auto *button : findChildren<QAbstractButton *>())
         button->setEnabled(!busy_);
+    if (busy_) {
+        for (auto *menu : findChildren<QMenu *>())
+            menu->close();
+    }
     if (recentsButton_->menu()->isEmpty()) recentsButton_->setEnabled(false);
     if (!savedScanButton_->toolTip().isEmpty()) savedScanButton_->setEnabled(false);
 }

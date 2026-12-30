@@ -295,6 +295,65 @@ TEST_CASE("filesystems on a disk and its partitions are linked to that drive") {
     CHECK(home.sizeBytes == 2000);
 }
 
+TEST_CASE("drive attributes come from the physical disk even when no filesystem is recognized") {
+    const Lsblk result(
+        "PATH=\"/dev/nvme0n1\" KNAME=\"nvme0n1\" TYPE=\"disk\" SUBSYSTEMS=\"block:nvme:pci\" "
+        "VENDOR=\"  Example   \" MODEL=\"Fast\\x20Drive   \" SIZE=\"1000204886016\" TRAN=\"nvme\" ROTA=\"0\" RM=\"0\"\n"
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" "
+        "VENDOR=\"Example\" MODEL=\"Backup\" SIZE=\"2048\" TRAN=\"sata\" ROTA=\"1\" RM=\"0\"\n"
+        "PATH=\"/dev/sdb\" KNAME=\"sdb\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:usb:pci\" "
+        "VENDOR=\"Other\" MODEL=\"Backup\" SIZE=\"1024\" TRAN=\" usb \" ROTA=\"0\" RM=\"1\"\n"
+        "PATH=\"/dev/sdb1\" PKNAME=\"sdb\" TYPE=\"part\" FSTYPE=\"ext4\" RM=\"0\" ROTA=\"1\"\n");
+    REQUIRE(result.drives.size() == 3);
+    const auto &nvme = result.drives[0];
+    CHECK(nvme.devicePath == "/dev/nvme0n1");
+    CHECK(nvme.vendor == "Example");
+    CHECK(nvme.model == "Fast Drive");
+    CHECK(nvme.sizeBytes == 1000204886016);
+    CHECK(nvme.transport == "nvme");
+    CHECK(nvme.rotational == false);
+    CHECK(nvme.removable == false);
+    const auto &sata = result.drives[1];
+    CHECK(sata.transport == "sata");
+    CHECK(sata.rotational == true);
+    CHECK(sata.removable == false);
+    const auto &usb = result.drives[2];
+    CHECK(usb.devicePath == "/dev/sdb");
+    CHECK(usb.model == sata.model);
+    CHECK(usb.transport == "usb");
+    CHECK(usb.rotational == false);
+    CHECK(usb.removable == true);
+    REQUIRE(result.volumes.size() == 1);
+    CHECK(result.volumes.front().drivePath == "/dev/sdb");
+    CHECK_FALSE(result.volumes.front().removable);
+}
+
+TEST_CASE("sparse and repeated drive rows keep known attributes and leave missing flags unknown") {
+    const Lsblk result(
+        "PATH=\"/dev/sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" SIZE=\"1024\" FSTYPE=\"ext4\" "
+        "VENDOR=\"  \" RM=\"yes\" ROTA=\"2\" HOTPLUG=\"1\"\n"
+        "PATH=\"/dev/sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"xfs\"\n"
+        "PATH=\"/dev/sdb\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"B\" RM=\"0\" ROTA=\"\"\n"
+        "PATH=\"/dev/sdb\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" KNAME=\"sdb\" TRAN=\"sata\" SIZE=\"2048\"\n");
+    REQUIRE(result.drives.size() == 2);
+    const auto &sparse = result.drives.front();
+    CHECK(sparse.devicePath == "/dev/sda");
+    CHECK(sparse.sizeBytes == 1024);
+    CHECK(sparse.model.empty());
+    CHECK(sparse.vendor.empty());
+    CHECK(sparse.transport.empty());
+    CHECK_FALSE(sparse.removable.has_value());
+    CHECK_FALSE(sparse.rotational.has_value());
+    CHECK(result.volume("/dev/sda").drivePath == "/dev/sda");
+    CHECK(result.volume("/dev/sda1").drivePath.empty());
+    const auto &repeated = result.drives.back();
+    CHECK(repeated.model == "B");
+    CHECK(repeated.transport == "sata");
+    CHECK(repeated.sizeBytes == 2048);
+    CHECK(repeated.removable == false);
+    CHECK_FALSE(repeated.rotational.has_value());
+}
+
 TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
     const Lsblk result(
         "PATH=\"/dev/sda\" KNAME=\"sda\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"exfat\" SIZE=\"64\" "
@@ -338,6 +397,25 @@ TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
         CHECK(result.volume(path).drivePath.empty());
     }
     CHECK(result.volumes.size() == unlinked.size() + 2);
+}
+
+TEST_CASE("a Btrfs member identifies its drive without claiming exclusive ownership") {
+    const Lsblk result(
+        "PATH=\"/dev/sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\" MOUNTPOINTS=\"/data\"\n"
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/sdb\" KNAME=\"sdb\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
+        "PATH=\"/dev/sdc\" KNAME=\"sdc\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"btrfs\" UUID=\"\"\n"
+        "PATH=\"/dev/sdd\" KNAME=\"sdd\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"btrfs\" UUID=\"single\"\n");
+    REQUIRE(result.drives.size() == 4);
+    CHECK(result.drives[0].hasUnassignedFileSystem);
+    CHECK(result.drives[1].hasUnassignedFileSystem);
+    CHECK(result.drives[2].hasUnassignedFileSystem);
+    CHECK_FALSE(result.drives[3].hasUnassignedFileSystem);
+    CHECK(result.volume("/dev/sda1").mountPoint == "/data");
+    CHECK(result.volume("/dev/sda1").drivePath.empty());
+    CHECK(result.volume("/dev/sdb").drivePath.empty());
+    CHECK(result.volume("/dev/sdc").drivePath.empty());
+    CHECK(result.volume("/dev/sdd").drivePath == "/dev/sdd");
 }
 
 TEST_CASE("mounted filesystems that lsblk misses stay next to the ones it reports") {
@@ -424,6 +502,18 @@ TEST_CASE("a device with several mounts or names is listed once") {
     CHECK(result.volumes[0].mountPoint == "/data");
     CHECK(result.volumes[0].totalBytes == 1000);
     CHECK(result.volumes[0].availBytes == 400);
+}
+
+TEST_CASE("eMMC boot areas belong to the same chip as the main disk") {
+    const Lsblk result(
+        "PATH=\"/dev/mmcblk0\" KNAME=\"mmcblk0\" TYPE=\"disk\" SUBSYSTEMS=\"block:mmc:platform\" SIZE=\"32000000000\"\n"
+        "PATH=\"/dev/mmcblk0p1\" KNAME=\"mmcblk0p1\" PKNAME=\"mmcblk0\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/\"\n"
+        "PATH=\"/dev/mmcblk0boot0\" KNAME=\"mmcblk0boot0\" TYPE=\"disk\" SUBSYSTEMS=\"block:mmc:platform\" SIZE=\"4194304\"\n"
+        "PATH=\"/dev/mmcblk0boot1\" KNAME=\"mmcblk0boot1\" TYPE=\"disk\" SUBSYSTEMS=\"block:mmc:platform\" SIZE=\"4194304\"\n");
+    REQUIRE(result.drives.size() == 1);
+    CHECK(result.drives.front().devicePath == "/dev/mmcblk0");
+    REQUIRE(result.volumes.size() == 1);
+    CHECK(result.volume("/dev/mmcblk0p1").drivePath == "/dev/mmcblk0");
 }
 
 TEST_CASE("virtual disks are not drives but keep their filesystems") {

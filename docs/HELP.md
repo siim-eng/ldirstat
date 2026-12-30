@@ -18,7 +18,13 @@ Right-click a path or highlight it and press **Shift+F10** to remove it or clear
 
 The list is saved in `~/.config/LDirStat/LDirStat.conf`.
 
-Below that is a list of available filesystems and devices. Filesystems on ordinary disks and partitions appear under their drive, with its model and capacity when known. The rest are under **Other File Systems** or **Network Locations**. If no drive can be matched, the list has no headings. Headings only describe the storage and never start a scan.
+Below the quick actions, filesystems appear under their drive when LDirStat can identify the connection. If two drives have the same model, their headings include device paths such as `/dev/sda` and `/dev/sdb` to tell them apart.
+
+Select the information button beside a drive to see its hardware details and where each filesystem is mounted. You can also use **Tab** to focus the button and **Enter** or **Space** to open it. Press **Esc** or click outside to close the details. Inspecting a drive never starts a scan or mounts a filesystem.
+
+**No recognized filesystem** means LDirStat could not identify a filesystem to scan on that drive. The drive may still contain data.
+
+Look under **Other File Systems** for local filesystems that LDirStat could not match to a single drive, including Btrfs filesystems that may span several drives. Network shares appear under **Network Locations**. If no drives can be identified, the filesystems appear in a single list.
 
 - Click a mounted filesystem to scan it
 - Click an unmounted device, marked **Mount and Scan**, to mount it and then start scanning
