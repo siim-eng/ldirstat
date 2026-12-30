@@ -5,7 +5,9 @@
 #include "iconutil.h"
 #include "recentdirectories.h"
 
+#include <QAccessible>
 #include <QContextMenuEvent>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QFont>
@@ -220,18 +222,19 @@ int wrapText(QTextLayout &text,
 class FileSystemButton final : public QPushButton {
 public:
     explicit FileSystemButton(const VolumeInfo &volume)
-        : capacity_(volumeCapacity(volume)) {
-        const auto device = QString::fromStdString(volume.devicePath);
-        const auto mount = QString::fromStdString(volume.mountPoint);
-        QString state = volume.mounted ? mount : WelcomeWidget::tr("Not mounted");
+        : device_(QString::fromStdString(volume.devicePath)),
+          mountPoint_(QString::fromStdString(volume.mountPoint)),
+          capacity_(volumeCapacity(volume)) {
+        QString state = volume.mounted ? mountPoint_ : WelcomeWidget::tr("Not mounted");
         if (!volume.mounted && volume.readOnly) state += WelcomeWidget::tr(" (read-only)");
         const auto title = volumeTitle(volume);
-        details_ = QStringLiteral("%1\n%2\n%3").arg(title, device, state);
-        setText(escapeMnemonics(details_ + '\n' + capacity_.text));
-        setAccessibleName(title + ' ' + device);
+        details_ = QStringLiteral("%1\n%2\n%3").arg(title, device_, state);
+        setAccessibleName(title + ' ' + device_);
         setAccessibleDescription(volume.mounted
-                                     ? WelcomeWidget::tr("Scan %1. %2").arg(mount, capacity_.text)
-                                     : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device, state, capacity_.text));
+                                     ? WelcomeWidget::tr("Scan %1. %2").arg(mountPoint_, capacity_.text)
+                                     : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device_, state, capacity_.text));
+        if (!volume.mounted) capacity_.text += '\n' + WelcomeWidget::tr("Mount and Scan");
+        setText(escapeMnemonics(details_ + '\n' + capacity_.text));
         // QTextLayout takes a single paragraph with explicit line separators.
         details_.replace('\n', QChar::LineSeparator);
         capacity_.text.replace('\n', QChar::LineSeparator);
@@ -243,6 +246,9 @@ public:
         policy.setHeightForWidth(true);
         setSizePolicy(policy);
     }
+
+    const QString &device() const { return device_; }
+    const QString &mountPoint() const { return mountPoint_; }
 
     QSize minimumSizeHint() const override { return {220, 90}; }
 
@@ -331,6 +337,8 @@ private:
     int contentMargin() const { return style()->pixelMetric(QStyle::PM_ButtonMargin, nullptr, this) + 4; }
     int iconSpace() const { return iconSize().width() + kGap; }
 
+    QString device_;
+    QString mountPoint_;
     QString details_;
     VolumeCapacity capacity_;
 };
@@ -571,11 +579,11 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
     auto *outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, 0, 0, 0);
 
-    auto *scrollArea = new QScrollArea(this);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea_ = new QScrollArea(this);
+    scrollArea_->setWidgetResizable(true);
+    scrollArea_->setFrameShape(QFrame::NoFrame);
 
-    auto *container = new QWidget(scrollArea);
+    auto *container = new QWidget(scrollArea_);
     auto *layout = new QVBoxLayout(container);
     layout->setAlignment(Qt::AlignHCenter);
 
@@ -612,6 +620,7 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
         btn->setIconSize(iconSize);
         btn->setMinimumHeight(60);
         btn->setMinimumWidth(180);
+        connect(btn, &QPushButton::clicked, this, [this, btn] { setInitiator(btn); });
         return btn;
     };
 
@@ -635,20 +644,12 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 
     layout->addSpacing(24);
 
-    recentRow_ = new RecentRow(this, scrollArea, container);
+    recentRow_ = new RecentRow(this, scrollArea_, container);
     layout->addWidget(recentRow_);
 
     layout->addWidget(makeSectionHeader(tr("Open a File System")));
 
-    layout->addSpacing(8);
-
-    statusLabel_ = new QLabel(container);
-    statusLabel_->setAlignment(Qt::AlignCenter);
-    statusLabel_->setWordWrap(true);
-    statusLabel_->setVisible(false);
-    layout->addWidget(statusLabel_);
-
-    layout->addSpacing(8);
+    layout->addSpacing(16);
 
     fsLayout_ = new QVBoxLayout();
     fsLayout_->setSpacing(16);
@@ -656,11 +657,22 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 
     layout->addStretch();
 
-    scrollArea->setWidget(container);
-    outerLayout->addWidget(scrollArea);
+    scrollArea_->setWidget(container);
+    outerLayout->addWidget(scrollArea_);
+
+    // Below the scroll area, so that it is visible next to every entry.
+    statusLabel_ = new QLabel(this);
+    statusLabel_->setAlignment(Qt::AlignCenter);
+    statusLabel_->setMargin(8);
+    statusLabel_->setWordWrap(true);
+    statusLabel_->setVisible(false);
+    outerLayout->addWidget(statusLabel_);
 }
 
 void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::vector<DriveInfo> &drives) {
+    const auto *previous = dynamic_cast<const FileSystemButton *>(initiator_.data());
+    const QString device = previous ? previous->device() : QString();
+    const QString mountPoint = previous ? previous->mountPoint() : QString();
     clearLayout(fsLayout_);
 
     const bool grouped =
@@ -679,6 +691,15 @@ void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::
         });
     } else {
         addFileSystemSection({}, volumes, [](const VolumeInfo &) { return true; });
+    }
+
+    if (!device.isEmpty()) {
+        for (auto *button : findChildren<QPushButton *>()) {
+            const auto *entry = dynamic_cast<const FileSystemButton *>(button);
+            if (!entry || entry->device() != device) continue;
+            // A share can be mounted twice, so prefer the same mount point. Mounting a device changes it.
+            if (!initiator_ || entry->mountPoint() == mountPoint) initiator_ = button;
+        }
     }
 
     setBusy(busy_, busyStatus_);
@@ -722,6 +743,7 @@ void WelcomeWidget::addFileSystemSection(const QString &title,
 
         auto *btn = new FileSystemButton(volume);
         btn->setFont(fsFont);
+        connect(btn, &QPushButton::clicked, this, [this, btn] { setInitiator(btn); });
 
         if (volume.mounted) {
             const QString mountPoint = QString::fromStdString(volume.mountPoint);
@@ -746,6 +768,7 @@ void WelcomeWidget::refreshRecentDirectories() {
 
 void WelcomeWidget::openRecentDirectory(const QString &path) {
     if (QFileInfo(path).isDir()) {
+        setInitiator(nullptr, path);
         emit scanRequested(path);
         return;
     }
@@ -795,7 +818,33 @@ void WelcomeWidget::refreshAfterRemoval(const QString &path) {
     }, Qt::QueuedConnection);
 }
 
+void WelcomeWidget::setInitiator(QPushButton *button, const QString &recentPath) {
+    initiator_ = button;
+    recentInitiator_ = recentPath;
+}
+
+void WelcomeWidget::focusInitiator() {
+    if (!recentInitiator_.isEmpty()) {
+        recentRow_->focusEntry(recentInitiator_);
+        return;
+    }
+    auto *target = initiator_ ? initiator_.data() : homeButton_;
+    target->setFocus(Qt::OtherFocusReason);
+    // Refreshed entries are shown and laid out later. Finish that first, or the scroll range is still the old one.
+    QMetaObject::invokeMethod(target, [this, target] {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::LayoutRequest);
+        scrollArea_->ensureWidgetVisible(target, 0, 50);
+    }, Qt::QueuedConnection);
+}
+
 void WelcomeWidget::setBusy(bool busy, const QString &status) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    // The refresh repeats the status.
+    if (!status.isEmpty() && status != busyStatus_) {
+        QAccessibleAnnouncementEvent event(statusLabel_, status);
+        QAccessible::updateAccessibility(&event);
+    }
+#endif
     busy_ = busy;
     busyStatus_ = status;
 

@@ -557,6 +557,10 @@ struct OperationTest {
     void staleMountResult();
     void fileSystemsBelowTheirDrive();
     void failedMount();
+    void mountStartsOneScan();
+    void failedMountReturnsToEntry();
+    void endedScanReturnsToEntry();
+    void failedOpenReturnsToWelcome();
     void removalOfReplacedScan();
     void staleRemovalResult();
     void closeDuringMount();
@@ -1760,14 +1764,14 @@ TEST_CASE("the welcome screen drops stale bars and keeps only reliable capacity 
     welcome.setPalette(capacityPalette());
     auto volume = measuredVolume();
     welcome.populate({volume}, {});
-    const auto check = [&](const QString &lastLine) {
-        CAPTURE(lastLine);
+    const auto check = [&](const QString &ending) {
+        CAPTURE(ending);
         welcome.populate({volume}, {});
         auto *button = fileSystemButton(welcome, "/dev/test");
         REQUIRE(button);
         button->resize(button->sizeHint());
         CHECK(paintedBar(*button).track.isEmpty());
-        CHECK(button->text().section('\n', -1) == lastLine);
+        CHECK(button->text().endsWith('\n' + ending));
         CHECK_FALSE(button->accessibleDescription().contains('%'));
     };
     volume.totalBytes = 0;
@@ -1790,10 +1794,11 @@ TEST_CASE("the welcome screen drops stale bars and keeps only reliable capacity 
     volume = measuredVolume();
     volume.mounted = false;
     volume.readOnly = true;
-    check("120.0 GB");
+    check("Not mounted (read-only)\n120.0 GB\nMount and Scan");
     volume.sizeBytes = 0;
-    check("Size unavailable");
-    CHECK(fileSystemButton(welcome, "/dev/test")->text().contains("Not mounted (read-only)"));
+    check("Not mounted (read-only)\nSize unavailable\nMount and Scan");
+    volume.readOnly = false;
+    check("Not mounted\nSize unavailable\nMount and Scan");
 }
 
 TEST_CASE("the welcome screen keeps a capacity bar inside one accessible filesystem action") {
@@ -1889,7 +1894,8 @@ TEST_CASE("the welcome screen wraps the label and read-only status at word bound
         const int labelWidth = metrics.horizontalAdvance(QString(columns, 'M')) + 1;
         const int width = 2 * margin + button->iconSize().width() + 6 + labelWidth;
         const QString lines = "External\nBackup\nDrive\n(ext4)\n/dev/test\n" + status;
-        const int expected = 2 * margin + metrics.size(0, lines).height() + 6 + metrics.size(0, "120.0 GB").height();
+        const int expected =
+            2 * margin + metrics.size(0, lines).height() + 6 + metrics.size(0, "120.0 GB\nMount and\nScan").height();
         CHECK(button->heightForWidth(width) == expected);
     };
     check(10, "Not\nmounted\n(read-\nonly)");
@@ -2071,6 +2077,336 @@ void OperationTest::fileSystemsBelowTheirDrive() {
 TEST_CASE("the welcome screen lists filesystems below their drive and scans the selected one") {
     OperationTest().fileSystemsBelowTheirDrive();
 }
+
+namespace {
+
+// Replaces lsblk. The fake udisksctl can change what it reports. No other program is found, so nothing is ever mounted.
+struct FakeStorage {
+    const QTemporaryDir &tools;
+    ScopedEnv path{"PATH", QFile::encodeName(tools.path())};
+
+    FakeStorage(const QTemporaryDir &directory, const QByteArray &devices)
+        : tools(directory) {
+        writeFile(tools.filePath("devices"), devices);
+        writeScript(tools.filePath("lsblk"), "PATH=/usr/bin:/bin\ncat " + quoted("devices"));
+    }
+
+    QByteArray quoted(const QString &name) const { return "'" + QFile::encodeName(tools.filePath(name)) + "'"; }
+
+    // Mounted unless `mountPoint` is empty.
+    static QByteArray device(const QString &mountPoint = {}) {
+        return "PATH=\"/dev/fake2\" KNAME=\"fake2\" TYPE=\"part\" FSTYPE=\"ext4\" MOUNTPOINTS=\"" + QFile::encodeName(mountPoint)
+               + "\"\n";
+    }
+
+    void onMount(const QByteArray &devices, const QByteArray &end) const {
+        writeFile(tools.filePath("changed"), devices);
+        writeScript(tools.filePath("udisksctl"),
+                    "PATH=/usr/bin:/bin\necho \"$*\" >> " + quoted("calls") + "\ncp " + quoted("changed") + ' '
+                        + quoted("devices") + '\n' + end);
+    }
+};
+
+QPushButton *buttonWithText(const QWidget &parent, const QString &text) {
+    for (auto *button : parent.findChildren<QPushButton *>())
+        if (button->text() == text) return button;
+    return nullptr;
+}
+
+} // namespace
+
+void OperationTest::mountStartsOneScan() {
+    const QString mountPoint = dir.filePath("dir");
+    const FakeStorage storage(tools, FakeStorage::device());
+    storage.onMount(FakeStorage::device(mountPoint), "exit 0");
+    AppSettings settings;
+    clearRecentDirectories(settings);
+    window.onOverview();
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    auto *entry = fileSystemButton(welcome, "/dev/fake2");
+    REQUIRE(entry);
+    const auto operation = window.opGeneration_;
+    QTest::keyClick(entry, Qt::Key_Return);
+
+    CHECK(window.activeOp_ == Operation::Mount);
+    const auto *status = labelWith(welcome, "Mounting /dev/fake2...");
+    REQUIRE(status);
+    CHECK(status->isVisible());
+    CHECK_FALSE(welcome.findChild<QScrollArea *>()->isAncestorOf(status)); // it can't be scrolled away
+    CHECK_FALSE(window.toolbar_->isEnabled());
+    for (const auto *button : welcome.findChildren<QPushButton *>())
+        CHECK_FALSE(button->isEnabled());
+
+    finishOperation();
+    CHECK(readFile(tools.filePath("calls")) == "mount -b /dev/fake2\n");
+    CHECK(window.opGeneration_ == operation + 2); // the mount and one scan
+    CHECK(window.lastScanPath_ == mountPoint);
+    REQUIRE(window.currentRoot_.valid());
+    CHECK(window.pathForEntry(window.currentRoot_) == mountPoint);
+    CHECK(window.isGraphPageVisible());
+    CHECK(window.toolbar_->isEnabled());
+    CHECK_FALSE(status->isVisible());
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(recentDirectories(settings) == QStringList{mountPoint});
+}
+
+void OperationTest::failedMountReturnsToEntry() {
+    const FakeStorage storage(tools, FakeStorage::device());
+    QString message;
+    bool gone = false;
+    SUBCASE("mount error") {
+        message = "wrong <b>fs</b> type";
+        storage.onMount(FakeStorage::device(), "echo '" + message.toUtf8() + "' >&2; exit 1");
+    }
+    SUBCASE("dismissed authorization") {
+        message =
+            "Error mounting /dev/fake2: GDBus.Error:org.freedesktop.UDisks2.Error.NotAuthorizedDismissed: "
+            "Not authorized to perform operation";
+        storage.onMount(FakeStorage::device(), "echo '" + message.toUtf8() + "' >&2; exit 1");
+    }
+    SUBCASE("udisksctl is missing") {}
+    SUBCASE("unresolved mount point") {
+        message = "Mounted /dev/fake2, but no mount point could be resolved.";
+        storage.onMount(FakeStorage::device(), "exit 0");
+    }
+    SUBCASE("the device disappears before it is mounted") {
+        gone = true;
+        message = "no such device";
+        storage.onMount("\n", "echo '" + message.toUtf8() + "' >&2; exit 1");
+    }
+    SUBCASE("the device disappears after it was mounted") {
+        gone = true;
+        message = "Mounted /dev/fake2, but no mount point could be resolved.";
+        storage.onMount("\n", "exit 0");
+    }
+    AppSettings settings;
+    const QStringList history = recentDirectories(settings);
+    const EntryRef root = window.currentRoot_;
+    const auto document = window.scanInfo_.documentGeneration;
+    const auto operation = window.opGeneration_;
+    window.onOverview();
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    const QPointer<QPushButton> entry = fileSystemButton(welcome, "/dev/fake2");
+    REQUIRE(entry);
+    entry->setFocus();
+    entry->click();
+    finishOperation();
+
+    const QPointer<QMessageBox> box = window.findChild<QMessageBox *>();
+    REQUIRE(box);
+    CHECK(box->windowTitle() == "Mount Failed");
+    CHECK(box->textFormat() == Qt::PlainText);
+    if (message.isEmpty())
+        CHECK_FALSE(box->text().isEmpty()); // Qt words it
+    else
+        CHECK(box->text() == message);
+    QTest::keyClick(box, Qt::Key_Escape);
+    waitUntil([&] { return box.isNull(); });
+    CHECK(entry.isNull()); // the list was refreshed
+    auto *target = gone ? buttonWithText(welcome, "Open Home") : fileSystemButton(welcome, "/dev/fake2");
+    REQUIRE(target);
+    CHECK(target->isEnabled());
+    CHECK(window.focusWidget() == target);
+
+    CHECK(window.opGeneration_ == operation + 1); // no scan
+    CHECK(window.scanThread_ == nullptr);
+    CHECK(window.currentRoot_ == root);
+    CHECK(window.scanInfo_.documentGeneration == document);
+    CHECK(recentDirectories(settings) == history);
+    CHECK(window.overviewAction_->text() == "Back");
+    window.onOverview();
+    CHECK(window.isGraphPageVisible());
+}
+
+void OperationTest::endedScanReturnsToEntry() {
+    const QString target = dir.filePath("dir");
+    const FakeStorage storage(tools, FakeStorage::device(target));
+    const ScopedEnv home("HOME", QFile::encodeName(target)); // Open Home scans it
+    AppSettings settings;
+    clearRecentDirectories(settings);
+    std::function<QPushButton *()> find;
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    SUBCASE("filesystem") {
+        find = [&] {
+            return fileSystemButton(welcome, "/dev/fake2");
+        };
+    }
+    SUBCASE("quick action") {
+        find = [&] {
+            return buttonWithText(welcome, "Open Home");
+        };
+    }
+    SUBCASE("recent directory") {
+        qputenv("HOME", QFile::encodeName(tools.path())); // the home directory is not listed
+        addRecentDirectory(settings, target);
+        find = [&]() -> QPushButton * {
+            for (auto *button : welcome.findChildren<QPushButton *>())
+                if (button->accessibleDescription() == target) return button;
+            return nullptr;
+        };
+    }
+    const QStringList history = recentDirectories(settings);
+    window.onOverview();
+    for (const bool stop : {true, false}) {
+        CAPTURE(stop);
+        if (!stop && ::geteuid() == 0) break; // root can read it
+        if (!stop) REQUIRE(QFile::setPermissions(target, {}));
+        auto *entry = find();
+        REQUIRE(entry);
+        bool failed = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) return;
+            failed = box->windowTitle() == "Scan Failed";
+            box->close();
+        });
+        timer.start(10);
+        window.activateWindow();
+        buttonWithText(welcome, "Open Root")->setFocus(); // an assistive tool activates an entry without focusing it
+        entry->click();
+        REQUIRE(window.activeOp_ == Operation::Scan);
+        CHECK(window.lastScanPath_ == target);
+        REQUIRE(window.scanThread_->wait(5000));
+        if (stop) window.onStopScan();
+        waitUntil([&] { return !window.operationActive() && (stop || failed); });
+        CHECK(failed != stop);
+        CHECK_FALSE(window.currentRoot_.valid());
+        CHECK_FALSE(window.isGraphPageVisible());
+        CHECK(find()->isEnabled());
+        CHECK(window.focusWidget() == find());
+        CHECK(recentDirectories(settings) == history);
+    }
+    QFile::setPermissions(target, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+
+void OperationTest::failedOpenReturnsToWelcome() {
+    const QString path = savedFile();
+    window.onOverview();
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    const auto operation = window.opGeneration_;
+    for (const char *text : {"Open Other Directory...", "Open Saved Scan…"}) {
+        CAPTURE(text);
+        auto *button = buttonWithText(welcome, text);
+        REQUIRE(button);
+        bool shown = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+            auto *files = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!files) return;
+            shown = true;
+            files->reject();
+        });
+        timer.start(10);
+        button->setFocus();
+        button->click();
+        CHECK(shown);
+        CHECK(window.focusWidget() == button);
+        CHECK(window.opGeneration_ == operation);
+    }
+
+    // The last one stays the initiator.
+    const auto *button = buttonWithText(welcome, "Open Saved Scan…");
+    window.openSavedScan(path);
+    window.loadWorker_.join();
+    press(*jobProgress(), "Stop");
+    finishOperation();
+    CHECK_FALSE(window.findChild<QMessageBox *>());
+    CHECK(button->isEnabled());
+    CHECK(window.focusWidget() == button);
+
+    window.openSavedScan(dir.filePath("file"));
+    finishOperation();
+    const QPointer<QMessageBox> box = window.findChild<QMessageBox *>();
+    REQUIRE(box);
+    QTest::keyClick(box, Qt::Key_Escape);
+    waitUntil([&] { return box.isNull(); });
+    CHECK(window.focusWidget() == button);
+    window.onOverview();
+    CHECK(window.isGraphPageVisible());
+}
+
+TEST_CASE("selecting an unmounted filesystem mounts it and scans its mount point once") {
+    OperationTest().mountStartsOneScan();
+}
+
+TEST_CASE("a failed mount scans nothing and returns to the refreshed entry") {
+    OperationTest().failedMountReturnsToEntry();
+}
+
+TEST_CASE("a stopped or failed scan returns to the entry that started it and leaves the history unchanged") {
+    OperationTest().endedScanReturnsToEntry();
+}
+
+TEST_CASE("the welcome screen keeps the focus when a dialog is cancelled or a saved scan is not opened") {
+    OperationTest().failedOpenReturnsToWelcome();
+}
+
+TEST_CASE("the welcome screen finds the entry that started an action after a refresh") {
+    std::vector<VolumeInfo> volumes(30, measuredVolume());
+    for (size_t i = 0; i < volumes.size(); ++i)
+        volumes[i].devicePath = "/dev/test" + std::to_string(i);
+    for (const char *mountPoint : {"/first", "/second"}) {
+        volumes.push_back({.devicePath = "server:/share",
+                           .mountPoint = mountPoint,
+                           .fsType = "nfs",
+                           .kind = FileSystemType::Network,
+                           .mounted = true});
+    }
+    WelcomeWidget welcome;
+    welcome.resize(800, 400);
+    welcome.show();
+    const auto entryAt = [&](const QString &mountPoint) -> QPushButton * {
+        for (auto *button : welcome.findChildren<QPushButton *>())
+            if (button->text().split('\n').contains(mountPoint)) return button;
+        return nullptr;
+    };
+    for (const char *mountPoint : {"/first", "/second"}) {
+        CAPTURE(mountPoint);
+        welcome.populate(volumes, {});
+        entryAt(mountPoint)->click();
+        welcome.populate(volumes, {});
+        welcome.focusInitiator();
+        auto *entry = entryAt(mountPoint);
+        CHECK(welcome.focusWidget() == entry);
+        QTest::qWait(50);
+        CHECK(entry->visibleRegion().boundingRect() == entry->rect());
+    }
+
+    // It is remounted elsewhere, and then gone.
+    volumes.pop_back();
+    welcome.populate(volumes, {});
+    welcome.focusInitiator();
+    CHECK(welcome.focusWidget() == entryAt("/first"));
+    volumes.pop_back();
+    welcome.populate(volumes, {});
+    welcome.focusInitiator();
+    CHECK(welcome.focusWidget() == buttonWithText(welcome, "Open Home"));
+}
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+TEST_CASE("the welcome screen announces each status once") {
+    static QStringList announced;
+    announced.clear();
+    WelcomeWidget welcome;
+    const bool active = QAccessible::isActive();
+    QAccessible::setActive(true);
+    const auto previous = QAccessible::installUpdateHandler([](QAccessibleEvent *event) {
+        if (event->type() == QAccessible::Announcement)
+            announced << static_cast<QAccessibleAnnouncementEvent *>(event)->message();
+    });
+    welcome.setBusy(true);
+    welcome.setBusy(true, "Mounting /dev/test...");
+    welcome.populate({}, {});
+    welcome.refreshRecentDirectories();
+    welcome.setBusy(false);
+    CHECK(announced == QStringList{"Mounting /dev/test..."});
+    welcome.setBusy(true, "Mounting /dev/test...");
+    CHECK(announced.size() == 2);
+    QAccessible::installUpdateHandler(previous);
+    QAccessible::setActive(active);
+}
+#endif
 
 TEST_CASE("the welcome screen offers to open a saved scan") {
     WelcomeWidget welcome;
@@ -2560,6 +2896,29 @@ TEST_CASE("recent directories keep a missing path until explicitly removed") {
     waitUntil([&] { return history.welcome.focusWidget() == target; });
     CHECK(recentDirectories(history.settings) == history.paths.mid(0, history.paths.size() - 1));
     CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories return to More if it holds the entry that started a scan") {
+    RecentHistory history;
+    history.add("older");
+    history.add("newer");
+    history.menuOnly();
+    history.openMore([](QMenu &menu) {
+        menu.setActiveAction(menu.actions().last());
+        QTest::keyClick(&menu, Qt::Key_Return);
+    });
+    REQUIRE(history.scans == QStringList{history.paths.last()});
+    history.welcome.setBusy(true);
+    history.welcome.setBusy(false);
+    history.welcome.focusInitiator();
+    CHECK(history.welcome.focusWidget() == history.button("More"));
+    history.openMore([&](QMenu &menu) {
+        REQUIRE(menu.activeAction());
+        CHECK(menu.activeAction()->data().toString() == history.paths.last());
+    });
+    history.resize(1600);
+    history.welcome.focusInitiator();
+    CHECK(history.welcome.focusWidget() == history.entry(1));
 }
 
 TEST_CASE("recent directories close More and remain disabled during a busy refresh") {

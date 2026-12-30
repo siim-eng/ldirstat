@@ -953,6 +953,7 @@ void MainWindow::openSavedScan(const QString &path) {
         const bool success = error.kind == SavedScanError::Kind::None && !stopped;
         if (success) replaceScan(path, *loaded);
         endOperation();
+        if (viewStack_->currentWidget() == welcomeWidget_) welcomeWidget_->focusInitiator();
         if (!success && !stopped) showWarning(this, tr("Open Failed"), loadErrorMessage(path, error));
     };
 
@@ -1104,18 +1105,15 @@ void MainWindow::mountAndScan(const QString &devicePath) {
         // The scan below takes over the slot before any other event is processed.
         endOperation();
 
-        if (!success) {
-            QMessageBox::warning(this,
-                                 tr("Mount Failed"),
-                                 message.isEmpty() ? tr("Unable to mount %1.").arg(devicePath) : message);
-            return;
-        }
-
         const VolumeInfo *volume = fileSystems_.findVolumeByDevice(devicePath.toStdString());
-        if (!volume || !volume->mounted || volume->mountPoint.empty()) {
-            QMessageBox::warning(this,
-                                 tr("Mount Failed"),
-                                 tr("Mounted %1, but no mount point could be resolved.").arg(devicePath));
+        if (!success || !volume || !volume->mounted || volume->mountPoint.empty()) {
+            QString error = message;
+            if (success)
+                error = tr("Mounted %1, but no mount point could be resolved.").arg(devicePath);
+            else if (error.isEmpty())
+                error = tr("Unable to mount %1.").arg(devicePath);
+            welcomeWidget_->focusInitiator(); // closing the message returns there
+            showWarning(this, tr("Mount Failed"), error);
             return;
         }
 
@@ -1217,6 +1215,7 @@ void MainWindow::onScanFinished(OperationTag tag, EntryRef root, MountInfo mount
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
         refreshWelcomeScreen();
+        welcomeWidget_->focusInitiator();
         if (!currentRoot_.valid()) {
             toolbar_->setVisible(false);
         } else {
@@ -1233,6 +1232,7 @@ void MainWindow::onScanFinished(OperationTag tag, EntryRef root, MountInfo mount
         dirListView_->setEnabled(true);
         viewStack_->setCurrentIndex(0);
         refreshWelcomeScreen();
+        welcomeWidget_->focusInitiator();
         toolbar_->setVisible(false);
         if (scanner_.truncated()) {
             QMessageBox::warning(
