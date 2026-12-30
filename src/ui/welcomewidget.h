@@ -5,7 +5,6 @@
 #include <functional>
 #include <vector>
 
-class QGridLayout;
 class QLabel;
 class QPushButton;
 class QVBoxLayout;
@@ -41,11 +40,13 @@ private:
                               const std::function<bool(const VolumeInfo &)> &belongs);
     void openRecentDirectory(const QString &path);
     void showRecentDirectoryMenu(const QString &path, const QPoint &globalPos);
+    void refreshAfterRemoval(const QString &path);
 
-    QWidget *recentSection_ = nullptr;
-    QGridLayout *recentLayout_ = nullptr;
+    class RecentRow;
+    RecentRow *recentRow_ = nullptr;
     QVBoxLayout *fsLayout_ = nullptr;
     QLabel *statusLabel_ = nullptr;
+    QPushButton *homeButton_ = nullptr;
     QPushButton *savedScanButton_ = nullptr;
     bool busy_ = false;
     QString busyStatus_;

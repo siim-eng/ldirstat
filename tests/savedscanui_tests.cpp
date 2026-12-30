@@ -28,6 +28,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
@@ -48,6 +49,9 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QTableView>
 #include <QTemporaryDir>
@@ -56,12 +60,14 @@
 #include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
+#include <QToolTip>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2072,6 +2078,510 @@ TEST_CASE("the welcome screen offers to open a saved scan") {
     QObject::connect(&welcome, &WelcomeWidget::openSavedScanRequested, &welcome, [&] { ++requests; });
     press(welcome, "Open Saved Scan…");
     CHECK(requests == 1);
+}
+
+namespace {
+
+struct RecentHistory {
+    QTemporaryDir root;
+    AppSettings settings;
+    WelcomeWidget welcome;
+    QStringList scans;
+    QStringList paths;
+
+    RecentHistory() {
+        REQUIRE(root.isValid());
+        clearRecentDirectories(settings);
+        QObject::connect(&welcome, &WelcomeWidget::scanRequested, &welcome, [this](const QString &path) { scans << path; });
+        welcome.resize(1600, 600);
+        welcome.show();
+        welcome.refreshRecentDirectories();
+        QApplication::processEvents();
+    }
+
+    ~RecentHistory() { clearRecentDirectories(settings); }
+
+    void add(const QString &name, bool exists = true) {
+        const QString path = root.filePath(name);
+        if (exists) REQUIRE(QDir().mkpath(path));
+        paths.prepend(path);
+        addRecentDirectory(settings, path);
+        welcome.refreshRecentDirectories();
+        QApplication::processEvents();
+    }
+
+    void resize(int width) {
+        welcome.resize(width, welcome.height());
+        QApplication::processEvents();
+    }
+
+    QPushButton *button(const QString &text) const {
+        for (auto *button : welcome.findChildren<QPushButton *>())
+            if (button->text() == text) return button;
+        FAIL("Missing button: " << text.toStdString());
+        return nullptr;
+    }
+
+    QPushButton *entry(qsizetype index) const {
+        for (auto *button : welcome.findChildren<QPushButton *>())
+            if (button->accessibleDescription() == paths.at(index)) return button;
+        FAIL("Missing recent directory: " << paths.at(index).toStdString());
+        return nullptr;
+    }
+
+    void menuOnly() {
+        resize(labelWith(welcome, "Recent")->sizeHint().width() + button("More")->sizeHint().width() + 40);
+        REQUIRE(button("More")->isVisible());
+        REQUIRE(button("More")->menu()->actions().size() == paths.size());
+    }
+
+    void showBeforeMore(qsizetype count) {
+        // Start with all buttons visible and replace the next one with More at the same position.
+        auto *recent = labelWith(welcome, "Recent");
+        auto *more = button("More");
+        REQUIRE(entry(count)->isVisible());
+        const int margins = welcome.width() - recent->parentWidget()->width();
+        resize(margins + entry(count)->x() - recent->x() + more->sizeHint().width());
+        REQUIRE(more->isVisible());
+        REQUIRE(more->menu()->actions().size() == paths.size() - count);
+    }
+
+    void openMore(auto inspect, Qt::Key key = Qt::Key_Return) {
+        auto *more = button("More");
+        more->setFocus();
+        bool shown = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *menu = more->menu();
+            shown = menu->isVisible();
+            if (shown) inspect(*menu);
+            menu->close();
+        });
+        timer.start(10);
+        QTest::keyClick(more, key);
+        waitUntil([&] { return !timer.isActive(); });
+        REQUIRE(shown);
+    }
+};
+
+void chooseHistoryAction(const QString &text, auto open) {
+    bool chosen = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) return;
+        for (auto *action : menu->actions()) {
+            if (action->text() == text) {
+                chosen = true;
+                menu->setActiveAction(action);
+                QTest::keyClick(menu, Qt::Key_Return);
+                return;
+            }
+        }
+        menu->close();
+    });
+    timer.start(10);
+    open();
+    REQUIRE(chosen);
+}
+
+} // namespace
+
+TEST_CASE("recent directories fit one row and move into More in order") {
+    RecentHistory history;
+    auto *recent = labelWith(history.welcome, "Recent");
+    REQUIRE(recent);
+    CHECK_FALSE(recent->isVisible());
+    history.add("oldest");
+    CHECK(recent->isVisible());
+    auto *more = history.button("More");
+    REQUIRE(more->menu());
+    CHECK_FALSE(more->isVisible());
+    CHECK(history.entry(0)->isVisible());
+    auto *scroll = history.welcome.findChild<QScrollArea *>();
+    REQUIRE(scroll);
+    const auto checkCentered = [&](const QWidget *last) {
+        const auto *viewport = scroll->viewport();
+        const int left = recent->mapTo(viewport, QPoint()).x();
+        const int right = viewport->width() - last->mapTo(viewport, QPoint(last->width(), 0)).x();
+        CAPTURE(left);
+        CAPTURE(right);
+        CHECK(std::abs(left - right) <= 1);
+    };
+    history.resize(1300);
+    checkCentered(history.entry(0));
+    history.resize(1600);
+    checkCentered(history.entry(0));
+    for (int i = 1; i < 8; ++i)
+        history.add(QStringLiteral("Directory %1").arg(i));
+
+    auto *first = history.entry(0);
+    auto *last = history.entry(7);
+    CHECK(scroll->horizontalScrollBar()->maximum() == 0);
+    CHECK_FALSE(more->isVisible());
+    CHECK(last->isVisible());
+    CHECK(last->y() == first->y());
+    const int margins = history.welcome.width() - recent->parentWidget()->width();
+    const int exactFit = last->geometry().right() + 1 - recent->x() + margins;
+    history.resize(exactFit);
+    CHECK_FALSE(more->isVisible());
+    const auto normal = history.welcome.font();
+    auto large = normal;
+    large.setPointSizeF(normal.pointSizeF() * 2);
+    history.welcome.setFont(large);
+    QApplication::processEvents();
+    CHECK(more->isVisible());
+    history.welcome.setFont(normal);
+    QApplication::processEvents();
+    CHECK_FALSE(more->isVisible());
+    history.resize(exactFit - 1);
+    CHECK(more->isVisible());
+    history.resize(1600);
+    first->setFocus();
+    QTest::keyClick(first, Qt::Key_Tab);
+    CHECK(history.entry(1)->hasFocus());
+    last->setFocus();
+    history.resize(520);
+    REQUIRE(more->isVisible());
+    CHECK(more->hasFocus());
+    CHECK(first->isVisible());
+    CHECK_FALSE(last->isVisible());
+    CHECK(more->y() == first->y());
+    checkCentered(more);
+    CHECK(more->mapTo(scroll->viewport(), more->rect().topRight()).x() < scroll->viewport()->width());
+    QStringList displayed;
+    for (qsizetype i = 0; i < history.paths.size(); ++i)
+        if (history.entry(i)->isVisible()) displayed << history.entry(i)->accessibleDescription();
+    for (auto *action : more->menu()->actions())
+        displayed << action->data().toString();
+    CHECK(displayed == history.paths);
+
+    history.menuOnly();
+    CHECK_FALSE(first->isVisible());
+    CHECK(more->mapTo(scroll->viewport(), more->rect().topLeft()).x() >= 0);
+    CHECK(more->isVisible());
+    CHECK(more->menu()->actions().size() == 8);
+    checkCentered(more);
+    CHECK(more->mapTo(scroll->viewport(), more->rect().topRight()).x() < scroll->viewport()->width());
+    history.openMore([&](QMenu &menu) {
+        CHECK(menu.activeAction() == menu.actions().last());
+        QTest::keyClick(&menu, Qt::Key_Escape);
+        CHECK_FALSE(menu.isVisible());
+    });
+    CHECK(more->hasFocus());
+    history.resize(more->sizeHint().width() + margins);
+    CHECK(more->isVisible());
+    CHECK(scroll->viewport()->rect().contains(QRect(more->mapTo(scroll->viewport(), QPoint()), more->size())));
+    history.resize(1600);
+    CHECK_FALSE(more->isVisible());
+    CHECK(last->hasFocus());
+    checkCentered(last);
+    CHECK(recentDirectories(history.settings) == history.paths);
+}
+
+TEST_CASE("recent directories show the scan target after Tab and after removing the focused entry") {
+    RecentHistory history;
+    history.add("last");
+    history.add("middle");
+    history.add("first");
+    auto *first = history.entry(0);
+    first->setFocus();
+    QTest::keyClick(first, Qt::Key_Tab);
+    QTest::qWait(20);
+    auto *middle = history.entry(1);
+    REQUIRE(middle->hasFocus());
+    CHECK(QToolTip::isVisible());
+    CHECK(QToolTip::text() == history.paths[1]);
+
+    chooseHistoryAction("Remove from Recent Directories", [&] { QTest::keyClick(middle, Qt::Key_Menu); });
+    waitUntil([&] { return history.entry(2)->hasFocus(); });
+    QTest::qWait(20);
+    CHECK(QToolTip::isVisible());
+    CHECK(QToolTip::text() == history.paths[2]);
+    QTest::keyClick(history.entry(2), Qt::Key_Return);
+    CHECK(history.scans == QStringList{history.paths[2]});
+}
+
+TEST_CASE("recent directories distinguish matching names across More and scan the original path") {
+    RecentHistory history;
+    history.add("backup/shared/photos");
+    history.add("R&D\tline\nbreak");
+    history.add("work/shared/photos");
+    auto *first = history.entry(0);
+    CHECK(first->text() == "work/shared/photos");
+    CHECK(history.entry(2)->text() == "backup/shared/photos");
+    CHECK(history.entry(1)->text() == "R&&D\\tline\\nbreak");
+    first->setFocus();
+    QApplication::processEvents();
+    CHECK(QToolTip::isVisible());
+    CHECK(QToolTip::text() == history.paths[0]);
+    QTest::keyClick(first, Qt::Key_Enter);
+    QTest::keyClick(history.entry(1), Qt::Key_Space);
+    CHECK(history.scans == QStringList{history.paths[0], history.paths[1]});
+
+    auto *more = history.button("More");
+    history.showBeforeMore(1);
+    REQUIRE(first->isVisible());
+    CHECK(first->text() == "work/shared/photos");
+    REQUIRE(more->menu()->actions().size() == 2);
+    history.openMore([&](QMenu &menu) {
+        CHECK(menu.actions().first()->iconText() == "R&D\\tline\\nbreak");
+        CHECK(menu.actions().last()->iconText() == "backup/shared/photos");
+        auto *accessible = QAccessible::queryAccessibleInterface(&menu);
+        REQUIRE(accessible);
+        REQUIRE(accessible->child(0));
+        CHECK(accessible->child(0)->text(QAccessible::Name) == history.root.filePath("R&D\\tline\\nbreak"));
+        REQUIRE(accessible->child(1));
+        CHECK(accessible->child(1)->text(QAccessible::Name) == history.paths[2]);
+        CHECK(menu.actions().last()->toolTip() == history.paths[2]);
+        menu.setActiveAction(menu.actions().first());
+        QTest::keyClick(&menu, Qt::Key_Down);
+        CHECK(menu.activeAction() == menu.actions().last());
+        QApplication::processEvents();
+        CHECK(QToolTip::isVisible());
+        CHECK(QToolTip::text() == history.paths[2]);
+        QTest::keyClick(&menu, Qt::Key_Up);
+        QTest::keyClick(&menu, Qt::Key_Return);
+    }, Qt::Key_Space);
+    CHECK(history.scans == QStringList{history.paths[0], history.paths[1], history.paths[1]});
+    CHECK(recentDirectories(history.settings) == history.paths);
+}
+
+TEST_CASE("recent directories keep distinguishing parent names when the menu shortens long paths") {
+    RecentHistory history;
+    const QString prefix(110, 'a');
+    QString suffix;
+    SUBCASE("different ends and a long shared subdirectory") {
+        suffix = "/" + QString(150, 'b') + "/photos";
+    }
+    SUBCASE("only the middle of the parent differs") {
+        suffix = QString(110, 'b') + "/photos";
+    }
+    history.add(prefix + "backup" + suffix);
+    history.add(prefix + "work" + suffix);
+    history.menuOnly();
+    history.openMore([&](QMenu &menu) {
+        CHECK(menu.width() <= menu.screen()->availableGeometry().width());
+        CHECK(menu.actions().first()->iconText() != menu.actions().last()->iconText());
+        CHECK(menu.actions().first()->iconText().contains("work"));
+        CHECK(menu.actions().last()->iconText().contains("backup"));
+        CHECK(menu.actions().last()->toolTip() == history.paths.last());
+        QTest::keyClick(&menu, Qt::Key_Escape);
+    });
+    CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories preserve multiple differences in shortened parent names") {
+    RecentHistory history;
+    for (const auto *name : {"work", "backup"})
+        for (const auto *number : {"01", "02"})
+            history.add(QString(60, 'w') + name + QString(90, 'x') + number + QString(60, 'z') + "/photos");
+    history.menuOnly();
+    history.openMore([&](QMenu &menu) {
+        QStringList labels;
+        for (const auto *action : menu.actions())
+            labels.append(action->iconText());
+        CHECK(labels.removeDuplicates() == 0);
+        CHECK(menu.width() <= menu.screen()->availableGeometry().width());
+    });
+}
+
+TEST_CASE("recent directories support remove and clear on buttons and in More") {
+    RecentHistory history;
+    history.add("last");
+    history.add("middle");
+    history.add("first");
+    const QString file = history.root.filePath("middle/keep.txt");
+    REQUIRE(QFile(file).open(QIODevice::WriteOnly));
+    const QString remove = "Remove from Recent Directories";
+    const QString clear = "Clear Recent Directories";
+    SUBCASE("visible") {
+        auto *middle = history.entry(1);
+        middle->setFocus();
+        chooseHistoryAction(remove, [&] { QTest::keyClick(middle, Qt::Key_F10, Qt::ShiftModifier); });
+        waitUntil([&] { return history.entry(2)->hasFocus(); });
+        CHECK(recentDirectories(history.settings) == QStringList{history.paths[0], history.paths[2]});
+        auto *first = history.entry(0);
+        chooseHistoryAction(clear, [&] {
+            const auto pos = first->rect().center();
+            QContextMenuEvent event(QContextMenuEvent::Mouse, pos, first->mapToGlobal(pos));
+            QApplication::sendEvent(first, &event);
+        });
+    }
+    SUBCASE("overflow") {
+        history.menuOnly();
+        history.openMore([&](QMenu &menu) {
+            menu.setActiveAction(menu.actions().first());
+            const auto pos = menu.actionGeometry(menu.actions().at(1)).center();
+            chooseHistoryAction(remove, [&] { QTest::mouseClick(&menu, Qt::RightButton, Qt::NoModifier, pos); });
+        });
+        waitUntil([&] { return history.button("More")->menu()->actions().size() == 2; });
+        CHECK(history.button("More")->hasFocus());
+        CHECK(recentDirectories(history.settings) == QStringList{history.paths[0], history.paths[2]});
+        history.openMore([&](QMenu &menu) {
+            CHECK(menu.activeAction() == menu.actions().last());
+            chooseHistoryAction(clear, [&] { QTest::keyClick(&menu, Qt::Key_F10, Qt::ShiftModifier); });
+        });
+    }
+    waitUntil([&] { return history.button("Open Home")->hasFocus(); });
+    CHECK_FALSE(labelWith(history.welcome, "Recent")->isVisible());
+    CHECK(recentDirectories(history.settings).isEmpty());
+    CHECK(history.scans.isEmpty());
+    CHECK(QFile::exists(file));
+    for (const auto &path : history.paths)
+        CHECK(QFileInfo(path).isDir());
+}
+
+TEST_CASE("recent directories focus the previous entry after removing the last one") {
+    RecentHistory history;
+    history.add("oldest directory");
+    history.add("middle");
+    history.add("newest");
+    auto *more = history.button("More");
+    const QString remove = "Remove from Recent Directories";
+    const auto removeLastFromMore = [&] {
+        history.openMore([&](QMenu &menu) {
+            menu.setActiveAction(menu.actions().last());
+            chooseHistoryAction(remove, [&] { QTest::keyClick(&menu, Qt::Key_Menu); });
+        });
+    };
+    SUBCASE("three visible buttons") {
+        REQUIRE_FALSE(more->isVisible());
+        auto *last = history.entry(2);
+        last->setFocus();
+        chooseHistoryAction(remove, [&] { QTest::keyClick(last, Qt::Key_Menu); });
+        waitUntil([&] { return !last->isVisible(); });
+        CHECK(history.entry(1)->hasFocus());
+    }
+    SUBCASE("sole overflow entry") {
+        history.showBeforeMore(2);
+        removeLastFromMore();
+        waitUntil([&] { return !more->isVisible(); });
+        CHECK(history.entry(1)->hasFocus());
+    }
+    SUBCASE("all entries in More") {
+        history.menuOnly();
+        removeLastFromMore();
+        waitUntil([&] { return more->menu()->actions().size() == 2; });
+        CHECK(more->hasFocus());
+        history.openMore([&](QMenu &menu) { CHECK(menu.activeAction() == menu.actions().last()); });
+    }
+    CHECK(recentDirectories(history.settings) == QStringList{history.paths[0], history.paths[1]});
+    CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories follow the next path into More when the last visible button is removed") {
+    RecentHistory history;
+    history.add("a directory too wide to replace the removed button");
+    history.add("middle");
+    history.add("newest");
+    history.showBeforeMore(2);
+    auto *lastVisible = history.entry(1);
+    lastVisible->setFocus();
+    chooseHistoryAction("Remove from Recent Directories", [&] { QTest::keyClick(lastVisible, Qt::Key_Menu); });
+    waitUntil([&] { return !lastVisible->isVisible(); });
+    CHECK(history.button("More")->hasFocus());
+    history.openMore([&](QMenu &menu) {
+        CHECK(menu.activeAction() == menu.actions().first());
+        CHECK(menu.actions().first()->data().toString() == history.paths[2]);
+    });
+    CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories focus the first overflow entry when an unselected More menu disappears") {
+    RecentHistory history;
+    history.add("oldest directory");
+    history.add("middle");
+    history.add("newest");
+    history.showBeforeMore(1);
+    auto *more = history.button("More");
+    history.openMore([&](QMenu &menu) {
+        // Some platforms leave focus on the trigger. Exercise the popup owning it instead.
+        more->clearFocus();
+        menu.setFocus(Qt::PopupFocusReason);
+        menu.setActiveAction(nullptr);
+        CHECK(menu.isVisible());
+        CHECK_FALSE(more->hasFocus());
+        CHECK_FALSE(menu.activeAction());
+        history.resize(1600);
+        CHECK_FALSE(menu.isVisible());
+    });
+    CHECK_FALSE(more->isVisible());
+    CHECK(history.entry(1)->hasFocus());
+    CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories keep a missing path until explicitly removed") {
+    RecentHistory history;
+    history.add("missing directory on external drive", false);
+    bool overflow = false;
+    SUBCASE("button") {}
+    SUBCASE("last button with a previous entry") {
+        history.add("still here");
+    }
+    SUBCASE("More") {
+        history.menuOnly();
+        overflow = true;
+    }
+    const auto respond = [&](const QString &choice) {
+        bool shown = false;
+        const auto open = [&](auto activate) {
+            QTimer::singleShot(10, &history.welcome, [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box) return;
+                shown = true;
+                CHECK(box->windowTitle() == "Directory Not Found");
+                if (choice.isEmpty())
+                    QTest::keyClick(box, Qt::Key_Escape);
+                else
+                    press(*box, choice);
+            });
+            activate();
+            REQUIRE(shown);
+        };
+        if (overflow) {
+            history.openMore([&](QMenu &menu) {
+                menu.setActiveAction(menu.actions().first());
+                open([&] { QTest::keyClick(&menu, Qt::Key_Return); });
+            });
+        } else {
+            open([&] { history.entry(history.paths.size() - 1)->click(); });
+        }
+    };
+    respond({});
+    CHECK(recentDirectories(history.settings) == history.paths);
+    respond("Keep");
+    CHECK(recentDirectories(history.settings) == history.paths);
+    respond("Remove from List");
+    // The offscreen platform may leave the window inactive after the modal dialog closes.
+    const auto *target = history.paths.size() == 1 ? history.button("Open Home") : history.entry(0);
+    waitUntil([&] { return history.welcome.focusWidget() == target; });
+    CHECK(recentDirectories(history.settings) == history.paths.mid(0, history.paths.size() - 1));
+    CHECK(history.scans.isEmpty());
+}
+
+TEST_CASE("recent directories close More and remain disabled during a busy refresh") {
+    RecentHistory history;
+    history.add(QString(180, 'w'));
+    history.menuOnly();
+    history.openMore([&](QMenu &menu) {
+        CHECK(menu.width() <= menu.screen()->availableGeometry().width());
+        CHECK(menu.actions().first()->toolTip() == history.paths[0]);
+        history.welcome.setBusy(true);
+        CHECK_FALSE(menu.isVisible());
+    });
+    history.welcome.setOpenSavedScanBlocked("busy");
+    history.add("new");
+    CHECK_FALSE(history.button("More")->isEnabled());
+    history.resize(2400);
+    CHECK_FALSE(history.entry(0)->isEnabled());
+    history.entry(0)->click();
+    CHECK(history.scans.isEmpty());
+    history.welcome.setBusy(false);
+    CHECK(history.entry(0)->isEnabled());
+    CHECK_FALSE(history.button("Open Saved Scan…")->isEnabled());
 }
 
 TEST_CASE("an opened scan replaces the live scan and is read-only until the next live scan") {
