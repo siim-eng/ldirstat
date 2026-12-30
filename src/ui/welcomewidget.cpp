@@ -345,6 +345,14 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
     });
 
     layout->addLayout(actionRow);
+    // Measure after attaching the menu so the shared width includes its arrow.
+    const auto matchingButtons = {rootBtn, homeButton_, savedScanButton_, recentsButton_};
+    int commonWidth = 0;
+    for (const auto *button : matchingButtons)
+        commonWidth = std::max(commonWidth, button->sizeHint().width());
+    for (auto *button : matchingButtons)
+        button->setFixedWidth(commonWidth);
+
     layout->addSpacing(24);
 
     layout->addWidget(makeSectionHeader(tr("Open a File System")));

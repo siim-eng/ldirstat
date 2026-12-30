@@ -2494,7 +2494,7 @@ void chooseHistoryAction(const QString &text, auto open) {
 } // namespace
 
 TEST_CASE("recent directories share one compact top row with the other quick actions") {
-    for (const int width : {1000, 1600}) {
+    for (const int width : {600, 1600}) {
         CAPTURE(width);
         RecentHistory history;
         auto &welcome = history.welcome;
@@ -2509,7 +2509,11 @@ TEST_CASE("recent directories share one compact top row with the other quick act
             const auto *button = buttonWithText(welcome, caption);
             REQUIRE(button);
             CHECK(button->isVisible());
-            CHECK(button->width() == button->sizeHint().width());
+            CHECK(button->width() >= button->sizeHint().width());
+            if (caption == "Other Directory...")
+                CHECK(button->width() == button->sizeHint().width());
+            else
+                CHECK(button->size() == history.recents->size());
             if (!initial.isEmpty()) {
                 CHECK(button->y() == initial.first().y());
                 CHECK(button->x() > initial.last().right());
