@@ -174,6 +174,8 @@ void MainWindow::clampFrameIfNeeded() {
 
 void MainWindow::beginOperation(Operation operation) {
     Q_ASSERT(!operationActive() && operation != Operation::None);
+    // Started in the analysis view, for example a rescan: no welcome entry belongs to it.
+    if (viewStack_->currentWidget() != welcomeWidget_) welcomeWidget_->clearInitiator();
     activeOp_ = operation;
     ++opGeneration_;
     welcomeWidget_->setBusy(true);

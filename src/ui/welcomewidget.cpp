@@ -316,7 +316,7 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
         btn->setIconSize(iconSize);
         btn->setMinimumHeight(60);
         btn->setAutoDefault(true);
-        connect(btn, &QPushButton::clicked, this, [this, btn] { initiator_ = btn; });
+        connect(btn, &QPushButton::clicked, this, [this, btn] { initiator_ = {.quickAction = btn}; });
         actionRow->addWidget(btn);
         return btn;
     };
@@ -378,9 +378,6 @@ WelcomeWidget::WelcomeWidget(QWidget *parent)
 }
 
 void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::vector<DriveInfo> &drives) {
-    const auto *previous = dynamic_cast<const FileSystemButton *>(initiator_.data());
-    const QString device = previous ? previous->device() : QString();
-    const QString mountPoint = previous ? previous->mountPoint() : QString();
     clearLayout(fsLayout_);
 
     const bool grouped =
@@ -399,15 +396,6 @@ void WelcomeWidget::populate(const std::vector<VolumeInfo> &volumes, const std::
         });
     } else {
         addFileSystemSection({}, volumes, [](const VolumeInfo &) { return true; });
-    }
-
-    if (!device.isEmpty()) {
-        for (auto *button : findChildren<QPushButton *>()) {
-            const auto *entry = dynamic_cast<const FileSystemButton *>(button);
-            if (!entry || entry->device() != device) continue;
-            // A share can be mounted twice, so prefer the same mount point. Mounting a device changes it.
-            if (!initiator_ || entry->mountPoint() == mountPoint) initiator_ = button;
-        }
     }
 
     setBusy(busy_, busyStatus_);
@@ -451,7 +439,9 @@ void WelcomeWidget::addFileSystemSection(const QString &title,
 
         auto *btn = new FileSystemButton(volume);
         btn->setFont(fsFont);
-        connect(btn, &QPushButton::clicked, this, [this, btn] { initiator_ = btn; });
+        connect(btn, &QPushButton::clicked, this, [this, btn] {
+            initiator_ = {.device = btn->device(), .mountPoint = btn->mountPoint()};
+        });
 
         if (volume.mounted) {
             const QString mountPoint = QString::fromStdString(volume.mountPoint);
@@ -516,7 +506,7 @@ bool WelcomeWidget::eventFilter(QObject *watched, QEvent *event) {
 
 void WelcomeWidget::openRecentDirectory(const QString &path) {
     if (QFileInfo(path).isDir()) {
-        initiator_ = recentsButton_;
+        initiator_ = {.quickAction = recentsButton_};
         emit scanRequested(path);
         return;
     }
@@ -567,7 +557,14 @@ void WelcomeWidget::refreshAfterRemoval() {
 }
 
 void WelcomeWidget::focusInitiator() {
-    auto *target = initiator_ && initiator_->isEnabled() ? initiator_.data() : homeButton_;
+    auto *target = initiator_.quickAction;
+    for (auto *button : findChildren<QPushButton *>()) {
+        const auto *entry = dynamic_cast<const FileSystemButton *>(button);
+        if (!entry || entry->device() != initiator_.device) continue;
+        // A share can be mounted twice, so prefer the same mount point. Mounting a device changes it.
+        if (!target || entry->mountPoint() == initiator_.mountPoint) target = button;
+    }
+    if (!target || !target->isEnabled()) target = homeButton_;
     target->setFocus(Qt::OtherFocusReason);
     // Refreshed entries are shown and laid out later. Finish that first, or the scroll range is still the old one.
     QMetaObject::invokeMethod(target, [this, target] {
@@ -577,18 +574,19 @@ void WelcomeWidget::focusInitiator() {
 }
 
 void WelcomeWidget::setBusy(bool busy, const QString &status) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
     // The refresh repeats the status.
-    if (!status.isEmpty() && status != busyStatus_) {
-        QAccessibleAnnouncementEvent event(statusLabel_, status);
-        QAccessible::updateAccessibility(&event);
-    }
-#endif
+    [[maybe_unused]] const bool announce = busy && !status.isEmpty() && status != busyStatus_;
     busy_ = busy;
     busyStatus_ = status;
 
     statusLabel_->setText(status);
     statusLabel_->setVisible(busy_ && !busyStatus_.isEmpty());
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+    if (announce) {
+        QAccessibleAnnouncementEvent event(statusLabel_, busyStatus_);
+        QAccessible::updateAccessibility(&event);
+    }
+#endif
 
     if (busy_) recentsButton_->menu()->close();
     for (auto *button : findChildren<QPushButton *>())

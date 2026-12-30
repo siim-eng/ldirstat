@@ -534,6 +534,21 @@ struct OperationTest {
         waitUntil([&] { return !window.operationActive(); });
     }
 
+    // Also closes the message box that the operation ends with, and returns its title.
+    QString finishWithMessage() {
+        QString title;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) return;
+            title = box->windowTitle();
+            box->close();
+        });
+        timer.start(10);
+        waitUntil([&] { return !window.operationActive() && !title.isEmpty(); });
+        return title;
+    }
+
     // Saves the shown scan and returns the path of the file.
     QString savedFile() {
         const QString path = tools.filePath("scan.json.gz");
@@ -558,6 +573,9 @@ struct OperationTest {
     void mountStartsOneScan();
     void failedMountReturnsToEntry();
     void endedScanReturnsToEntry();
+    void entryMissingDuringScan();
+    void scanAfterMountReturnsToEntry();
+    void rescanForgetsEarlierEntry();
     void failedOpenReturnsToWelcome();
     void removalOfReplacedScan();
     void staleRemovalResult();
@@ -2281,6 +2299,56 @@ void OperationTest::endedScanReturnsToEntry() {
     QFile::setPermissions(target, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 }
 
+void OperationTest::entryMissingDuringScan() {
+    const QString target = dir.filePath("missing"); // so the scan fails
+    const FakeStorage storage(tools, FakeStorage::device(target));
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    window.onOverview();
+    fileSystemButton(welcome, "/dev/fake2")->click();
+    REQUIRE(window.activeOp_ == Operation::Scan);
+
+    // Overview can refresh the list while the scan runs.
+    writeFile(tools.filePath("devices"), "\n");
+    window.onOverview();
+    CHECK_FALSE(fileSystemButton(welcome, "/dev/fake2"));
+    writeFile(tools.filePath("devices"), FakeStorage::device(target));
+
+    CHECK(finishWithMessage() == "Scan Failed");
+    auto *entry = fileSystemButton(welcome, "/dev/fake2");
+    REQUIRE(entry);
+    CHECK(window.focusWidget() == entry);
+}
+
+void OperationTest::scanAfterMountReturnsToEntry() {
+    const QString target = dir.filePath("missing"); // so the scan fails
+    const FakeStorage storage(tools, FakeStorage::device());
+    storage.onMount(FakeStorage::device(target), "exit 0");
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    window.onOverview();
+    fileSystemButton(welcome, "/dev/fake2")->click();
+    CHECK(finishWithMessage() == "Scan Failed");
+    CHECK(window.lastScanPath_ == target);
+    auto *entry = fileSystemButton(welcome, "/dev/fake2");
+    REQUIRE(entry);
+    CHECK(window.focusWidget() == entry);
+}
+
+void OperationTest::rescanForgetsEarlierEntry() {
+    const FakeStorage storage(tools, FakeStorage::device());
+    storage.onMount(FakeStorage::device(), "exit 1");
+    const WelcomeWidget &welcome = *window.welcomeWidget_;
+    window.onOverview();
+    fileSystemButton(welcome, "/dev/fake2")->click();
+    CHECK(finishWithMessage() == "Mount Failed");
+    window.onOverview(); // Back
+    window.rescanAction_->trigger();
+    REQUIRE(window.activeOp_ == Operation::Scan);
+    REQUIRE(window.scanThread_->wait(5000));
+    window.onStopScan();
+    finishOperation();
+    CHECK(window.focusWidget() == buttonWithText(welcome, "Home"));
+}
+
 void OperationTest::failedOpenReturnsToWelcome() {
     const QString path = savedFile();
     window.onOverview();
@@ -2339,6 +2407,18 @@ TEST_CASE("a stopped or failed scan returns to the entry that started it and lea
     OperationTest().endedScanReturnsToEntry();
 }
 
+TEST_CASE("a failed scan returns to its entry although a refresh missed the device meanwhile") {
+    OperationTest().entryMissingDuringScan();
+}
+
+TEST_CASE("a failed scan after a mount returns to the entry that was mounted") {
+    OperationTest().scanAfterMountReturnsToEntry();
+}
+
+TEST_CASE("a stopped rescan does not return to the entry of an earlier action") {
+    OperationTest().rescanForgetsEarlierEntry();
+}
+
 TEST_CASE("the welcome screen keeps the focus when a dialog is cancelled or a saved scan is not opened") {
     OperationTest().failedOpenReturnsToWelcome();
 }
@@ -2386,15 +2466,18 @@ TEST_CASE("the welcome screen finds the entry that started an action after a ref
 }
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-TEST_CASE("the welcome screen announces each status once") {
+TEST_CASE("the welcome screen announces each status once, when it is shown") {
     static QStringList announced;
     announced.clear();
     WelcomeWidget welcome;
+    welcome.show();
     const bool active = QAccessible::isActive();
     QAccessible::setActive(true);
     const auto previous = QAccessible::installUpdateHandler([](QAccessibleEvent *event) {
-        if (event->type() == QAccessible::Announcement)
-            announced << static_cast<QAccessibleAnnouncementEvent *>(event)->message();
+        if (event->type() != QAccessible::Announcement) return;
+        const auto message = static_cast<QAccessibleAnnouncementEvent *>(event)->message();
+        const auto *label = qobject_cast<QLabel *>(event->object());
+        announced << (label && label->isVisible() && label->text() == message ? message : "not shown: " + message);
     });
     welcome.setBusy(true);
     welcome.setBusy(true, "Mounting /dev/test...");
@@ -2403,6 +2486,8 @@ TEST_CASE("the welcome screen announces each status once") {
     welcome.setBusy(false);
     CHECK(announced == QStringList{"Mounting /dev/test..."});
     welcome.setBusy(true, "Mounting /dev/test...");
+    CHECK(announced.size() == 2);
+    welcome.setBusy(false, "Ignored");
     CHECK(announced.size() == 2);
     QAccessible::installUpdateHandler(previous);
     QAccessible::setActive(active);

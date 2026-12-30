@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QPointer>
 #include <QWidget>
 
 #include <functional>
@@ -30,6 +29,7 @@ public:
     void setOpenSavedScanBlocked(const QString &reason);
     // Focuses the entry that started the last action, or Home if it is unavailable. Call it after the lists are refreshed.
     void focusInitiator();
+    void clearInitiator() { initiator_ = {}; }
 
 signals:
     void scanRequested(const QString &path);
@@ -55,7 +55,14 @@ private:
     QPushButton *recentsButton_ = nullptr;
     bool busy_ = false;
     QString busyStatus_;
-    QPointer<QPushButton> initiator_;
+
+    // Every refresh replaces the filesystem buttons, so an entry is remembered by its device and mount point.
+    struct Initiator {
+        QPushButton *quickAction = nullptr;
+        QString device;
+        QString mountPoint;
+    };
+    Initiator initiator_;
 };
 
 } // namespace ldirstat
