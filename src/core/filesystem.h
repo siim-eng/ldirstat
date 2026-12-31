@@ -57,6 +57,9 @@ struct VolumeInfo {
     bool hotplug = false;
     bool readOnly = false;
     std::string drivePath; // the DriveInfo it is stored on; empty when unknown or not a single drive
+    // Positive evidence from the device stack. A false flag means the layer was not detected.
+    bool encrypted = false;
+    bool lvm = false;
 };
 
 struct DriveInfo {
@@ -73,7 +76,8 @@ struct DriveInfo {
 // Reads mounted filesystems and a unified welcome-screen volume list.
 class FileSystems {
 public:
-    // Reads /proc/self/mountinfo and lsblk. Skips stat/statvfs on network mounts so a stalled share cannot block.
+    // Reads /proc/self/mountinfo, lsblk and device mapper UUIDs from sysfs.
+    // Skips stat/statvfs on network mounts so a stalled share cannot block.
     void refresh();
 
     // Compatibility wrapper for existing callers.

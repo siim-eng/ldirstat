@@ -298,7 +298,6 @@ void mergeLocalVolume(VolumeInfo &dst, const VolumeInfo &src) {
     dst.removable = dst.removable || src.removable;
     dst.hotplug = dst.hotplug || src.hotplug;
     dst.readOnly = dst.readOnly || src.readOnly;
-    if (dst.drivePath != src.drivePath) dst.drivePath.clear(); // listed below several parents
 }
 
 // Empty when lsblk is missing or fails.
@@ -347,17 +346,136 @@ bool isMmcBootArea(std::string_view name) {
     return name.starts_with("mmcblk") && (name.ends_with("boot0") || name.ends_with("boot1"));
 }
 
+// lsblk calls every CRYPT-* mapping "crypt", including VERITY and INTEGRITY.
+// Only a recognized encryption subtype establishes that this layer encrypts data.
+bool isEncryptedMapping(const std::string &sysBlock, const std::string &name) {
+    if (sysBlock.empty() || !name.starts_with("dm-") || !parseNumber(std::string_view(name).substr(3))) return false;
+    std::ifstream file(sysBlock + '/' + name + "/dm/uuid");
+    std::string uuid;
+    if (!std::getline(file, uuid)) return false;
+    return uuid.starts_with("CRYPT-LUKS1-") || uuid.starts_with("CRYPT-LUKS2-") || uuid.starts_with("CRYPT-PLAIN-")
+           || uuid.starts_with("CRYPT-TCRYPT-") || uuid.starts_with("CRYPT-BITLK-") || uuid.starts_with("CRYPT-FVAULT2-")
+           || uuid.starts_with("CRYPT-LOOPAES-");
+}
+
+// lsblk identifies a volume by path, but names its parent by kernel name. Keep the intermediate
+// devices too, even when they have no filesystem of their own.
+class BlockDevices {
+public:
+    void add(const std::string &path,
+             const std::string &kernelName,
+             const std::string &parent,
+             const std::string &type,
+             bool physical) {
+        const auto [it, added] = devices_.try_emplace(path);
+        auto &device = it->second;
+        if (!kernelName.empty()) {
+            const auto [name, unique] = byName_.emplace(kernelName, &device);
+            if (!unique && name->second != &device) name->second = nullptr;
+        }
+        if (added) {
+            device.type = type;
+            device.kernelName = kernelName;
+        } else {
+            if (device.type != type) device.type.clear();
+            if (device.kernelName != kernelName) device.kernelName.clear();
+        }
+        device.physical = device.physical || physical;
+        // An empty PKNAME is a missing branch, even if another row supplies a parent.
+        if (std::ranges::find(device.parents, parent) == device.parents.end()) device.parents.push_back(parent);
+    }
+
+    void resolve(const std::string &sysBlock) {
+        std::vector<Device *> ready;
+        for (auto &[path, device] : devices_) {
+            if (device.type == "disk" && device.physical) device.storage.drivePath = path;
+            device.storage.lvm = device.type == "lvm";
+            device.storage.encrypted =
+                device.type == "crypt" && find(device.kernelName) == &device && isEncryptedMapping(sysBlock, device.kernelName);
+            if (device.type == "part" || device.type == "lvm" || device.type == "crypt") {
+                for (const auto &name : device.parents) {
+                    if (auto *parent = find(name)) {
+                        parent->children.push_back(&device);
+                        ++device.pending;
+                    } else {
+                        device.common = Storage{}; // A missing or ambiguous parent confirms nothing.
+                    }
+                }
+            }
+            if (!device.pending) ready.push_back(&device);
+        }
+
+        // Resolve shared ancestors once, parents first. Devices in or depending on a cycle
+        // never become ready and keep only their directly observed properties.
+        while (!ready.empty()) {
+            auto &device = *ready.back();
+            ready.pop_back();
+            if (device.common) {
+                device.storage.drivePath = device.common->drivePath;
+                device.storage.encrypted = device.storage.encrypted || device.common->encrypted;
+                device.storage.lvm = device.storage.lvm || device.common->lvm;
+            }
+            for (auto *child : device.children) {
+                if (child->common)
+                    child->common->keepCommon(device.storage);
+                else
+                    child->common = device.storage;
+                if (--child->pending == 0) ready.push_back(child);
+            }
+        }
+    }
+
+    void apply(VolumeInfo &volume) const {
+        const auto &storage = devices_.at(volume.devicePath).storage;
+        volume.drivePath = storage.drivePath;
+        volume.encrypted = storage.encrypted;
+        volume.lvm = storage.lvm;
+    }
+
+private:
+    struct Storage {
+        std::string_view drivePath;
+        bool encrypted = false;
+        bool lvm = false;
+
+        void keepCommon(const Storage &other) {
+            if (drivePath != other.drivePath) drivePath = {};
+            encrypted = encrypted && other.encrypted;
+            lvm = lvm && other.lvm;
+        }
+    };
+    struct Device {
+        std::string kernelName;
+        std::string type;
+        bool physical = false;
+        std::vector<std::string> parents;
+        std::vector<Device *> children;
+        size_t pending = 0;
+        Storage storage;
+        std::optional<Storage> common; // Intersection of the parents resolved so far.
+    };
+
+    Device *find(const std::string &name) const {
+        const auto it = byName_.find(name);
+        return it == byName_.end() ? nullptr : it->second;
+    }
+
+    std::unordered_map<std::string, Device> devices_;
+    std::unordered_map<std::string, Device *> byName_;
+};
+
 // Adds the physical drives and recognized filesystems from `lsblk -P` output. Returns the devices, as the mount table
 // names them, that these filesystems cover.
 std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
                                                    const std::vector<MountInfo> &mounts,
                                                    std::vector<VolumeInfo> &volumes,
-                                                   std::vector<DriveInfo> &drives) {
+                                                   std::vector<DriveInfo> &drives,
+                                                   const std::string &sysBlock) {
     std::unordered_set<std::string> covered;
     const size_t firstVolume = volumes.size();
     std::unordered_map<std::string, std::string> fields;
     std::unordered_map<std::string, size_t> byDevice;
-    std::unordered_map<std::string, std::string> diskPaths; // by kernel name
+    BlockDevices devices;
 
     std::string line;
     while (std::getline(output, line)) {
@@ -373,11 +491,8 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
         // zram, nbd and ZFS volumes are disks to lsblk too, but no bus or driver follows "block" in their chain.
         const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos
                               && !isMmcBootArea(kernelName.empty() ? devicePath : kernelName);
+        devices.add(devicePath, kernelName, fields["PKNAME"], type, physical);
         if (physical) {
-            if (!kernelName.empty()) {
-                const auto [it, added] = diskPaths.emplace(kernelName, devicePath);
-                if (!added && it->second != devicePath) it->second.clear(); // ambiguous partition parent
-            }
             // A whole disk is identifiable by path even without a kernel name. Repeated rows can fill gaps.
             auto it = std::ranges::find(drives, devicePath, &DriveInfo::devicePath);
             auto &drive = it == drives.end() ? drives.emplace_back() : *it;
@@ -408,9 +523,6 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
         volume.removable = fields["RM"] == "1";
         volume.hotplug = fields["HOTPLUG"] == "1";
         volume.readOnly = fields["RO"] == "1";
-        if (physical) volume.drivePath = devicePath;
-        // Resolve partition parents below, when every drive is known.
-        if (type == "part") volume.drivePath = fields["PKNAME"];
 
         for (const std::string &mountPoint : mountPoints) {
             volume.mounted = true;
@@ -432,6 +544,8 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
             mergeLocalVolume(volumes[it->second], volume);
     }
 
+    devices.resolve(sysBlock);
+
     // Devices that share a UUID are members of one Btrfs filesystem, which no single drive holds.
     std::unordered_map<std::string, int> btrfsMembers;
     for (size_t i = firstVolume; i < volumes.size(); ++i)
@@ -439,10 +553,7 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
 
     for (size_t i = firstVolume; i < volumes.size(); ++i) {
         VolumeInfo &volume = volumes[i];
-        if (volume.drivePath != volume.devicePath) {
-            const auto disk = diskPaths.find(volume.drivePath);
-            volume.drivePath = disk == diskPaths.end() ? std::string{} : disk->second;
-        }
+        devices.apply(volume);
         // A Btrfs member identifies its drive even when we cannot assign the whole filesystem to it.
         // Without a UUID we cannot rule out other members.
         if (volume.fsType == "btrfs" && (volume.uuid.empty() || btrfsMembers[volume.uuid] > 1)) {
@@ -487,7 +598,8 @@ void appendMountedVolumes(const std::vector<MountInfo> &mounts,
 
 std::vector<VolumeInfo> mountdetail::mergeVolumes(const std::vector<MountInfo> &mounts,
                                                   std::istream &lsblk,
-                                                  std::vector<DriveInfo> &drives) {
+                                                  std::vector<DriveInfo> &drives,
+                                                  const std::string &sysBlock) {
     std::vector<VolumeInfo> volumes;
     volumes.reserve(mounts.size() + 8);
 
@@ -496,7 +608,7 @@ std::vector<VolumeInfo> mountdetail::mergeVolumes(const std::vector<MountInfo> &
         volumes.push_back(volumeFromMount(mount));
     }
 
-    const auto covered = appendLsblkVolumes(lsblk, mounts, volumes, drives);
+    const auto covered = appendLsblkVolumes(lsblk, mounts, volumes, drives, sysBlock);
     appendMountedVolumes(mounts, covered, volumes);
     return volumes;
 }

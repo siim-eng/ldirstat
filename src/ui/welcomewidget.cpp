@@ -291,10 +291,18 @@ public:
         if (!volume.mounted && volume.readOnly) state += WelcomeWidget::tr(" (read-only)");
         const auto title = volumeTitle(volume);
         details_ = QStringLiteral("%1\n%2\n%3").arg(title, device_, state);
+        auto description = volume.mounted ? WelcomeWidget::tr("Scan %1. %2").arg(mountPoint_, capacity_.text)
+                                          : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device_, state, capacity_.text);
+        QStringList layers;
+        if (volume.encrypted) layers << WelcomeWidget::tr("Encrypted");
+        if (volume.lvm) layers << WelcomeWidget::tr("LVM");
+        if (!layers.isEmpty()) {
+            const auto text = layers.join(QStringLiteral(" · "));
+            details_ += '\n' + text;
+            description += QStringLiteral(". ") + text;
+        }
         setAccessibleName(title + ' ' + device_);
-        setAccessibleDescription(volume.mounted
-                                     ? WelcomeWidget::tr("Scan %1. %2").arg(mountPoint_, capacity_.text)
-                                     : WelcomeWidget::tr("Mount and scan %1. %2. %3").arg(device_, state, capacity_.text));
+        setAccessibleDescription(description);
         if (!volume.mounted) capacity_.text += '\n' + WelcomeWidget::tr("Mount and Scan");
         setText(escapeMnemonics(details_ + '\n' + capacity_.text));
         // QTextLayout takes a single paragraph with explicit line separators.

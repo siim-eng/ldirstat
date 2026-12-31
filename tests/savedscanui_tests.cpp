@@ -16,6 +16,7 @@
 #include "jobprogressdialog.h"
 #include "mainwindow.h"
 #include "modifiedtimehistogramdialog.h"
+#include "mountinfo_p.h"
 #include "mountspacebar.h"
 #include "recentdirectories.h"
 #include "savedscan/savedscan.h"
@@ -72,6 +73,7 @@
 #include <map>
 #include <memory>
 #include <semaphore>
+#include <sstream>
 #include <stop_token>
 #include <utility>
 #include <vector>
@@ -571,6 +573,7 @@ struct OperationTest {
     void staleScanResult();
     void staleMountResult();
     void fileSystemsBelowTheirDrive();
+    void encryptedLogicalVolume();
     void failedMount();
     void mountStartsOneScan();
     void failedMountReturnsToEntry();
@@ -1845,9 +1848,11 @@ TEST_CASE("the welcome screen keeps a capacity bar inside one accessible filesys
     welcome.setPalette(capacityPalette());
     auto volume = measuredVolume();
     volume.drivePath = "/dev/disk";
+    volume.encrypted = true;
     auto other = volume;
     other.devicePath = "/dev/other";
     other.mounted = false;
+    other.encrypted = false;
     other.mountPoint.clear();
     welcome.populate({volume, other}, {{.devicePath = "/dev/disk"}});
     welcome.show();
@@ -1872,6 +1877,10 @@ TEST_CASE("the welcome screen keeps a capacity bar inside one accessible filesys
     CHECK(button->accessibleDescription().contains("/data"));
     CHECK(button->accessibleDescription().contains("10% available"));
     CHECK(button->accessibleDescription().contains("Scan"));
+    CHECK(button->text().contains("\nEncrypted\n"));
+    CHECK(button->accessibleDescription().contains("Encrypted"));
+    CHECK_FALSE(button->text().contains("LVM"));
+    CHECK_FALSE(unmounted->text().contains("Encrypted"));
     QTest::keyClick(button, Qt::Key_Tab);
     CHECK(unmounted->hasFocus());
     CHECK(unmounted->accessibleDescription().contains("/dev/other"));
@@ -2370,6 +2379,60 @@ TEST_CASE("welcome discovery retries with the old columns only when lsblk fails"
     CHECK(fs.drives().front().devicePath == "/dev/fake");
     CHECK(fs.drives().front().model == "Backup");
     CHECK_FALSE(fs.drives().front().rotational.has_value());
+}
+
+void OperationTest::encryptedLogicalVolume() {
+    const QByteArray disk =
+        "PATH=\"/dev/fake\" KNAME=\"fake\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"Disk\"\n"
+        "PATH=\"/dev/fake1\" KNAME=\"fake1\" PKNAME=\"fake\" TYPE=\"part\" FSTYPE=\"crypto_LUKS\"\n";
+    const QByteArray mapping = "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"fake1\" TYPE=\"crypt\" FSTYPE=\"LVM2_member\"\n";
+    const QByteArray volume = "PATH=\"/dev/mapper/test-data\" KNAME=\"dm-1\" PKNAME=\"dm-0\" TYPE=\"lvm\" FSTYPE=\"ext4\"";
+    const auto mountPoint = dir.filePath("dir");
+    const QByteArray mounted = volume + " MOUNTPOINTS=\"" + QFile::encodeName(mountPoint) + "\"\n";
+    const FakeStorage storage(tools, disk + volume + '\n');
+    storage.onMount(disk + mounted, "exit 0");
+    // Supply the mapper UUID from the fixture, independent of the host's dm-0.
+    REQUIRE(QDir(tools.path()).mkpath("dm-0/dm"));
+    writeFile(tools.filePath("dm-0/dm/uuid"), "CRYPT-LUKS2-test-pv\n");
+    std::istringstream rows((disk + mapping + volume).toStdString());
+    std::vector<DriveInfo> drives;
+    const auto volumes = mountdetail::mergeVolumes({}, rows, drives, tools.path().toStdString());
+    MainWindow opened(nullptr, false);
+    opened.welcomeWidget_->populate(volumes, drives);
+    opened.show();
+    const auto &welcome = *opened.welcomeWidget_;
+    const auto device = QStringLiteral("/dev/mapper/test-data");
+    auto *entry = buttonIn(labelWith(welcome, "Disk"), device);
+    REQUIRE(entry);
+    CHECK(entry->text().contains("\nEncrypted · LVM\n"));
+    CHECK(entry->accessibleDescription().contains("Encrypted · LVM"));
+    CHECK(entry->accessibleDescription().contains("Mount and scan"));
+    CHECK_FALSE(fileSystemButton(welcome, "/dev/fake1"));
+    CHECK_FALSE(fileSystemButton(welcome, "/dev/mapper/pv"));
+    CHECK_FALSE(QFile::exists(tools.filePath("calls")));
+    QTest::keyClick(entry, Qt::Key_Return);
+    waitUntil([&] { return !opened.operationActive(); });
+    CHECK(opened.lastScanPath_ == mountPoint);
+    REQUIRE(opened.currentRoot_.valid());
+
+    // The next refresh cannot see the encrypted parent. The logical volume is still usable.
+    opened.onOverview();
+    entry = buttonIn(labelWith(welcome, "Other File Systems"), device);
+    REQUIRE(entry);
+    CHECK(entry->text().contains("\nLVM\n"));
+    CHECK_FALSE(entry->text().contains("Encrypted"));
+    CHECK(entry->accessibleDescription().contains("LVM"));
+    CHECK_FALSE(entry->accessibleDescription().contains("Encrypted"));
+    CHECK(entry->accessibleDescription().contains(mountPoint));
+    QTest::keyClick(entry, Qt::Key_Space);
+    waitUntil([&] { return !opened.operationActive(); });
+    CHECK(opened.lastScanPath_ == mountPoint);
+    CHECK(opened.isGraphPageVisible());
+    CHECK(readFile(tools.filePath("calls")) == "mount -b /dev/mapper/test-data\n");
+}
+
+TEST_CASE("the welcome screen identifies encrypted LVM storage and keeps the scan target after partial discovery") {
+    OperationTest().encryptedLogicalVolume();
 }
 
 void OperationTest::mountStartsOneScan() {

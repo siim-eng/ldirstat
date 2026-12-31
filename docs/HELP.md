@@ -20,6 +20,8 @@ The list is saved in `~/.config/LDirStat/LDirStat.conf`.
 
 Below the quick actions, filesystems appear under their drive when LDirStat can identify the connection. If two drives have the same model, their headings include device paths such as `/dev/sda` and `/dev/sdb` to tell them apart.
 
+**Encrypted** means LDirStat detected encryption on the storage backing a filesystem. **LVM** means the filesystem uses a logical volume. Both labels can appear together. A missing label means LDirStat could not confirm that property. LDirStat never unlocks storage during discovery.
+
 Select the information button beside a drive to see its hardware details and where each filesystem is mounted. You can also use **Tab** to focus the button and **Enter** or **Space** to open it. Press **Esc** or click outside to close the details. Inspecting a drive never starts a scan or mounts a filesystem.
 
 **No recognized filesystem** means LDirStat could not identify a filesystem to scan on that drive. The drive may still contain data.

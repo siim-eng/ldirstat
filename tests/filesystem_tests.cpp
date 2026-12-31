@@ -32,13 +32,31 @@ MountInfo mounted(const std::string &device, const std::string &mountPoint, cons
     return mount;
 }
 
+struct SysBlock {
+    std::string root = (std::filesystem::temp_directory_path() / "ldirstat-sysfs-XXXXXX").string();
+
+    SysBlock() { REQUIRE(::mkdtemp(root.data()) != nullptr); }
+    ~SysBlock() {
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+    }
+    SysBlock(const SysBlock &) = delete;
+    SysBlock &operator=(const SysBlock &) = delete;
+
+    void setUuid(const std::string &name, const std::string &uuid) const {
+        const auto dir = std::filesystem::path(root) / name / "dm";
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "uuid") << uuid << '\n';
+    }
+};
+
 struct Lsblk {
     std::vector<DriveInfo> drives;
     std::vector<VolumeInfo> volumes;
 
-    explicit Lsblk(const std::string &rows, const std::vector<MountInfo> &mounts = {}) {
+    explicit Lsblk(const std::string &rows, const std::vector<MountInfo> &mounts = {}, const std::string &sysBlock = {}) {
         std::istringstream output(rows);
-        volumes = mountdetail::mergeVolumes(mounts, output, drives);
+        volumes = mountdetail::mergeVolumes(mounts, output, drives, sysBlock);
     }
 
     std::vector<std::string> mountPoints() const {
@@ -355,6 +373,8 @@ TEST_CASE("sparse and repeated drive rows keep known attributes and leave missin
 }
 
 TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-luks");
     const Lsblk result(
         "PATH=\"/dev/sda\" KNAME=\"sda\" PKNAME=\"\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"exfat\" SIZE=\"64\" "
         "MODEL=\"   \"\n"
@@ -375,28 +395,205 @@ TEST_CASE("only a filesystem on a single known disk is linked to a drive") {
         "PATH=\"/dev/sdb2\" KNAME=\"sdb2\" PKNAME=\"sdb\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
         "PATH=\"/dev/sdc2\" KNAME=\"sdc2\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"pool\"\n"
         "PATH=\"/dev/sdc3\" KNAME=\"sdc3\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"single\"\n"
-        "PATH=\"/dev/sdc4\" KNAME=\"sdc4\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"\"\n");
+        "PATH=\"/dev/sdc4\" KNAME=\"sdc4\" PKNAME=\"sdc\" TYPE=\"part\" FSTYPE=\"btrfs\" UUID=\"\"\n",
+        {},
+        sys.root);
     REQUIRE(result.drives.size() == 3);
     CHECK(result.drives[0].model.empty());
     CHECK(result.drives[1].sizeBytes == 0);
 
     CHECK(result.volume("/dev/sda").drivePath == "/dev/sda");
+    CHECK_FALSE(result.volume("/dev/sda").encrypted);
+    CHECK_FALSE(result.volume("/dev/sda").lvm);
+    const auto &encrypted = result.volume("/dev/mapper/luks");
+    CHECK(encrypted.drivePath == "/dev/sdb");
+    CHECK(encrypted.encrypted);
+    CHECK_FALSE(encrypted.lvm);
+    const auto &logical = result.volume("/dev/mapper/vg-lv");
+    CHECK(logical.drivePath == "/dev/sdb");
+    CHECK_FALSE(logical.encrypted);
+    CHECK(logical.lvm);
     CHECK(result.volume("/dev/sdc3").drivePath == "/dev/sdc");
-    const std::vector<std::string> unlinked = {"/dev/mapper/luks",
-                                               "/dev/mapper/vg-lv",
-                                               "/dev/md0",
-                                               "/dev/md1p1",
-                                               "/dev/loop0",
-                                               "/dev/orphan1",
-                                               "/dev/shared1",
-                                               "/dev/sdb2",
-                                               "/dev/sdc2",
-                                               "/dev/sdc4"};
+    const std::vector<std::string> unlinked =
+        {"/dev/md0", "/dev/md1p1", "/dev/loop0", "/dev/orphan1", "/dev/shared1", "/dev/sdb2", "/dev/sdc2", "/dev/sdc4"};
     for (const auto &path : unlinked) {
         CAPTURE(path);
         CHECK(result.volume(path).drivePath.empty());
     }
-    CHECK(result.volumes.size() == unlinked.size() + 2);
+    CHECK(result.volumes.size() == unlinked.size() + 4);
+}
+
+TEST_CASE("the device mapper UUID distinguishes encryption from integrity-only mappings") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-VERITY-test-verified");
+    sys.setUuid("dm-1", "CRYPT-INTEGRITY-test-checked");
+    sys.setUuid("dm-2", "CRYPT-LUKS2-test-secret");
+    sys.setUuid("dm-3", "CRYPT-UNKNOWN-test-unknown");
+    const Lsblk result(
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/mapper/verified\" KNAME=\"dm-0\" PKNAME=\"sda\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/checked\" KNAME=\"dm-1\" PKNAME=\"sda\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/secret\" KNAME=\"dm-2\" PKNAME=\"sda\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/unknown\" KNAME=\"dm-3\" PKNAME=\"sda\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/missing\" KNAME=\"dm-4\" PKNAME=\"sda\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n",
+        {},
+        sys.root);
+    REQUIRE(result.volumes.size() == 5);
+    for (const auto &volume : result.volumes) {
+        CAPTURE(volume.devicePath);
+        CHECK(volume.encrypted == (volume.devicePath == "/dev/mapper/secret"));
+        CHECK(volume.drivePath == "/dev/sda");
+    }
+}
+
+TEST_CASE("verity inherits the storage shared by its data and hash volumes") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-pv");
+    sys.setUuid("dm-3", "CRYPT-VERITY-test-verified");
+    const Lsblk result(
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"sda\" TYPE=\"crypt\"\n"
+        "PATH=\"/dev/mapper/data\" KNAME=\"dm-1\" PKNAME=\"dm-0\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/hash\" KNAME=\"dm-2\" PKNAME=\"dm-0\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/verified\" KNAME=\"dm-3\" PKNAME=\"dm-1\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n"
+        "PATH=\"/dev/mapper/verified\" KNAME=\"dm-3\" PKNAME=\"dm-2\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n",
+        {},
+        sys.root);
+    REQUIRE(result.volumes.size() == 1);
+    const auto &verified = result.volume("/dev/mapper/verified");
+    CHECK(verified.encrypted);
+    CHECK(verified.lvm);
+    CHECK(verified.drivePath == "/dev/sda");
+}
+
+TEST_CASE("encrypted logical volumes keep their filesystem and drive in either layer order") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-pv");
+    sys.setUuid("dm-4", "CRYPT-LUKS1-test-archive");
+    const std::string disk =
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/sda1\" KNAME=\"sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"crypto_LUKS\"\n"
+        "PATH=\"/dev/sda2\" KNAME=\"sda2\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"LVM2_member\"\n"
+        "PATH=\"/dev/sda3\" KNAME=\"sda3\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"crypto_LUKS\"\n"; // locked
+    const std::string mappings =
+        "PATH=\"/dev/mapper/home\" KNAME=\"dm-1\" PKNAME=\"dm-0\" TYPE=\"lvm\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/home\"\n"
+        "PATH=\"/dev/mapper/data\" KNAME=\"dm-2\" PKNAME=\"dm-0\" TYPE=\"lvm\" FSTYPE=\"xfs\"\n"
+        "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"sda1\" TYPE=\"crypt\" FSTYPE=\"LVM2_member\"\n"
+        "PATH=\"/dev/mapper/lv\" KNAME=\"dm-3\" PKNAME=\"sda2\" TYPE=\"lvm\" FSTYPE=\"crypto_LUKS\"\n"
+        "PATH=\"/dev/mapper/archive\" KNAME=\"dm-4\" PKNAME=\"dm-3\" TYPE=\"crypt\" FSTYPE=\"ext4\"\n";
+    const Lsblk result(mappings + disk + mappings, {mounted("/dev/dm-1", "/home")}, sys.root);
+    REQUIRE(result.volumes.size() == 3);
+    for (const auto &volume : result.volumes) {
+        CAPTURE(volume.devicePath);
+        CHECK(volume.encrypted);
+        CHECK(volume.lvm);
+        CHECK(volume.drivePath == "/dev/sda");
+    }
+    const auto &home = result.volume("/dev/mapper/home");
+    CHECK(home.mountPoint == "/home");
+    CHECK(home.availBytes == 400);
+    CHECK_FALSE(result.volume("/dev/mapper/data").mounted);
+    CHECK_FALSE(result.volume("/dev/mapper/archive").mounted);
+}
+
+TEST_CASE("a thin logical volume inherits the encrypted drive shared by pool data and metadata") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-pv");
+    const Lsblk result(
+        "PATH=\"/dev/mapper/vg-root\" KNAME=\"dm-4\" PKNAME=\"dm-3\" TYPE=\"lvm\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/\"\n"
+        "PATH=\"/dev/mapper/vg-pool-tpool\" KNAME=\"dm-3\" PKNAME=\"dm-1\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/vg-pool_tmeta\" KNAME=\"dm-1\" PKNAME=\"dm-0\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/vg-pool-tpool\" KNAME=\"dm-3\" PKNAME=\"dm-2\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/vg-pool_tdata\" KNAME=\"dm-2\" PKNAME=\"dm-0\" TYPE=\"lvm\"\n"
+        "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"sda1\" TYPE=\"crypt\" FSTYPE=\"LVM2_member\"\n"
+        "PATH=\"/dev/sda1\" KNAME=\"sda1\" PKNAME=\"sda\" TYPE=\"part\" FSTYPE=\"crypto_LUKS\"\n"
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n",
+        {},
+        sys.root);
+    REQUIRE(result.volumes.size() == 1);
+    const auto &root = result.volume("/dev/mapper/vg-root");
+    CHECK(root.mountPoint == "/");
+    CHECK(root.encrypted);
+    CHECK(root.lvm);
+    CHECK(root.drivePath == "/dev/sda");
+}
+
+TEST_CASE("a logical volume inherits encryption and drive ownership independently across all parents") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-first");
+    sys.setUuid("dm-1", "CRYPT-LUKS2-test-second");
+    std::string rows =
+        "PATH=\"/dev/sda\" KNAME=\"sda\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/sdb\" KNAME=\"sdb\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/sda1\" KNAME=\"sda1\" PKNAME=\"sda\" TYPE=\"part\"\n"
+        "PATH=\"/dev/sda2\" KNAME=\"sda2\" PKNAME=\"sda\" TYPE=\"part\"\n"
+        "PATH=\"/dev/sdb1\" KNAME=\"sdb1\" PKNAME=\"sdb\" TYPE=\"part\"\n"
+        "PATH=\"/dev/mapper/first\" KNAME=\"dm-0\" PKNAME=\"sda1\" TYPE=\"crypt\"\n";
+    const auto volume = [](const std::string &parent) {
+        return "PATH=\"/dev/mapper/data\" KNAME=\"dm-2\" PKNAME=\"" + parent + "\" TYPE=\"lvm\" FSTYPE=\"ext4\"\n";
+    };
+    rows += volume("dm-0");
+    bool encrypted = false;
+    std::string drive;
+    SUBCASE("two encrypted partitions on one disk") {
+        rows += "PATH=\"/dev/mapper/second\" KNAME=\"dm-1\" PKNAME=\"sda2\" TYPE=\"crypt\"\n" + volume("dm-1");
+        encrypted = true;
+        drive = "/dev/sda";
+    }
+    SUBCASE("two encrypted disks") {
+        rows += "PATH=\"/dev/mapper/second\" KNAME=\"dm-1\" PKNAME=\"sdb1\" TYPE=\"crypt\"\n" + volume("dm-1");
+        encrypted = true;
+    }
+    SUBCASE("only one encrypted partition on the same disk") {
+        rows += volume("sda2");
+        drive = "/dev/sda";
+    }
+    SUBCASE("an empty parent alongside a known one") {
+        rows += volume("");
+    }
+    SUBCASE("a cyclic branch alongside a known one") {
+        rows += "PATH=\"/dev/mapper/second\" KNAME=\"dm-1\" PKNAME=\"dm-2\" TYPE=\"crypt\"\n" + volume("dm-1");
+    }
+    const Lsblk result(rows, {}, sys.root);
+    REQUIRE(result.volumes.size() == 1);
+    const auto &data = result.volume("/dev/mapper/data");
+    CHECK(data.lvm);
+    CHECK(data.encrypted == encrypted);
+    CHECK(data.drivePath == drive);
+}
+
+TEST_CASE("incomplete or conflicting device relationships retain only supported properties") {
+    const SysBlock sys;
+    sys.setUuid("dm-0", "CRYPT-LUKS2-test-pv");
+    const std::string volume =
+        "PATH=\"/dev/mapper/data\" KNAME=\"dm-1\" PKNAME=\"dm-0\" TYPE=\"lvm\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/data\"\n";
+    const std::string parent = "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"sda1\" TYPE=\"crypt\"\n";
+    std::string rows = volume;
+    bool encrypted = false;
+    SUBCASE("missing parent") {}
+    SUBCASE("missing partition beyond a known encrypted layer") {
+        rows += parent;
+        encrypted = true;
+    }
+    SUBCASE("two parents of the logical volume, only one encrypted") {
+        rows += parent + "PATH=\"/dev/mapper/data\" KNAME=\"dm-1\" PKNAME=\"sdb1\" TYPE=\"lvm\" FSTYPE=\"ext4\"\n";
+    }
+    SUBCASE("two devices with the same kernel name") {
+        rows += parent + "PATH=\"/dev/mapper/other\" KNAME=\"dm-0\" TYPE=\"lvm\"\n";
+    }
+    SUBCASE("cyclic relationship") {
+        rows += "PATH=\"/dev/mapper/pv\" KNAME=\"dm-0\" PKNAME=\"dm-1\" TYPE=\"crypt\"\n";
+    }
+    const Lsblk result(rows, {mounted("/dev/mapper/data", "/data"), mounted("/dev/mapper/luks-vg", "/other")}, sys.root);
+    REQUIRE(result.volumes.size() == 2);
+    const auto &data = result.volume("/dev/mapper/data");
+    CHECK(data.mountPoint == "/data");
+    CHECK(data.drivePath.empty());
+    CHECK(data.lvm);
+    CHECK(data.encrypted == encrypted);
+    const auto &other = result.volume("/dev/mapper/luks-vg");
+    CHECK_FALSE(other.encrypted);
+    CHECK_FALSE(other.lvm);
 }
 
 TEST_CASE("a Btrfs member identifies its drive without claiming exclusive ownership") {
@@ -538,9 +735,8 @@ TEST_CASE("virtual disks are not drives but keep their filesystems") {
 
 TEST_CASE("rotational lookup uses the disk's queue for partitions and reports unknown devices") {
     namespace fs = std::filesystem;
-    std::string templ = (fs::temp_directory_path() / "ldirstat-sysfs-XXXXXX").string();
-    REQUIRE(::mkdtemp(templ.data()) != nullptr);
-    const fs::path root = templ;
+    const SysBlock sys;
+    const fs::path root = sys.root;
     const auto disk = [&](const char *name, const char *value) {
         fs::create_directories(root / name / "queue");
         fs::create_directories(root / name / "part1");
@@ -556,7 +752,6 @@ TEST_CASE("rotational lookup uses the disk's queue for partitions and reports un
     CHECK(mountdetail::readRotational((root / "ssd/part1").string()) == false);
     CHECK(mountdetail::readRotational((root / "block/8:1").string()) == true);
     CHECK_FALSE(mountdetail::readRotational((root / "missing").string()).has_value());
-    fs::remove_all(root);
 
     for (const auto *device :
          {"", "tank/data", "server:/export", "//server/share", "tmpfs", "/dev/null", "/dev/ldirstat-missing"})
