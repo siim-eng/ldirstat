@@ -26,7 +26,11 @@ Select the information button beside a drive to see its hardware details and whe
 
 **No recognized filesystem** means LDirStat could not identify a filesystem to scan on that drive. The drive may still contain data.
 
-Look under **Other File Systems** for local filesystems that LDirStat could not match to a single drive, including Btrfs filesystems that may span several drives. Network shares appear under **Network Locations**. If no drives can be identified, the filesystems appear in a single list.
+Mounted **ZFS** datasets appear under their pool name. Select a dataset to scan its displayed mount point. Each dataset shows the amount of space available without a percentage or bar because its reported total can change as other datasets use the pool.
+
+Select the information button beside a pool to see the known backing drives and dataset mount points. LDirStat shows a drive count only when it can identify all the backing drives. If drive information is unavailable, you can still scan each mounted dataset under its pool name.
+
+Look under **Other File Systems** for remaining local filesystems that LDirStat could not match to a single drive, including Btrfs filesystems that may span several drives. Network shares appear under **Network Locations**. If no drives can be identified, filesystems outside known ZFS pools appear in a single list.
 
 - Click a mounted filesystem to scan it
 - Click an unmounted device, marked **Mount and Scan**, to mount it and then start scanning

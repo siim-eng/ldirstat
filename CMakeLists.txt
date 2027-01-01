@@ -101,6 +101,7 @@ add_library(ldirstat_ui STATIC
     src/ui/startuppath.cpp
     src/ui/welcomewidget.cpp
     src/ui/windowsettings.cpp
+    src/ui/zfspools.cpp
 )
 target_include_directories(ldirstat_ui PUBLIC src/ui)
 target_compile_definitions(ldirstat_ui PUBLIC LDIRSTAT_APP_VERSION=\"${PROJECT_VERSION}\")

@@ -60,7 +60,21 @@ struct VolumeInfo {
     // Positive evidence from the device stack. A false flag means the layer was not detected.
     bool encrypted = false;
     bool lvm = false;
+
+    // The full dataset name stays in devicePath, including any explicitly mounted snapshot.
+    std::string_view zfsPoolName() const {
+        if (!mounted || fsType != "zfs") return {};
+        return std::string_view(devicePath).substr(0, devicePath.find_first_of("/@"));
+    }
 };
+
+// Imported pools as reported by an optional, read-only discovery tool. Paths can name partitions or mappings.
+struct ZfsPoolDevices {
+    std::string name;
+    std::vector<std::string> devicePaths;
+    bool complete = true;
+};
+using ZfsPoolReader = std::vector<ZfsPoolDevices> (*)();
 
 struct DriveInfo {
     std::string devicePath;
@@ -71,14 +85,20 @@ struct DriveInfo {
     std::optional<bool> rotational;
     std::optional<bool> removable;
     bool hasUnassignedFileSystem = false; // A recognized filesystem here may span multiple drives.
+    struct PoolMembership {
+        std::string name;
+        bool complete = false; // Every backing device in this pool resolved to a physical drive.
+    };
+    std::vector<PoolMembership> zfsPools;
 };
 
 // Reads mounted filesystems and a unified welcome-screen volume list.
 class FileSystems {
 public:
     // Reads /proc/self/mountinfo, lsblk and device mapper UUIDs from sysfs.
+    // Calls readPools only when both a mounted ZFS dataset and physical drives are present.
     // Skips stat/statvfs on network mounts so a stalled share cannot block.
-    void refresh();
+    void refresh(ZfsPoolReader readPools = nullptr);
 
     // Compatibility wrapper for existing callers.
     void readMounts();

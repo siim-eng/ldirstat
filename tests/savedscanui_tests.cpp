@@ -24,6 +24,7 @@
 #include "scaninfo.h"
 #include "startuppath.h"
 #include "welcomewidget.h"
+#include "zfspools.h"
 
 #include <QAccessible>
 #include <QAction>
@@ -2041,6 +2042,62 @@ TEST_CASE("the welcome screen groups filesystems even if details are missing, an
     CHECK(welcome.findChildren<QToolButton *>().isEmpty());
 }
 
+TEST_CASE("ZFS datasets keep one scan action per source without hardware discovery") {
+    const std::vector<MountInfo> mounts = {
+        {.device = "tank", .mountPoint = "/tank", .fsType = "zfs", .kind = FileSystemType::Real},
+        {.device = "tank/data", .mountPoint = "/srv/data", .fsType = "zfs", .kind = FileSystemType::Real},
+        {.device = "tank/data",
+         .mountPoint = "/data",
+         .fsType = "zfs",
+         .kind = FileSystemType::Real,
+         .totalBytes = 8192,
+         .availBytes = 1024},
+        {.device = "tank/data@daily", .mountPoint = "/data/.zfs/snapshot/daily", .fsType = "zfs", .kind = FileSystemType::Real},
+        {.device = "tank@weekly", .mountPoint = "/restore", .fsType = "zfs", .kind = FileSystemType::Real},
+        {.device = "tank2/data", .mountPoint = "/backup", .fsType = "zfs", .kind = FileSystemType::Real},
+    };
+    std::istringstream rows;
+    std::vector<DriveInfo> drives;
+    const auto volumes = mountdetail::mergeVolumes(mounts, rows, drives, {});
+    WelcomeWidget welcome;
+    welcome.setPalette(capacityPalette());
+    welcome.populate(volumes, drives);
+    welcome.show();
+    QApplication::processEvents();
+    QStringList scans, requests;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, [&](const QString &path) { scans << path; });
+    QObject::connect(&welcome, &WelcomeWidget::mountAndScanRequested, [&](const QString &device) { requests << device; });
+
+    auto *tank = labelWith(welcome, "ZFS pool · tank");
+    auto *second = labelWith(welcome, "ZFS pool · tank2");
+    REQUIRE(tank);
+    REQUIRE(second);
+    CHECK_FALSE(labelWith(welcome, "Other File Systems"));
+    CHECK_FALSE(fileSystemButton(welcome, "tank/data@daily"));
+    CHECK(tank->parentWidget()->findChildren<QPushButton *>().size() == 3);
+    CHECK(second->parentWidget()->findChildren<QPushButton *>().size() == 1);
+    const auto checkScan = [&](QLabel *heading, const QString &dataset, const QString &path) {
+        auto *button = buttonIn(heading, dataset);
+        REQUIRE(button);
+        CHECK(button->accessibleDescription().contains(path));
+        CHECK_FALSE(button->accessibleDescription().contains('%'));
+        CHECK(paintedBar(*button).track.isEmpty());
+        scans.clear();
+        QTest::mouseClick(button, Qt::LeftButton);
+        CHECK(scans == QStringList{path});
+        QTest::keyClick(button, Qt::Key_Return);
+        QTest::keyClick(button, Qt::Key_Space);
+        CHECK(scans == QStringList{path, path, path});
+        CHECK(requests.isEmpty());
+    };
+    checkScan(tank, "tank", "/tank");
+    checkScan(tank, "tank/data", "/data");
+    checkScan(tank, "tank@weekly", "/restore");
+    checkScan(second, "tank2/data", "/backup");
+    CHECK(buttonIn(tank, "tank/data")->text().endsWith("\n1.0 KB available"));
+    CHECK(buttonIn(tank, "tank")->text().endsWith("\nMounted"));
+}
+
 TEST_CASE("the welcome screen keeps a drive with unknown contents and the quick actions when there are no targets") {
     WelcomeWidget welcome;
     welcome.show();
@@ -2324,6 +2381,141 @@ QPushButton *buttonWithText(const QWidget &parent, const QString &text) {
 }
 
 } // namespace
+
+TEST_CASE("ZFS discovery lists backing drives together and forgets them on a failed refresh") {
+    QTemporaryDir tools;
+    REQUIRE(tools.isValid());
+    const ScopedEnv path("PATH", QFile::encodeName(tools.path()));
+    const auto calls = tools.filePath("calls");
+    const auto status = tools.filePath("status");
+    writeScript(tools.filePath("zpool"),
+                "echo \"$*\" >> '" + QFile::encodeName(calls) + "'\n/bin/cat '" + QFile::encodeName(status) + "'");
+    // With -LP OpenZFS can omit type and state on a leaf when its resolved name differs from the stored path.
+    writeFile(status, R"({
+        "pools":{"tank":{"name":"tank","state":"ONLINE",
+          "vdevs":{"tank":{"vdev_type":"root","state":"ONLINE","vdevs":{
+            "mirror-0":{"vdev_type":"mirror","state":"ONLINE","vdevs":{
+              "/dev/a1":{"name":"/dev/a1"},
+              "/dev/b":{"name":"/dev/b","vdev_type":"disk","state":"ONLINE","path":"/dev/disk/by-id/other"}
+            }}
+          }}},
+          "spares":{"/dev/c":{"name":"/dev/c","state":"AVAIL"}},
+          "l2cache":{"/dev/d":{"name":"/dev/d","state":"ONLINE"}}
+        }}
+    })");
+    const std::string devices =
+        "PATH=\"/dev/a1\" TYPE=\"part\" PKNAME=\"a\" FSTYPE=\"zfs_member\" LABEL=\"tank\"\n"
+        "PATH=\"/dev/a2\" TYPE=\"part\" PKNAME=\"a\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/ordinary\"\n"
+        "PATH=\"/dev/a\" TYPE=\"disk\" KNAME=\"a\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"Twin\"\n"
+        "PATH=\"/dev/b\" TYPE=\"disk\" KNAME=\"b\" SUBSYSTEMS=\"block:scsi:pci\" MODEL=\"Twin\" FSTYPE=\"zfs_member\"\n"
+        "PATH=\"/dev/c\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/d\" TYPE=\"disk\" SUBSYSTEMS=\"block:scsi:pci\"\n";
+    std::vector<MountInfo> mounts = {
+        {.device = "tank@auto", .mountPoint = "/tank/.zfs/snapshot/auto", .fsType = "zfs", .kind = FileSystemType::Real},
+        {.device = "server:/share", .mountPoint = "/share", .fsType = "nfs", .kind = FileSystemType::Network}};
+    WelcomeWidget welcome;
+    welcome.resize(800, 280);
+    std::vector<DriveInfo> drives;
+    const auto refresh = [&] {
+        std::istringstream rows(devices);
+        const auto volumes = mountdetail::mergeVolumes(mounts, rows, drives, {}, readZfsPools);
+        welcome.populate(volumes, drives);
+        QApplication::processEvents();
+    };
+    refresh();
+    CHECK_FALSE(QFile::exists(calls));
+    mounts.push_back({.device = "tank/data", .mountPoint = "/data", .fsType = "zfs", .kind = FileSystemType::Real});
+    mounts.push_back({.device = "tank/home", .mountPoint = "/home", .fsType = "zfs", .kind = FileSystemType::Real});
+    int actions = 0;
+    QObject::connect(&welcome, &WelcomeWidget::scanRequested, [&] { ++actions; });
+    QObject::connect(&welcome, &WelcomeWidget::mountAndScanRequested, [&] { ++actions; });
+    welcome.show();
+    refresh();
+    CHECK(readFile(calls) == "status -j -P -L\n");
+    const auto title = QStringLiteral("ZFS pool · tank · 2 drives");
+    auto *heading = labelWith(welcome, title);
+    REQUIRE(heading);
+    CHECK(heading->focusPolicy() == Qt::NoFocus);
+    QTest::mouseClick(heading, Qt::LeftButton);
+    CHECK(buttonIn(heading, "tank/home"));
+    CHECK(buttonIn(heading, "tank/data"));
+    CHECK_FALSE(buttonIn(heading, "/dev/a2"));
+    CHECK(buttonIn(labelWith(welcome, "Twin · /dev/a"), "/dev/a2"));
+    CHECK(buttonIn(labelWith(welcome, "Network Locations"), "server:/share"));
+    CHECK_FALSE(fileSystemButton(welcome, "/dev/a1"));
+    const auto *member = driveInfoButton(welcome, "Twin · /dev/b")->parentWidget();
+    CHECK(labelWith(*member, "Member of ZFS pool tank"));
+    CHECK_FALSE(labelWith(*member, "No recognized filesystem"));
+    CHECK_FALSE(member->findChild<QPushButton *>());
+
+    auto *info = driveInfoButton(welcome, title);
+    CHECK(info->accessibleName().contains("Pool information"));
+    auto *scroll = welcome.findChild<QScrollArea *>()->verticalScrollBar();
+    info->setFocus();
+    const auto position = scroll->value();
+    auto *view = openDriveInfo(info);
+    const auto details = view->toPlainText();
+    for (const auto *part : {"/dev/a", "/dev/b", "Twin", "tank/home", "/home", "tank/data", "/data"})
+        CHECK(details.contains(part));
+    for (const auto *absent : {"/dev/c", "/dev/d", "/ordinary"})
+        CHECK_FALSE(details.contains(absent));
+    QTest::keyClick(view, Qt::Key_Escape);
+    waitUntil([&] { return !QApplication::activePopupWidget() && info->hasFocus(); });
+    CHECK(scroll->value() == position);
+    openDriveInfo(info, Qt::Key_Space);
+    QTest::mouseClick(QApplication::activePopupWidget(), Qt::LeftButton, Qt::NoModifier, QPoint(-10, -10));
+    waitUntil([&] { return !QApplication::activePopupWidget() && info->hasFocus(); });
+    CHECK(scroll->value() == position);
+    CHECK(actions == 0);
+
+    writeFile(status, R"({"pools":{"tank":{"name":"tank","state":"DEGRADED","vdevs":{
+        "raidz1-0":{"vdevs":{"a":{"name":"/dev/a1","state":"ONLINE"},
+                             "b":{"name":"/dev/b","state":"UNAVAIL"},
+                             "c":{"name":"/dev/c","vdev_type":"file","state":"ONLINE"}}}
+    }}}})");
+    refresh();
+    CHECK_FALSE(labelWith(welcome, title));
+    info = driveInfoButton(welcome, "ZFS pool · tank");
+    view = openDriveInfo(info);
+    CHECK(view->toPlainText().contains("Known backing drives"));
+    CHECK(view->toPlainText().contains("/dev/a"));
+    CHECK_FALSE(view->toPlainText().contains("/dev/b"));
+    CHECK_FALSE(view->toPlainText().contains("/dev/c"));
+    writeFile(status, "truncated {");
+    refresh();
+    CHECK_FALSE(QApplication::activePopupWidget());
+    CHECK_FALSE(labelWith(welcome, "Member of ZFS pool tank"));
+    info = driveInfoButton(welcome, "ZFS pool · tank");
+    CHECK(openDriveInfo(info)->toPlainText().contains("Backing drives unknown"));
+    QTest::keyClick(QApplication::activePopupWidget(), Qt::Key_Escape);
+    CHECK(actions == 0);
+    auto *entry = buttonIn(labelWith(welcome, "ZFS pool · tank"), "tank/data");
+    REQUIRE(entry);
+    entry->click();
+    CHECK(actions == 1);
+}
+
+TEST_CASE("ZFS discovery discards failed, oversized and stalled command output") {
+    QTemporaryDir tools;
+    REQUIRE(tools.isValid());
+    const ScopedEnv path("PATH", QFile::encodeName(tools.path()));
+    const QByteArray output = R"(echo '{"pools":{"tank":{"name":"tank","state":"ONLINE","vdevs":{"a":{"name":"/dev/a"}}}}}')";
+    QByteArray end;
+    SUBCASE("nonzero exit") {
+        end = "exit 1";
+    }
+    SUBCASE("oversized JSON with trailing whitespace") {
+        end = "printf '%2097152s' ' '";
+    }
+    SUBCASE("timeout") {
+        end = "exec /bin/sleep 5";
+    }
+    writeScript(tools.filePath("zpool"), output + '\n' + end);
+    QElapsedTimer timer;
+    timer.start();
+    CHECK(readZfsPools().empty());
+    CHECK(timer.elapsed() < 2000);
+}
 
 TEST_CASE("the welcome screen points both drives of a shared Btrfs filesystem to Other File Systems") {
     QTemporaryDir tools;

@@ -258,7 +258,8 @@ const MountInfo *findBestMountedLocal(const std::vector<MountInfo> &mounts,
     const auto findBest = [&mounts](const auto &matches) {
         const MountInfo *best = nullptr;
         for (const auto &mount : mounts) {
-            if (mount.kind != FileSystemType::Real || !matches(mount)) continue;
+            // A ZFS dataset can cover a block device's mount point. It always has its own mount-table entry.
+            if (mount.kind != FileSystemType::Real || mount.fsType == "zfs" || !matches(mount)) continue;
             if (!best || betterMountPoint(mount.mountPoint, best->mountPoint)) best = &mount;
         }
         return best;
@@ -366,6 +367,7 @@ public:
              const std::string &kernelName,
              const std::string &parent,
              const std::string &type,
+             const std::string &fsType,
              bool physical) {
         const auto [it, added] = devices_.try_emplace(path);
         auto &device = it->second;
@@ -381,6 +383,8 @@ public:
             if (device.kernelName != kernelName) device.kernelName.clear();
         }
         device.physical = device.physical || physical;
+        // The device name could have been reused between the two discovery commands.
+        if (!fsType.empty() && fsType != "zfs_member") device.otherSignature = true;
         // An empty PKNAME is a missing branch, even if another row supplies a parent.
         if (std::ranges::find(device.parents, parent) == device.parents.end()) device.parents.push_back(parent);
     }
@@ -432,6 +436,38 @@ public:
         volume.lvm = storage.lvm;
     }
 
+    void linkPools(const std::vector<ZfsPoolDevices> &pools,
+                   const std::vector<VolumeInfo> &volumes,
+                   std::vector<DriveInfo> &drives) const {
+        // A shared disk can hold partitions from several pools, but one leaf cannot belong to two pools.
+        std::unordered_map<const Device *, std::string_view> owners;
+        for (const auto &pool : pools) {
+            for (const auto &path : pool.devicePaths) {
+                if (const auto *device = poolDevice(path)) {
+                    const auto [it, added] = owners.emplace(device, pool.name);
+                    if (!added && it->second != pool.name) it->second = {};
+                }
+            }
+        }
+
+        for (const auto &pool : pools) {
+            if (pool.name.empty() || std::ranges::find(volumes, pool.name, &VolumeInfo::zfsPoolName) == volumes.end()) continue;
+            bool complete = pool.complete;
+            std::unordered_set<std::string_view> paths;
+            for (const auto &path : pool.devicePaths) {
+                const auto *device = poolDevice(path);
+                if (!device || device->otherSignature || owners.at(device) != pool.name || device->storage.drivePath.empty()) {
+                    complete = false;
+                    continue;
+                }
+                paths.insert(device->storage.drivePath);
+            }
+            for (auto &drive : drives) {
+                if (paths.contains(drive.devicePath)) drive.zfsPools.push_back({pool.name, complete});
+            }
+        }
+    }
+
 private:
     struct Storage {
         std::string_view drivePath;
@@ -448,6 +484,7 @@ private:
         std::string kernelName;
         std::string type;
         bool physical = false;
+        bool otherSignature = false;
         std::vector<std::string> parents;
         std::vector<Device *> children;
         size_t pending = 0;
@@ -460,6 +497,17 @@ private:
         return it == byName_.end() ? nullptr : it->second;
     }
 
+    const Device *poolDevice(const std::string &path) const {
+        if (!path.starts_with("/dev/")) return nullptr;
+        // zpool -LP may report /dev/dm-0 where lsblk lists /dev/mapper/... with KNAME=dm-0.
+        const auto it = devices_.find(path);
+        const auto *byPath = it == devices_.end() ? nullptr : &it->second;
+        const auto name = byName_.find(path.substr(5));
+        if (name == byName_.end()) return byPath;
+        if (byPath && name->second != byPath) return nullptr;
+        return name->second;
+    }
+
     std::unordered_map<std::string, Device> devices_;
     std::unordered_map<std::string, Device *> byName_;
 };
@@ -470,12 +518,12 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
                                                    const std::vector<MountInfo> &mounts,
                                                    std::vector<VolumeInfo> &volumes,
                                                    std::vector<DriveInfo> &drives,
+                                                   BlockDevices &devices,
                                                    const std::string &sysBlock) {
     std::unordered_set<std::string> covered;
     const size_t firstVolume = volumes.size();
     std::unordered_map<std::string, std::string> fields;
     std::unordered_map<std::string, size_t> byDevice;
-    BlockDevices devices;
 
     std::string line;
     while (std::getline(output, line)) {
@@ -491,7 +539,7 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
         // zram, nbd and ZFS volumes are disks to lsblk too, but no bus or driver follows "block" in their chain.
         const bool physical = type == "disk" && fields["SUBSYSTEMS"].find(':') != std::string::npos
                               && !isMmcBootArea(kernelName.empty() ? devicePath : kernelName);
-        devices.add(devicePath, kernelName, fields["PKNAME"], type, physical);
+        devices.add(devicePath, kernelName, fields["PKNAME"], type, fsType, physical);
         if (physical) {
             // A whole disk is identifiable by path even without a kernel name. Repeated rows can fill gaps.
             auto it = std::ranges::find(drives, devicePath, &DriveInfo::devicePath);
@@ -505,6 +553,8 @@ std::unordered_set<std::string> appendLsblkVolumes(std::istream &output,
             if (!drive.removable) drive.removable = parseFlag(fields["RM"]);
         }
 
+        // Only the mount table identifies a mounted dataset and its scan target.
+        if (fsType == "zfs" || fsType == "zfs_member") continue;
         const auto mountPoints = splitMountPoints(fields["MOUNTPOINTS"]);
         const MountInfo *mountedInfo = findBestMountedLocal(mounts, devicePath, mountPoints);
         // lsblk gets the type from udev, which can lack the device.
@@ -599,7 +649,9 @@ void appendMountedVolumes(const std::vector<MountInfo> &mounts,
 std::vector<VolumeInfo> mountdetail::mergeVolumes(const std::vector<MountInfo> &mounts,
                                                   std::istream &lsblk,
                                                   std::vector<DriveInfo> &drives,
-                                                  const std::string &sysBlock) {
+                                                  const std::string &sysBlock,
+                                                  ZfsPoolReader readPools) {
+    drives.clear();
     std::vector<VolumeInfo> volumes;
     volumes.reserve(mounts.size() + 8);
 
@@ -608,8 +660,11 @@ std::vector<VolumeInfo> mountdetail::mergeVolumes(const std::vector<MountInfo> &
         volumes.push_back(volumeFromMount(mount));
     }
 
-    const auto covered = appendLsblkVolumes(lsblk, mounts, volumes, drives, sysBlock);
+    BlockDevices devices;
+    const auto covered = appendLsblkVolumes(lsblk, mounts, volumes, drives, devices, sysBlock);
     appendMountedVolumes(mounts, covered, volumes);
+    if (readPools && !drives.empty() && std::ranges::any_of(volumes, [](const auto &v) { return !v.zfsPoolName().empty(); }))
+        devices.linkPools(readPools(), volumes, drives);
     return volumes;
 }
 
@@ -680,11 +735,10 @@ FileSystemType FileSystems::classifyFileSystem(std::string_view fsType) {
     return FileSystemType::Unknown;
 }
 
-void FileSystems::refresh() {
+void FileSystems::refresh(ZfsPoolReader readPools) {
     mounts_ = readProcMounts();
-    drives_.clear();
     std::istringstream lsblk(runLsblk());
-    volumes_ = mountdetail::mergeVolumes(mounts_, lsblk, drives_);
+    volumes_ = mountdetail::mergeVolumes(mounts_, lsblk, drives_, "/sys/class/block", readPools);
 }
 
 void FileSystems::readMounts() {

@@ -23,6 +23,7 @@
 #include "startuppath.h"
 #include "welcomewidget.h"
 #include "windowsettings.h"
+#include "zfspools.h"
 
 #include <QAbstractButton>
 #include <QAction>
@@ -745,7 +746,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void MainWindow::refreshWelcomeScreen() {
-    fileSystems_.refresh();
+    fileSystems_.refresh(readZfsPools);
     welcomeWidget_->populate(fileSystems_.volumes(), fileSystems_.drives());
     welcomeWidget_->refreshRecentDirectories();
 }

@@ -37,10 +37,13 @@ signals:
     void openSavedScanRequested();
 
 private:
-    void addFileSystemSection(const QString &title,
-                              const std::vector<const VolumeInfo *> &volumes,
-                              const QString &driveDetails = {},
-                              bool hasUnassignedFileSystem = false);
+    struct Section {
+        QString title;
+        QString details;
+        QString note;
+        bool pool = false;
+    };
+    void addFileSystemSection(const Section &heading, const std::vector<const VolumeInfo *> &volumes);
     void openRecentDirectory(const QString &path);
     void showRecentDirectoryMenu(const QString &path, const QPoint &globalPos);
     void refreshAfterRemoval();

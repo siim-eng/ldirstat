@@ -248,6 +248,10 @@ TEST_CASE("mounted ZFS datasets become volumes without their automounted snapsho
         mounts.push_back(lookup(record));
     mounts[1].totalBytes = 1000;
     mounts[1].availBytes = 900;
+    mounts[2].totalBytes = 1000;
+    mounts[2].availBytes = 300;
+    mounts[3].totalBytes = 800;
+    mounts[3].availBytes = 100;
 
     std::string rows;
     SUBCASE("next to lsblk volumes") {
@@ -256,6 +260,9 @@ TEST_CASE("mounted ZFS datasets become volumes without their automounted snapsho
             "PATH=\"/dev/sdb1\" TYPE=\"part\" FSTYPE=\"zfs_member\" LABEL=\"tank\"\n";
     }
     SUBCASE("without lsblk volumes") {}
+    SUBCASE("a block device also lists the dataset mount point") {
+        rows = "PATH=\"/dev/sdc1\" TYPE=\"part\" FSTYPE=\"\" MOUNTPOINTS=\"/tank/data\"\n";
+    }
 
     const Lsblk result(rows, mounts);
     CHECK(result.mountPoints() == std::vector<std::string>{"/", "/tank", "/srv", "/restore"});
@@ -266,6 +273,72 @@ TEST_CASE("mounted ZFS datasets become volumes without their automounted snapsho
     CHECK(tank.kind == FileSystemType::Real);
     CHECK(tank.totalBytes == 1000);
     CHECK(tank.availBytes == 900);
+    const auto &data = result.volume("tank/data");
+    CHECK(data.mountPoint == "/srv");
+    CHECK(data.totalBytes == 800);
+    CHECK(data.availBytes == 100);
+    CHECK(data.drivePath.empty());
+}
+
+TEST_CASE("ZFS pool membership resolves distinct drives without changing the dataset targets") {
+    const std::string devices =
+        "PATH=\"/dev/a1\" TYPE=\"part\" PKNAME=\"a\" FSTYPE=\"zfs_member\" LABEL=\"tank\"\n"
+        "PATH=\"/dev/a2\" TYPE=\"part\" PKNAME=\"a\" FSTYPE=\"zfs_member\"\n"
+        "PATH=\"/dev/a3\" TYPE=\"part\" PKNAME=\"a\" KNAME=\"a3\"\n"
+        "PATH=\"/dev/a4\" TYPE=\"part\" PKNAME=\"a\" FSTYPE=\"ext4\" MOUNTPOINTS=\"/local\"\n"
+        "PATH=\"/dev/mapper/storage\" KNAME=\"dm-1\" TYPE=\"crypt\" PKNAME=\"a3\" FSTYPE=\"zfs_member\"\n"
+        "PATH=\"/dev/a\" TYPE=\"disk\" KNAME=\"a\" SUBSYSTEMS=\"block:scsi:pci\"\n"
+        "PATH=\"/dev/b\" TYPE=\"disk\" KNAME=\"b\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"zfs_member\"\n"
+        "PATH=\"/dev/c\" TYPE=\"disk\" KNAME=\"c\" SUBSYSTEMS=\"block:scsi:pci\" FSTYPE=\"zfs_member\" LABEL=\"tank\"\n"
+        "PATH=\"/dev/missing1\" TYPE=\"part\" PKNAME=\"missing\" FSTYPE=\"zfs_member\"\n";
+    const auto pools = [] {
+        return std::vector<ZfsPoolDevices>{
+            {"tank", {"/dev/a1", "/dev/a1", "/dev/a2", "/dev/b"}},
+            {"other", {"/dev/dm-1", "/dev/missing1"}},
+            {"unmounted", {"/dev/c"}},
+        };
+    };
+    const std::vector<MountInfo> mounts = {mounted("tank", "/tank", "zfs"),
+                                           mounted("tank/home", "/home", "zfs"),
+                                           mounted("other@weekly", "/restore", "zfs")};
+    std::vector<DriveInfo> drives;
+    std::istringstream rows(devices);
+    auto volumes = mountdetail::mergeVolumes(mounts, rows, drives, {}, pools);
+    REQUIRE(volumes.size() == 4);
+    CHECK(volumes[0].drivePath == "/dev/a");
+    CHECK(volumes[0].zfsPoolName().empty());
+    CHECK(volumes[1].zfsPoolName() == "tank");
+    CHECK(volumes[2].zfsPoolName() == "tank");
+    CHECK(volumes[3].zfsPoolName() == "other");
+    for (const auto &volume : volumes)
+        if (volume.fsType == "zfs") CHECK(volume.drivePath.empty());
+    REQUIRE(drives.size() == 3);
+    REQUIRE(drives[0].zfsPools.size() == 2);
+    CHECK(drives[0].zfsPools[0].name == "tank");
+    CHECK(drives[0].zfsPools[0].complete);
+    CHECK(drives[0].zfsPools[1].name == "other");
+    CHECK_FALSE(drives[0].zfsPools[1].complete);
+    REQUIRE(drives[1].zfsPools.size() == 1);
+    CHECK(drives[1].zfsPools[0].name == "tank");
+    CHECK(drives[1].zfsPools[0].complete);
+    CHECK(drives[2].zfsPools.empty());
+
+    std::istringstream conflicting(devices);
+    volumes = mountdetail::mergeVolumes(mounts, conflicting, drives, {}, [] {
+        return std::vector<ZfsPoolDevices>{{"tank", {"/dev/a1", "/dev/b"}}, {"other", {"/dev/b", "/dev/a4"}}};
+    });
+    REQUIRE(drives.size() == 3);
+    REQUIRE(drives[0].zfsPools.size() == 1);
+    CHECK_FALSE(drives[0].zfsPools[0].complete);
+    CHECK(drives[1].zfsPools.empty());
+    CHECK(volumes.size() == 4);
+
+    std::istringstream unavailable(devices);
+    volumes = mountdetail::mergeVolumes(mounts, unavailable, drives, {});
+    REQUIRE(volumes.size() == 4);
+    CHECK(volumes[2].mountPoint == "/home");
+    for (const auto &drive : drives)
+        CHECK(drive.zfsPools.empty());
 }
 
 TEST_CASE("filesystems on a disk and its partitions are linked to that drive") {
